@@ -23,7 +23,7 @@ mod window_memory;
 mod window_ops;
 mod window_snap;
 
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use hooks::{
     HookEvent, WM_APP_CAPTURED_HOTKEY, WM_APP_CAPTURED_TRIGGER, WM_APP_DAEMON_QUIT,
     WM_APP_IMAGE_EDITOR_OPEN, WM_APP_LAUNCHER_TOGGLE, WM_APP_OPEN_TRAY_MENU,
@@ -32,9 +32,10 @@ use hooks::{
 use ipc::{IpcRequest, IpcResponse, IpcServer, SecuredMutexGuard, WM_APP_IPC_DISPATCH};
 use modules::ModuleRegistry;
 use secondary_taskbar::WM_APP_SECONDARY_TASKBAR_TOPOLOGY;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     Arc, RwLock,
 };
 use std::thread;
@@ -49,8 +50,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_HOTKEY, WM_TIMER, WNDCLASSW,
+    RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG, WM_HOTKEY, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// Bounded capacity prevents unbounded heap growth if high-polling-rate mouse events spike.
@@ -61,9 +62,25 @@ const TRAY_RETRY_FAST_MS: u32 = 1_000;
 const TRAY_RETRY_SLOW_MS: u32 = 3_000;
 const TRAY_RETRY_SLOWDOWN_AFTER: u32 = 15;
 const POST_SHELL_HOOK_SETTLE_MS: u32 = 4_000;
+const BROADCAST_HOOK_SETTLE_MS: u32 = 1_000;
 const HOOK_RETRY_BACKOFF_MS: u32 = 3_000;
 const MAX_HOOK_REFRESH_RETRIES: u32 = 5;
 const EARLY_BOOT_UPTIME_THRESHOLD_MS: u64 = 120_000;
+const HOOK_RECOVERY_COOLDOWN: Duration = Duration::from_millis(800);
+
+// System broadcast messages delivered to hidden top-level windows (not HWND_MESSAGE).
+const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
+const WM_ENDSESSION_MSG: u32 = 0x0016;
+const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMECRITICAL_PARAM: usize = 0x0006;
+const PBT_APMRESUMESUSPEND_PARAM: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_PARAM: usize = 0x0012;
+
+// Internal messages posted from `daemon_msg_wnd_proc` to the main `GetMessageW` loop.
+const WM_APP_TASKBAR_CREATED: u32 = 0x8011;
+const WM_APP_DISPLAY_CHANGE: u32 = 0x8012;
+const WM_APP_POWER_RESUME: u32 = 0x8013;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -72,6 +89,8 @@ extern "system" {
 }
 
 static DAEMON_MSG_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static END_SESSION_PENDING: AtomicBool = AtomicBool::new(false);
 
 enum LaunchMode {
     Daemon { autostart: bool },
@@ -191,10 +210,11 @@ fn is_early_boot_session() -> bool {
     }
 }
 
-/// Hidden `HWND_MESSAGE` control window created on the daemon main thread before any worker,
-/// IPC, or hook threads start. Replacing `PostThreadMessageW` with `PostMessageW(daemon_hwnd, ...)`
-/// eliminates startup message-queue race conditions and prevents dropped control messages during
-/// Win32 modal loops.
+/// Hidden top-level (`WS_POPUP`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) daemon control window
+/// created on the main thread before any worker, IPC, or hook threads start.
+/// Using a hidden top-level window instead of `HWND_MESSAGE` ensures Windows delivers system
+/// broadcasts (`TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, `WM_QUERYENDSESSION`,
+/// `WM_ENDSESSION`) directly to the daemon regardless of which optional modules are enabled.
 struct DaemonControlWindow(HWND);
 
 impl DaemonControlWindow {
@@ -214,16 +234,19 @@ impl DaemonControlWindow {
                 let _ = RegisterClassW(&wc);
             }
 
+            let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Release);
+
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class_name,
                 w!("EasilithDaemonMsgWindow"),
-                WINDOW_STYLE(0),
+                WS_POPUP,
                 0,
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                HWND::default(),
                 None,
                 hinstance,
                 None,
@@ -249,12 +272,106 @@ impl Drop for DaemonControlWindow {
     }
 }
 
+struct DaemonRuntime {
+    daemon_hwnd: HWND,
+    tray: Option<tray::TrayController>,
+    ipc_server: Option<IpcServer>,
+    modules: Option<ModuleRegistry>,
+    worker_handle: Option<thread::JoinHandle<()>>,
+    running: Arc<AtomicBool>,
+    hook_tx: Sender<HookEvent>,
+    shutdown_done: bool,
+}
+
+impl DaemonRuntime {
+    /// Idempotent synchronous shutdown used both on normal exit and inside `WM_ENDSESSION`
+    /// so Windows never terminates the daemon before hidden/rolled/borderless windows are
+    /// restored and SQLite WAL checkpoints (`windows.db`, `launcher.db`) complete.
+    fn shutdown_all(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+
+        // SAFETY: Runs on the daemon main UI thread that owns `daemon_hwnd` and popup HWNDs.
+        unsafe {
+            let _ = KillTimer(self.daemon_hwnd, TIMER_RETRY_TRAY);
+            let _ = KillTimer(self.daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
+        }
+        tray::close_open_windows();
+        window_snap::close_open_menu();
+        ui_common::toast::close_active_toast();
+        screenshots::shutdown_active_capture();
+        screenshots::close_editor_windows_async();
+        image_viewer::close_active_windows_async();
+        let _ = self.tray.take();
+        let _ = self.ipc_server.take();
+        self.running.store(false, Ordering::SeqCst);
+        // Wake the worker if blocked in `rx.recv()` so it runs full window restoration and exits.
+        let _ = self
+            .hook_tx
+            .send_timeout(HookEvent::QuitRequested, Duration::from_millis(200));
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+        // Dropping `ModuleRegistry` unloads active modules, restores secondary taskbar alpha,
+        // and joins SQLite workers (flushing pending writes + `PRAGMA wal_checkpoint(TRUNCATE)`).
+        let _ = self.modules.take();
+    }
+}
+
+thread_local! {
+    static DAEMON_RUNTIME: RefCell<Option<DaemonRuntime>> = const { RefCell::new(None) };
+}
+
 unsafe extern "system" fn daemon_msg_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_created != 0 && msg == taskbar_created {
+        let _ = PostMessageW(hwnd, WM_APP_TASKBAR_CREATED, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_DISPLAYCHANGE_MSG => {
+            let _ = PostMessageW(hwnd, WM_APP_DISPLAY_CHANGE, wparam, lparam);
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST_MSG => {
+            if matches!(
+                wparam.0,
+                PBT_APMRESUMECRITICAL_PARAM
+                    | PBT_APMRESUMESUSPEND_PARAM
+                    | PBT_APMRESUMEAUTOMATIC_PARAM
+            ) {
+                let _ = PostMessageW(hwnd, WM_APP_POWER_RESUME, wparam, lparam);
+            }
+            return LRESULT(1);
+        }
+        WM_QUERYENDSESSION_MSG => {
+            return LRESULT(1);
+        }
+        WM_ENDSESSION_MSG => {
+            if wparam.0 != 0 {
+                END_SESSION_PENDING.store(true, Ordering::SeqCst);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        if let Some(rt) = slot.as_mut() {
+                            rt.shutdown_all();
+                        }
+                    }
+                });
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -288,11 +405,13 @@ fn main() -> windows::core::Result<()> {
         return Ok(());
     };
 
-    let initial_cfg = config::AppConfig::load_or_default("config.toml");
+    let (initial_cfg, config_warning) =
+        config::AppConfig::load_or_default_with_warning("config.toml");
     let shared_cfg = Arc::new(RwLock::new(initial_cfg));
 
-    // Create the hidden HWND_MESSAGE control window on the main thread first so the thread message
-    // queue is guaranteed to exist before any worker/IPC/hook threads post control messages.
+    // Create the hidden top-level control window on the main thread first so the thread message
+    // queue exists before any worker/IPC/hook threads post control messages and so system
+    // broadcasts (`TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, `WM_ENDSESSION`) work.
     let control_window = DaemonControlWindow::new()?;
     let daemon_hwnd = control_window.hwnd();
     let daemon_hwnd_raw = daemon_hwnd.0 as isize;
@@ -307,7 +426,7 @@ fn main() -> windows::core::Result<()> {
     let rolled_windows = Arc::new(RwLock::new(HashSet::<isize>::new()));
 
     // Start only currently enabled modules; disabled modules remain physically unloaded.
-    let mut modules = ModuleRegistry::start(
+    let modules = ModuleRegistry::start(
         hook_tx.clone(),
         daemon_hwnd,
         Arc::clone(&shared_cfg),
@@ -342,21 +461,46 @@ fn main() -> windows::core::Result<()> {
 
     let ipc_server = IpcServer::start(daemon_hwnd);
 
+    if let Some(warning) = config_warning {
+        ui_common::toast::notify_background_toast(
+            &ui_common::toast::toast_warning("Ошибка config.toml", warning)
+                .with_action(ui_common::toast::ToastAction::OpenSettings)
+                .with_duration_ms(8_000),
+        );
+    }
+
     // At Windows logon (`HKCU\...\Run` or Task Scheduler `<LogonTrigger>`), `explorer.exe` may
     // not have created `Shell_TrayWnd` yet. Never fail daemon startup if tray registration fails;
     // retry via a temporary timer until Explorer is ready, then stop the timer (0.0% idle CPU).
-    let mut tray = if tray::is_shell_taskbar_ready() {
+    let tray = if tray::is_shell_taskbar_ready() {
         tray::TrayController::new(daemon_hwnd).ok()
     } else {
         None
     };
+    let tray_is_none = tray.is_none();
+    let has_missing_initial_hooks = modules.has_missing_hooks(&shared_cfg);
     let mut tray_retry_attempts: u32 = 0;
     let mut hook_refresh_retries: u32 = 0;
+    let mut last_hook_recovery: Option<Instant> = None;
+
+    END_SESSION_PENDING.store(false, Ordering::SeqCst);
+    DAEMON_RUNTIME.with(|cell| {
+        *cell.borrow_mut() = Some(DaemonRuntime {
+            daemon_hwnd,
+            tray,
+            ipc_server: Some(ipc_server),
+            modules: Some(modules),
+            worker_handle: Some(worker_handle),
+            running: Arc::clone(&running),
+            hook_tx: hook_tx.clone(),
+            shutdown_done: false,
+        });
+    });
 
     unsafe {
-        if tray.is_none() {
+        if tray_is_none {
             let _ = SetTimer(daemon_hwnd, TIMER_RETRY_TRAY, TRAY_RETRY_FAST_MS, None);
-        } else if launched_at_logon || modules.has_missing_hooks(&shared_cfg) {
+        } else if launched_at_logon || has_missing_initial_hooks {
             let _ = SetTimer(
                 daemon_hwnd,
                 TIMER_POST_SHELL_HOOK_REFRESH,
@@ -388,15 +532,18 @@ fn main() -> windows::core::Result<()> {
                             &hidden_window_count,
                             &hook_tx,
                         );
-                        continue;
                     }
                     WM_APP_OPEN_SETTINGS => {
-                        tray::open_or_spawn_settings(&ipc_server);
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(ipc_server) = rt.ipc_server.as_ref() {
+                                    tray::open_or_spawn_settings(ipc_server);
+                                }
+                            }
+                        });
                     }
                     WM_APP_OPEN_HISTORY => {
                         screenshots::open_or_spawn_history();
-                        continue;
                     }
                     WM_APP_IMAGE_EDITOR_OPEN => {
                         if let Ok(cfg) = shared_cfg.read().map(|c| c.clone()) {
@@ -404,31 +551,53 @@ fn main() -> windows::core::Result<()> {
                                 screenshots::spawn_editor_standalone(&cfg);
                             }
                         }
-                        continue;
                     }
                     WM_APP_IPC_DISPATCH => {
-                        handle_ipc_requests(
-                            &ipc_server,
-                            &mut modules,
-                            &shared_cfg,
-                            &free_cursor_active,
-                            &hidden_window_count,
-                            &borderless_windows,
-                        );
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let (Some(ipc_server), Some(modules)) =
+                                    (rt.ipc_server.as_ref(), rt.modules.as_mut())
+                                {
+                                    handle_ipc_requests(
+                                        ipc_server,
+                                        modules,
+                                        &shared_cfg,
+                                        &free_cursor_active,
+                                        &hidden_window_count,
+                                        &borderless_windows,
+                                    );
+                                }
+                            }
+                        });
                     }
                     WM_APP_CAPTURED_HOTKEY => {
                         let modifiers = (msg.wParam.0 & 0xFF) as u8;
                         let vk = (msg.lParam.0 & 0xFFFF) as u16;
-                        let _ = ipc_server.send(IpcResponse::InputCapturedHotkey { modifiers, vk });
-                        modules.reconcile_hooks_only(&shared_cfg);
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let Some(ipc_server) = rt.ipc_server.as_ref() {
+                                    let _ = ipc_server
+                                        .send(IpcResponse::InputCapturedHotkey { modifiers, vk });
+                                }
+                                if let Some(modules) = rt.modules.as_mut() {
+                                    modules.reconcile_hooks_only(&shared_cfg);
+                                }
+                            }
+                        });
                     }
                     WM_APP_CAPTURED_TRIGGER => {
                         let packed = msg.wParam.0 as u32;
-                        let _ = ipc_server.send(IpcResponse::InputCapturedTrigger { packed });
-                        modules.reconcile_hooks_only(&shared_cfg);
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let Some(ipc_server) = rt.ipc_server.as_ref() {
+                                    let _ = ipc_server
+                                        .send(IpcResponse::InputCapturedTrigger { packed });
+                                }
+                                if let Some(modules) = rt.modules.as_mut() {
+                                    modules.reconcile_hooks_only(&shared_cfg);
+                                }
+                            }
+                        });
                     }
                     WM_APP_SYNC_FOCUS_PROXY => {
                         let active = msg.wParam.0 != 0;
@@ -436,20 +605,41 @@ fn main() -> windows::core::Result<()> {
                             .read()
                             .map(|c| c.enable_free_cursor_module)
                             .unwrap_or(true);
-                        modules.sync_focus_proxy(active, module_enabled);
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let Some(modules) = rt.modules.as_mut() {
+                                    modules.sync_focus_proxy(active, module_enabled);
+                                }
+                            }
+                        });
                     }
                     WM_HOTKEY => {
-                        modules.dispatch_wm_hotkey(msg.wParam.0 as i32, &shared_cfg);
-                        continue;
+                        let hotkey_id = msg.wParam.0 as i32;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(modules) = rt.modules.as_ref() {
+                                    modules.dispatch_wm_hotkey(hotkey_id, &shared_cfg);
+                                }
+                            }
+                        });
                     }
                     WM_APP_SCREENSHOTS_CHANGED => {
-                        let _ = ipc_server.send(IpcResponse::ScreenshotsHistoryChanged);
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(ipc_server) = rt.ipc_server.as_ref() {
+                                    let _ = ipc_server.send(IpcResponse::ScreenshotsHistoryChanged);
+                                }
+                            }
+                        });
                     }
                     WM_APP_LAUNCHER_TOGGLE => {
-                        modules.toggle_launcher();
-                        continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(modules) = rt.modules.as_ref() {
+                                    modules.toggle_launcher();
+                                }
+                            }
+                        });
                     }
                     WM_APP_SNAP_OPEN_MENU => {
                         window_snap::open_action_menu_from_pending(
@@ -457,47 +647,195 @@ fn main() -> windows::core::Result<()> {
                             &rolled_windows,
                             &hook_tx,
                         );
-                        continue;
                     }
                     WM_APP_SECONDARY_TASKBAR_TOPOLOGY => {
-                        modules.reconcile_hooks_only(&shared_cfg);
-                        if ipc_server.is_client_connected() {
-                            if let Ok(cfg) = shared_cfg.read().map(|c| c.clone()) {
-                                let borderless_count =
-                                    borderless_windows.read().map(|s| s.len()).unwrap_or(0);
-                                let snapshot = modules.snapshot(
-                                    &cfg,
-                                    free_cursor_active.load(Ordering::Relaxed),
-                                    hidden_window_count.load(Ordering::Relaxed),
-                                    borderless_count,
-                                );
-                                let _ = ipc_server.send(IpcResponse::RuntimeState {
-                                    config: cfg,
-                                    modules: snapshot,
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    WM_TIMER => {
-                        match msg.wParam.0 {
-                            TIMER_RETRY_TRAY => {
-                                if tray.is_none() {
-                                    if tray::is_shell_taskbar_ready() {
-                                        if let Ok(ctrl) = tray::TrayController::new(daemon_hwnd) {
-                                            tray = Some(ctrl);
-                                            let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
-                                            hook_refresh_retries = 0;
-                                            let _ = SetTimer(
-                                                daemon_hwnd,
-                                                TIMER_POST_SHELL_HOOK_REFRESH,
-                                                POST_SHELL_HOOK_SETTLE_MS,
-                                                None,
-                                            );
-                                            ipc::trim_process_working_set();
-                                            continue;
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let Some(modules) = rt.modules.as_mut() {
+                                    modules.reconcile_hooks_only(&shared_cfg);
+                                    if let Some(ipc_server) = rt.ipc_server.as_ref() {
+                                        if ipc_server.is_client_connected() {
+                                            if let Ok(cfg) = shared_cfg.read().map(|c| c.clone()) {
+                                                let borderless_count = borderless_windows
+                                                    .read()
+                                                    .map(|s| s.len())
+                                                    .unwrap_or(0);
+                                                let snapshot = modules.snapshot(
+                                                    &cfg,
+                                                    free_cursor_active.load(Ordering::Relaxed),
+                                                    hidden_window_count.load(Ordering::Relaxed),
+                                                    borderless_count,
+                                                );
+                                                let _ = ipc_server.send(
+                                                    IpcResponse::RuntimeState {
+                                                        config: cfg,
+                                                        modules: snapshot,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
+                                }
+                            }
+                        });
+                    }
+                    WM_APP_TASKBAR_CREATED => {
+                        // Explorer restarted: close stale tray popup, recreate tray icon,
+                        // invalidate monitor topology cache, and reinstall low-level hooks.
+                        tray::close_tray_popup();
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                let _ = rt.tray.take();
+                            }
+                        });
+                        let rebuilt_tray = if tray::is_shell_taskbar_ready() {
+                            tray::TrayController::new(daemon_hwnd).ok()
+                        } else {
+                            None
+                        };
+                        let tray_ok = if END_SESSION_PENDING.load(Ordering::SeqCst) {
+                            drop(rebuilt_tray);
+                            false
+                        } else if let Some(ctrl) = rebuilt_tray {
+                            DAEMON_RUNTIME.with(|cell| {
+                                if let Some(rt) = cell.borrow_mut().as_mut() {
+                                    rt.tray = Some(ctrl);
+                                }
+                            });
+                            true
+                        } else {
+                            false
+                        };
+
+                        if tray_ok {
+                            let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
+                            tray_retry_attempts = 0;
+                        } else {
+                            tray_retry_attempts = 0;
+                            let _ = SetTimer(
+                                daemon_hwnd,
+                                TIMER_RETRY_TRAY,
+                                TRAY_RETRY_FAST_MS,
+                                None,
+                            );
+                        }
+
+                        monitors::invalidate_hw_id_cache();
+                        let missing_hooks = DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                if let Some(modules) = rt.modules.as_mut() {
+                                    modules.reinstall_hooks_after_shell_ready(&shared_cfg);
+                                    return modules.has_missing_hooks(&shared_cfg);
+                                }
+                            }
+                            false
+                        });
+                        last_hook_recovery = Some(Instant::now());
+                        hook_refresh_retries = 0;
+                        if missing_hooks {
+                            let _ = SetTimer(
+                                daemon_hwnd,
+                                TIMER_POST_SHELL_HOOK_REFRESH,
+                                HOOK_RETRY_BACKOFF_MS,
+                                None,
+                            );
+                        } else {
+                            let _ = KillTimer(daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
+                            ipc::trim_process_working_set();
+                        }
+                    }
+                    WM_APP_DISPLAY_CHANGE | WM_APP_POWER_RESUME => {
+                        let is_power_resume = msg.message == WM_APP_POWER_RESUME;
+                        monitors::invalidate_hw_id_cache();
+
+                        if is_power_resume {
+                            let need_tray_retry = DAEMON_RUNTIME.with(|cell| {
+                                cell.borrow()
+                                    .as_ref()
+                                    .is_some_and(|rt| rt.tray.is_none() && !rt.shutdown_done)
+                            });
+                            if need_tray_retry {
+                                tray_retry_attempts = 0;
+                                let _ = SetTimer(
+                                    daemon_hwnd,
+                                    TIMER_RETRY_TRAY,
+                                    TRAY_RETRY_FAST_MS,
+                                    None,
+                                );
+                            }
+                        }
+
+                        let now = Instant::now();
+                        let within_cooldown = last_hook_recovery
+                            .is_some_and(|prev| now.duration_since(prev) < HOOK_RECOVERY_COOLDOWN);
+                        hook_refresh_retries = 0;
+                        if within_cooldown {
+                            // Collapse burst broadcasts (e.g. dock/undock or PBT_APMRESUMEAUTOMATIC
+                            // + PBT_APMRESUMESUSPEND) into one settle-time hook refresh.
+                            let _ = SetTimer(
+                                daemon_hwnd,
+                                TIMER_POST_SHELL_HOOK_REFRESH,
+                                BROADCAST_HOOK_SETTLE_MS,
+                                None,
+                            );
+                        } else {
+                            let missing_hooks = DAEMON_RUNTIME.with(|cell| {
+                                if let Some(rt) = cell.borrow_mut().as_mut() {
+                                    if let Some(modules) = rt.modules.as_mut() {
+                                        modules.reinstall_hooks_after_shell_ready(&shared_cfg);
+                                        return modules.has_missing_hooks(&shared_cfg);
+                                    }
+                                }
+                                false
+                            });
+                            last_hook_recovery = Some(now);
+                            if missing_hooks {
+                                let _ = SetTimer(
+                                    daemon_hwnd,
+                                    TIMER_POST_SHELL_HOOK_REFRESH,
+                                    HOOK_RETRY_BACKOFF_MS,
+                                    None,
+                                );
+                            } else {
+                                let _ = KillTimer(daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
+                                ipc::trim_process_working_set();
+                            }
+                        }
+                    }
+                    WM_TIMER => match msg.wParam.0 {
+                        TIMER_RETRY_TRAY => {
+                            let need_tray = DAEMON_RUNTIME.with(|cell| {
+                                cell.borrow()
+                                    .as_ref()
+                                    .is_some_and(|rt| rt.tray.is_none() && !rt.shutdown_done)
+                            });
+                            if need_tray {
+                                let created = if tray::is_shell_taskbar_ready() {
+                                    tray::TrayController::new(daemon_hwnd).ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(ctrl) = created {
+                                    if END_SESSION_PENDING.load(Ordering::SeqCst) {
+                                        drop(ctrl);
+                                    } else {
+                                        DAEMON_RUNTIME.with(|cell| {
+                                            if let Some(rt) = cell.borrow_mut().as_mut() {
+                                                rt.tray = Some(ctrl);
+                                            }
+                                        });
+                                        let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
+                                        tray_retry_attempts = 0;
+                                        hook_refresh_retries = 0;
+                                        let _ = SetTimer(
+                                            daemon_hwnd,
+                                            TIMER_POST_SHELL_HOOK_REFRESH,
+                                            POST_SHELL_HOOK_SETTLE_MS,
+                                            None,
+                                        );
+                                        ipc::trim_process_working_set();
+                                    }
+                                } else {
                                     tray_retry_attempts = tray_retry_attempts.saturating_add(1);
                                     if tray_retry_attempts == TRAY_RETRY_SLOWDOWN_AFTER {
                                         let _ = SetTimer(
@@ -507,60 +845,77 @@ fn main() -> windows::core::Result<()> {
                                             None,
                                         );
                                     }
-                                } else {
-                                    let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
                                 }
+                            } else {
+                                let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
                             }
-                            TIMER_POST_SHELL_HOOK_REFRESH => {
-                                let _ = KillTimer(daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
-                                modules.reinstall_hooks_after_shell_ready(&shared_cfg);
-                                if modules.has_missing_hooks(&shared_cfg)
-                                    && hook_refresh_retries < MAX_HOOK_REFRESH_RETRIES
-                                {
-                                    hook_refresh_retries += 1;
-                                    let _ = SetTimer(
-                                        daemon_hwnd,
-                                        TIMER_POST_SHELL_HOOK_REFRESH,
-                                        HOOK_RETRY_BACKOFF_MS,
-                                        None,
-                                    );
-                                } else {
-                                    ipc::trim_process_working_set();
-                                }
-                            }
-                            _ => {}
                         }
-                        continue;
-                    }
+                        TIMER_POST_SHELL_HOOK_REFRESH => {
+                            let _ = KillTimer(daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
+                            monitors::invalidate_hw_id_cache();
+                            let missing_hooks = DAEMON_RUNTIME.with(|cell| {
+                                if let Some(rt) = cell.borrow_mut().as_mut() {
+                                    if let Some(modules) = rt.modules.as_mut() {
+                                        modules.reinstall_hooks_after_shell_ready(&shared_cfg);
+                                        return modules.has_missing_hooks(&shared_cfg);
+                                    }
+                                }
+                                false
+                            });
+                            last_hook_recovery = Some(Instant::now());
+                            if missing_hooks && hook_refresh_retries < MAX_HOOK_REFRESH_RETRIES {
+                                hook_refresh_retries += 1;
+                                let _ = SetTimer(
+                                    daemon_hwnd,
+                                    TIMER_POST_SHELL_HOOK_REFRESH,
+                                    HOOK_RETRY_BACKOFF_MS,
+                                    None,
+                                );
+                            } else {
+                                ipc::trim_process_working_set();
+                            }
+                        }
+                        _ => {}
+                    },
                     WM_APP_DAEMON_QUIT => {
                         PostQuitMessage(0);
-                        continue;
                     }
-                    _ => {}
+                    _ => {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
+
+                if END_SESSION_PENDING.load(Ordering::SeqCst) {
+                    DAEMON_RUNTIME.with(|cell| {
+                        if let Some(rt) = cell.borrow_mut().as_mut() {
+                            rt.shutdown_all();
+                        }
+                    });
+                    PostQuitMessage(0);
+                    break;
+                }
+                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if END_SESSION_PENDING.load(Ordering::SeqCst) {
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow_mut().as_mut() {
+                        rt.shutdown_all();
+                    }
+                });
+                PostQuitMessage(0);
+                break;
+            }
         }
     }
 
-    unsafe {
-        let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
-        let _ = KillTimer(daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
-    }
-    tray::close_open_windows();
-    window_snap::close_open_menu();
-    ui_common::toast::close_active_toast();
-    screenshots::shutdown_active_capture();
-    screenshots::close_editor_windows_async();
-    image_viewer::close_active_windows_async();
-    drop(tray);
-    drop(ipc_server);
-    running.store(false, Ordering::SeqCst);
-    // Wake the worker if it is blocked in `rx.recv()` (e.g. external WM_QUIT on Windows logoff).
-    let _ = hook_tx.send_timeout(HookEvent::QuitRequested, Duration::from_millis(200));
-    let _ = worker_handle.join();
-    drop(modules);
+    DAEMON_RUNTIME.with(|cell| {
+        if let Some(mut rt) = cell.borrow_mut().take() {
+            rt.shutdown_all();
+        }
+    });
     drop(control_window);
 
     Ok(())
@@ -605,21 +960,40 @@ fn handle_ipc_requests(
                     .unwrap_or_default();
 
                 let autostart_changed = new_cfg.run_at_startup != prev_cfg.run_at_startup;
+                let elevated = ipc::is_process_elevated();
                 if autostart_changed {
-                    if let Err(err) = config::sync_autostart(new_cfg.run_at_startup) {
-                        let snapshot = take_snapshot(modules, &prev_cfg);
-                        let _ = ipc_server.send(IpcResponse::ApplyResult {
-                            ok: false,
-                            error: Some(format!("Ошибка обновления автозагрузки: {}", err)),
-                            modules: snapshot,
-                        });
-                        continue;
+                    if new_cfg.run_at_startup {
+                        if let Err(err) = config::validate_autostart_location() {
+                            let snapshot = take_snapshot(modules, &prev_cfg);
+                            let _ = ipc_server.send(IpcResponse::ApplyResult {
+                                ok: false,
+                                error: Some(format!("Ошибка обновления автозагрузки: {}", err)),
+                                modules: snapshot,
+                            });
+                            continue;
+                        }
+                    }
+                    // Non-elevated mode updates `HKCU\...\Run` inline (~0.05 ms); elevated mode
+                    // offloads `schtasks.exe` to a background thread after saving `config.toml`
+                    // so the daemon main loop (`tray`, IPC, `WM_HOTKEY`) never stalls.
+                    if !elevated {
+                        if let Err(err) =
+                            config::sync_autostart_nonblocking_notify(new_cfg.run_at_startup)
+                        {
+                            let snapshot = take_snapshot(modules, &prev_cfg);
+                            let _ = ipc_server.send(IpcResponse::ApplyResult {
+                                ok: false,
+                                error: Some(format!("Ошибка обновления автозагрузки: {}", err)),
+                                modules: snapshot,
+                            });
+                            continue;
+                        }
                     }
                 }
 
                 if let Err(err) = new_cfg.save("config.toml") {
-                    if autostart_changed {
-                        let _ = config::sync_autostart(prev_cfg.run_at_startup);
+                    if autostart_changed && !elevated {
+                        let _ = config::sync_autostart_nonblocking(prev_cfg.run_at_startup);
                     }
                     let snapshot = take_snapshot(modules, &prev_cfg);
                     let _ = ipc_server.send(IpcResponse::ApplyResult {
@@ -634,6 +1008,9 @@ fn handle_ipc_requests(
                     *guard = new_cfg.clone();
                 }
                 modules.reconcile(shared_cfg, free_cursor_active);
+                if autostart_changed && elevated {
+                    let _ = config::sync_autostart_nonblocking_notify(new_cfg.run_at_startup);
+                }
                 if new_cfg.auto_create_start_menu_shortcuts
                     && !prev_cfg.auto_create_start_menu_shortcuts
                 {
@@ -1024,11 +1401,7 @@ fn run_worker_loop(
                     }
                 }
                 HookEvent::QuitRequested => {
-                    drop(active_snap_drag.take());
                     let was_running = running.swap(false, Ordering::SeqCst);
-                    state.restore_all_rolled_windows();
-                    state.restore_all_hidden_windows();
-                    hidden_window_count.store(0, Ordering::Relaxed);
                     if was_running {
                         // SAFETY: Posts WM_APP_DAEMON_QUIT to the daemon control window.
                         unsafe {
@@ -1062,4 +1435,13 @@ fn run_worker_loop(
             next_enforce = None;
         }
     }
+
+    // Unconditional cleanup on any exit path (tray exit, WM_ENDSESSION, or channel disconnect):
+    // cancel any active drag and restore rolled, borderless, and tray-hidden windows.
+    drop(active_snap_drag.take());
+    state.restore_all_rolled_windows();
+    state.restore_all_borderless_windows();
+    state.restore_all_hidden_windows();
+    sync_state_sets(&mut state);
+    hidden_window_count.store(0, Ordering::Relaxed);
 }

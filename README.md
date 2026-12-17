@@ -18,6 +18,7 @@
 - **Просмотр изображений** — быстрый просмотр фото, одиночный инстанс, прокрутка для масштаба/листания, шахматная подложка.
 - **Быстрый поиск** — индекс приложений и файлов, поиск по `Win+F`, уважение `.gitignore`, ограничение результатов, индекс недавних.
 - **Редактор изображений** — обрезка, вырезание и перемещение фрагментов, аннотации, зум/пан, режим запуска (буфер/холст, выбор файла, чистый холст).
+- **Прилипание и жесты окон (WindowSnap)** — магнитное прилипание к краям мониторов и соседних окон (`Shift` временно отключает), перетаскивание/изменение размера из любой точки окна с модификатором (`Alt`/`Win`/`Ctrl+Alt`/`Win+Alt`), сворачивание в заголовок, компактный безрамочный режим и контекстное меню действий над окном.
 
 Все модули включаются/выключаются независимо: при выключении демон физически снимает хуки, останавливает потоки, освобождает окна и соединения с SQLite, после чего вызывает `ipc::trim_process_working_set()`.
 
@@ -30,6 +31,7 @@
 | Свободный курсор | `enable_free_cursor_module` | Освобождение курсора из захвата `ClipCursor` |
 | Переключатель Alt+Tab | `enable_alt_tab_module` | Монитор для системного Alt+Tab |
 | Память позиций окон | `remember_window_positions` | Запоминание позиций окон |
+| Прилипание и жесты окон (WindowSnap) | `enable_window_snap_module` | Магнитное прилипание окон, модификатор + мышь, меню действий, сворачивание в заголовок |
 | Скриншоты | `enable_screenshots_module` | Захват экрана/окна/области, история, буфер обмена |
 | Панели задач | `enable_secondary_taskbar_fade` | Авто-прозрачность и появление панелей задач |
 | Просмотр изображений | `enable_image_viewer_module` | Быстрый просмотр файлов |
@@ -58,6 +60,8 @@
 | `Ctrl + PrintScreen` | `OpenScreenshotHistory` | Открыть историю скриншотов |
 | `Win + F` | `ToggleLauncher` | Вкл/выкл быстрый поиск |
 | `Win + Shift + E` | `OpenImageEditor` | Открыть редактор изображений |
+| `Win + Shift + A` | `OpenWindowActionMenu` | Открыть меню действий WindowSnap для активного окна |
+| `Win + Shift + R` | `ToggleRollWindow` | Свернуть/развернуть окно в заголовок (WindowSnap) |
 
 Все хоткеи защищены от автоповтора при зажатии клавиши (edge-triggered по `WM_KEYDOWN` / `WM_KEYUP`). Комбинации можно переназначить в настройках или в `config.toml`.
 
@@ -100,7 +104,7 @@ cargo build --release
 
 ## Конфигурация (`config.toml`)
 
-Файл создаётся автоматически рядом с `easilith.exe` и проверяется на симлинки/reparse point, ограничен по размеру и санитизируется при загрузке. При ошибке разбора существующий файл не перезаписывается молча — используются значения по умолчанию.
+Файл создаётся автоматически рядом с `easilith.exe` (при недоступности записи — например, в `Program Files` — используется fallback `%APPDATA%\Easilith\config.toml`), проверяется на симлинки/reparse point, ограничен по размеру (256 КБ) и санитизируется при загрузке. При ошибке разбора существующий файл не перезаписывается — используются значения по умолчанию и показывается предупреждающий тост.
 
 ```toml
 # Включение модулей
@@ -113,6 +117,7 @@ enable_image_viewer_module = true
 enable_image_editor_module = true
 enable_launcher_module = true
 enable_secondary_taskbar_fade = true
+enable_window_snap_module = true
 
 # Жесты заголовка
 enable_middle_click_transfer = true
@@ -124,31 +129,44 @@ opacity_down_trigger = "WheelDown"
 # Свободный курсор
 free_cursor_interval_ms = 16
 
+# Прилипание и жесты окон (WindowSnap)
+window_snap_enabled = true
+window_snap_distance_px = 10
+window_snap_to_screen = true
+window_snap_to_windows = true
+window_snap_shift_bypass = true
+window_snap_modifier = "alt"                      # alt | win | ctrl_alt | win_alt
+window_snap_lmb_action = "drag_window"            # none | drag_window | resize_window | open_action_menu | ...
+window_snap_rmb_action = "resize_window"
+window_snap_mmb_action = "open_action_menu"
+window_snap_x1_action = "none"
+window_snap_x2_action = "none"
+
 # Скриншоты
 screenshots_dir = ""
-screenshots_folder_mode = "ByProcessAndMonth"   # или "ByMonth"
+screenshots_folder_mode = "ByProcessAndMonth"     # или "ByMonth"
 screenshots_copy_to_clipboard = true
-screenshots_format = "Png"                      # WebP | Png | Jpeg
+screenshots_format = "Png"                        # WebP | Png | Jpeg
 screenshots_quality = 90
 screenshots_preview_duration_sec = 5
 
 # Alt+Tab
-alt_tab_mode = "System"                         # System | CursorMonitor | AllMonitors | SpecificMonitor
+alt_tab_mode = "System"                           # System | CursorMonitor | AllMonitors | SpecificMonitor
 alt_tab_monitor_id = ""
 
 # Панели задач
 secondary_taskbar_idle_alpha = 1
 secondary_taskbar_leave_delay_ms = 200
-secondary_taskbar_monitor_mode = "AllSecondary" # AllSecondary | AllMonitors | SpecificMonitor
+secondary_taskbar_monitor_mode = "AllSecondary"   # AllSecondary | AllMonitors | SpecificMonitor
 secondary_taskbar_monitor_id = ""
 
 # Просмотр/редактор
 image_viewer_single_instance = true
-image_viewer_wheel_mode = "Zoom"                # Zoom | Navigate
+image_viewer_wheel_mode = "zoom"                  # zoom | navigate
 image_viewer_checkerboard = true
 image_editor_cut_transparent = true
 image_editor_checkerboard = true
-image_editor_launch_mode = "ClipboardOrBlank"   # ClipboardOrBlank | FileDialog | Blank
+image_editor_launch_mode = "clipboard_or_blank"   # clipboard_or_blank | file_dialog | blank
 image_editor_default_format = "Png"
 
 # Поиск
@@ -188,6 +206,8 @@ window_memory_exclusions = [
 "Ctrl+PrintScreen" = "OpenScreenshotHistory"
 "Win+F" = "ToggleLauncher"
 "Win+Shift+E" = "OpenImageEditor"
+"Win+Shift+A" = "OpenWindowActionMenu"
+"Win+Shift+R" = "ToggleRollWindow"
 ```
 
 Значения, отсутствующие в файле, берутся из `AppConfig::default()`; числовые параметры прозрачности, интервалов и качества ограничиваются `AppConfig::sanitize()`.
@@ -218,9 +238,11 @@ easilith/
     ├── hotkeys.rs           # Команды и исполнение оконных операций, разрешение корневого окна
     ├── alt_tab.rs           # Позиция системного Alt+Tab по мониторам
     ├── window_memory.rs     # Запоминание/восстановление позиций окон по топологии
+    ├── window_snap.rs       # Прилипание окон, модификатор+мышь, меню действий над окном
+    ├── secondary_taskbar.rs # Авто-прозрачность и плавное появление панелей задач
     ├── window_filter.rs     # Фильтрация окон/классов для жестов и памяти позиций
     ├── storage.rs           # SQLite (bounded квоты, TTL, без PII/BLOB/сырых тиков), дебаунс, recovery
-    ├── config.rs            # TOML-конфиг, атомарная запись, санитизация, автозапуск, шорткаты Start Menu
+    ├── config.rs            # TOML-конфиг, атомарная запись, AppData fallback, санитизация, автозапуск
     ├── tray.rs              # Системный трей и контекстное меню демона
     ├── shortcuts.rs         # Проверка/управление ярлыками и горячими клавишами Start Menu
     ├── launcher/            # Быстрый поиск: индекс, watcher, crawler, иконки, оверлей
@@ -240,7 +262,7 @@ easilith/
 5. **TOML-правило.** В `WireEnvelope` и `AppConfig` все скалярные поля объявлены до `Option<Struct>`/map/таблиц (`toml` не сериализует скаляры после таблиц).
 6. **Re-entrancy.** `RefCell<SharedSettingsCore>` не заимствуется через Win32-вызовы, способные синхронно диспетчеризовать вложенные сообщения (`CreateWindowExW`, `DestroyWindow`, `ShowWindow`, `SetForegroundWindow`, `SetWindowPos`, `SendMessageW`, `SetCapture`, `ReleaseCapture`, `IFileOpenDialog::Show`): данные вытаскиваются в локальные переменные, заимствование снимается, вызов выполняется.
 7. **RAII.** GDI/USER-ресурсы (`UiFonts`, `Canvas`, `HICON`) освобождаются в `Drop`, включая `WM_DPICHANGED`.
-8. **Безопасность.** Named Pipe, мьютексы и shared memory защищены Protected DACL + High-Integrity SDDL (`S:(ML;;NWNR;;;HI)`), `PIPE_REJECT_REMOTE_CLIENTS`, лимит фрейма 64 КБ. Пути пользователя валидируются против symlink/reparse point и TOCTOU-состязаний. SQLite строго ограничен квотами/TTL, без PII, BLOB-изображений и сырых телеметрических тиков.
+8. **Безопасность.** Named Pipe, мьютексы и shared memory защищены Protected DACL + High-Integrity SDDL (`S:(ML;;NWNR;;;HI)`), `PIPE_REJECT_REMOTE_CLIENTS`, лимит фрейма 256 КБ. Пути пользователя валидируются против symlink/reparse point и TOCTOU-состязаний. SQLite строго ограничен квотами/TTL, без PII, BLOB-изображений и сырых телеметрических тиков.
 9. **SQLite.** Схема v2 без PII (без сырых `exe_path` и заголовков окон), ограничения памяти (`cache_size`, `mmap_size`, WAL), дебаунс-батчинг записей (~1.2 с), `trusted_schema = OFF` и автовосстановление при повреждении БД.
 
 ---

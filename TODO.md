@@ -10,21 +10,21 @@
 
 ## 1. Надёжность и исправления (Приоритет P0)
 
-- [ ] **Конфигурация (`src/config.rs`):**
-  - [ ] Добавить `#[serde(default = ...)]` ко всем оставшимся полям `AppConfig` (`enable_middle_click_transfer`, `enable_wheel_opacity`, `free_cursor_interval_ms`, `excluded_classes`, `hotkeys`), чтобы удаление или опечатка в одном поле не сбрасывали весь `config.toml`.
-  - [ ] Показывать предупреждающий тост при ошибке парсинга `config.toml` вместо молчаливого отката к `AppConfig::default()`.
-  - [ ] Реализовать fallback в `%APPDATA%\Easilith\config.toml`, если каталог рядом с `easilith.exe` доступен только для чтения (например, `C:\Program Files\Easilith`), единообразно с `windows.db` и `launcher.db`.
-- [ ] **Системные broadcast-события главного демона (`src/main.rs`, `src/tray.rs`):**
-  - [ ] Вынести приём broadcast-сообщений из `HWND_MESSAGE` в скрытое top-level окно демона (или выделенный обработчик), чтобы демон гарантированно получал `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` независимо от состояния модуля `secondary_taskbar`.
-  - [ ] На `TaskbarCreated` (рестарт `explorer.exe`) восстанавливать иконку в трее и переустанавливать `WH_MOUSE_LL` / `WH_KEYBOARD_LL`.
-  - [ ] На `WM_ENDSESSION` корректно восстанавливать скрытые/свёрнутые/borderless-окна и выполнять финальный `WAL` checkpoint.
-  - [ ] На `WM_POWERBROADCAST` (выход из сна) и `WM_DISPLAYCHANGE` проверять целостность хуков и сбрасывать кеши топологии.
-- [ ] **Неблокирующий автозапуск (`src/main.rs`):**
-  - [ ] Заменить синхронный `config::sync_autostart` в обработчике IPC `IpcRequest::ApplyConfig` на неблокирующий вариант, чтобы `schtasks.exe` в elevated-режиме не фризил главный цикл демона (`tray`, IPC, `WM_HOTKEY`).
-- [ ] **Синхронизация документации и шаблонов (`README.md`, `AGENTS.md`, `config.toml`):**
-  - [ ] Добавить модуль `WindowSnap` (`src/window_snap.rs`) в `README.md` и корневой `config.toml`.
-  - [ ] Привести дефолтные хоткеи в корневом `config.toml` в соответствие с `AppConfig::default()` (`PrintScreen = "CaptureRegion"`, `Shift+PrintScreen = "CaptureScreen"`).
-  - [ ] Обновить ссылки в `AGENTS.md` (`tabs/{sidebar,category,system}.rs` вместо `tabs/general.rs`) и лимит IPC-фрейма в `README.md` (`256 КБ` вместо `64 КБ`).
+- [x] **Конфигурация (`src/config.rs`):**
+  - [x] Добавить `#[serde(default = ...)]` ко всем оставшимся полям `AppConfig` (`enable_middle_click_transfer`, `enable_wheel_opacity`, `free_cursor_interval_ms`, `excluded_classes`, `hotkeys`), чтобы удаление или опечатка в одном поле не сбрасывали весь `config.toml`.
+  - [x] Показывать предупреждающий тост при ошибке парсинга `config.toml` вместо молчаливого отката к `AppConfig::default()`.
+  - [x] Реализовать fallback в `%APPDATA%\Easilith\config.toml`, если каталог рядом с `easilith.exe` доступен только для чтения (например, `C:\Program Files\Easilith`), единообразно с `windows.db` и `launcher.db`.
+- [x] **Системные broadcast-события главного демона (`src/main.rs`, `src/tray.rs`):**
+  - [x] Вынести приём broadcast-сообщений из `HWND_MESSAGE` в скрытое top-level окно демона (или выделенный обработчик), чтобы демон гарантированно получал `WM_QUERYENDSESSION`, `WM_ENDSESSION`, `TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` независимо от состояния модуля `secondary_taskbar`.
+  - [x] На `TaskbarCreated` (рестарт `explorer.exe`) восстанавливать иконку в трее и переустанавливать `WH_MOUSE_LL` / `WH_KEYBOARD_LL`.
+  - [x] На `WM_ENDSESSION` корректно восстанавливать скрытые/свёрнутые/borderless-окна и выполнять финальный `WAL` checkpoint.
+  - [x] На `WM_POWERBROADCAST` (выход из сна) и `WM_DISPLAYCHANGE` проверять целостность хуков и сбрасывать кеши топологии.
+- [x] **Неблокирующий автозапуск (`src/main.rs`):**
+  - [x] Заменить синхронный `config::sync_autostart` в обработчике IPC `IpcRequest::ApplyConfig` на неблокирующий вариант, чтобы `schtasks.exe` в elevated-режиме не фризил главный цикл демона (`tray`, IPC, `WM_HOTKEY`).
+- [x] **Синхронизация документации и шаблонов (`README.md`, `AGENTS.md`, `config.toml`):**
+  - [x] Добавить модуль `WindowSnap` (`src/window_snap.rs`) в `README.md` и корневой `config.toml`.
+  - [x] Привести дефолтные хоткеи в корневом `config.toml` в соответствие с `AppConfig::default()` (`PrintScreen = "CaptureRegion"`, `Shift+PrintScreen = "CaptureScreen"`).
+  - [x] Обновить ссылки в `AGENTS.md` (`tabs/{sidebar,category,system}.rs` вместо `tabs/general.rs`) и лимит IPC-фрейма в `README.md` (`256 КБ` вместо `64 КБ`).
 
 ---
 

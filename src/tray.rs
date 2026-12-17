@@ -134,7 +134,7 @@ impl TrayController {
                         LAST_TRAY_MENU_CLOSE_MS.store(0, Ordering::Relaxed);
                         return;
                     }
-                    // SAFETY: Posts custom message to the daemon's HWND_MESSAGE control window.
+                    // SAFETY: Posts custom message to the daemon's hidden control window.
                     unsafe {
                         if daemon_hwnd_raw != 0 {
                             let _ = PostMessageW(
@@ -149,7 +149,7 @@ impl TrayController {
                 (MouseButton::Right, MouseButtonState::Up) => {
                     let x = position.x.round() as i32;
                     let y = position.y.round() as i32;
-                    // SAFETY: Posts custom message to the daemon's HWND_MESSAGE control window.
+                    // SAFETY: Posts custom message to the daemon's hidden control window.
                     unsafe {
                         if daemon_hwnd_raw != 0 {
                             let _ = PostMessageW(
@@ -560,9 +560,9 @@ pub fn open_tray_menu(
     }
 }
 
-/// Destroys any open tray popup on the daemon main UI thread during shutdown
-/// and closes any open standalone Screenshot History window.
-pub fn close_open_windows() {
+/// Destroys only the transient tray popup window on the daemon main UI thread
+/// (for example before recreating the tray icon on `TaskbarCreated`).
+pub fn close_tray_popup() {
     // SAFETY: Must be called on the main UI thread that owns the tray popup HWND.
     unsafe {
         let tray_raw = ACTIVE_TRAY_MENU_HWND.swap(0, Ordering::SeqCst);
@@ -572,6 +572,15 @@ pub fn close_open_windows() {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+}
+
+/// Destroys any open tray popup on the daemon main UI thread during shutdown
+/// and closes any open standalone Screenshot History window.
+pub fn close_open_windows() {
+    close_tray_popup();
+    // SAFETY: Closes any standalone Screenshot History top-level window asynchronously.
+    unsafe {
         let history_hwnd = crate::screenshots::find_history_window();
         if !history_hwnd.0.is_null() {
             let _ = PostMessageW(history_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));

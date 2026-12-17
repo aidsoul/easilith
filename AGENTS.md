@@ -32,8 +32,8 @@ Easilith is a native Windows 10/11 desktop utility written in pure Rust against 
 **CRITICAL RULE — NEVER VIOLATE:**
 - **Every module's settings MUST live on its own dedicated module page** (`InlineModuleView` in `src/settings_ui/module_window.rs`, laid out by `ModuleWindowLayout` in `src/settings_ui/layout.rs`).
 - **NEVER place module-specific configuration controls inline on the Overview page or inside fake in-canvas modal overlays.**
-- **Overview Page (`src/settings_ui/tabs/general.rs` inside `EasilithSettingsWindow`) responsibilities ONLY:**
-  - Single unified instant-apply overview: system-wide settings (`run_at_startup`), unified list of all modules (`ModuleId::ALL`) with master enable/disable switches, live runtime status summaries, `"Настроить"` buttons to enter a module page, and a collapsible process RAM telemetry spoiler.
+- **Overview / Category & System Tabs (`src/settings_ui/tabs/{sidebar,category,system}.rs` inside `EasilithSettingsWindow`) responsibilities ONLY:**
+  - Unified instant-apply navigation & overview: sidebar categories, system-wide settings (`run_at_startup`, process RAM telemetry), and module cards (`ModuleId::ALL`) with master enable/disable switches, live runtime status summaries, and `"Настроить"` buttons to enter a module page.
 - **Inline Module Page (`InlineModuleView` inside `EasilithSettingsWindow`) responsibilities:**
   - Hosted inside the single `EasilithSettingsWindow` (`src/settings_ui/mod.rs`), sharing `Rc<RefCell<SharedSettingsCore>>` and the single `IpcClient` (no extra Named Pipes or duplicate windows).
   - Entered via `SettingsDialogState::enter_module(module)` and exited via `leave_module()` (back button / `Esc`), resizing the window to `active_client_size()` with Win11 dark DWM frame and Per-Monitor DPI v2 scaling (`WM_DPICHANGED` + `AdjustWindowRectExForDpi`).

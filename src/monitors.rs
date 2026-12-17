@@ -121,6 +121,14 @@ fn hw_id_cache() -> &'static Mutex<Option<CachedHwIds>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Drops cached `EnumDisplayDevicesW` hardware IDs so subsequent topology queries re-probe
+/// active monitors after `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, or `TaskbarCreated`.
+pub fn invalidate_hw_id_cache() {
+    if let Ok(mut guard) = hw_id_cache().lock() {
+        *guard = None;
+    }
+}
+
 /// Enumerates active monitors with stable hardware `DeviceID` (`EnumDisplayDevicesW`),
 /// skipping expensive CCD EDID friendly-name queries (`QueryDisplayConfig`) and caching
 /// `EnumDisplayDevicesW` lookups while the active `(HMONITOR, gdi_name)` set is unchanged.

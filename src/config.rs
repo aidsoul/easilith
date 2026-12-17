@@ -11,7 +11,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -24,11 +27,13 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
-    SHGetKnownFolderPath, FOLDERID_Documents, FOLDERID_Pictures, KNOWN_FOLDER_FLAG,
+    SHGetKnownFolderPath, FOLDERID_Documents, FOLDERID_Pictures, FOLDERID_RoamingAppData,
+    KNOWN_FOLDER_FLAG,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
 
 const MAX_CONFIG_FILE_BYTES: u64 = 256 * 1024; // 256 KB limit matching MAX_IPC_FRAME_BYTES
+const APPDATA_SUBDIR: &str = "Easilith";
 const MAX_EXCLUSION_ITEMS: usize = 256;
 const MAX_IDENTIFIER_LEN: usize = 260;
 const AUTOSTART_TASK_NAME: &str = "Easilith";
@@ -199,6 +204,19 @@ fn default_taskbar_monitor_mode() -> TaskbarMonitorMode {
     TaskbarMonitorMode::AllSecondary
 }
 
+fn default_free_cursor_interval_ms() -> u64 {
+    16
+}
+
+fn default_excluded_classes() -> Vec<String> {
+    vec![
+        "Shell_TrayWnd".into(),
+        "Shell_SecondaryTrayWnd".into(),
+        "Progman".into(),
+        "WorkerW".into(),
+    ]
+}
+
 fn default_window_memory_exclusions() -> Vec<String> {
     vec![
         "explorer.exe".into(),
@@ -208,6 +226,33 @@ fn default_window_memory_exclusions() -> Vec<String> {
         "StartMenuExperienceHost.exe".into(),
         "TextInputHost.exe".into(),
     ]
+}
+
+fn default_hotkeys() -> HashMap<String, CommandAction> {
+    let mut hotkeys = HashMap::new();
+    hotkeys.insert("Alt+Backquote".into(), CommandAction::ToggleFreeCursor);
+    hotkeys.insert("Win+Shift+X".into(), CommandAction::MoveToNextMonitor);
+    hotkeys.insert("Win+Shift+Z".into(), CommandAction::MoveToPrevMonitor);
+    hotkeys.insert("Win+Shift+S".into(), CommandAction::SwapMonitorWindows);
+    hotkeys.insert("Win+Shift+T".into(), CommandAction::ToggleAlwaysOnTop);
+    hotkeys.insert(
+        "Win+Shift+B".into(),
+        CommandAction::ToggleBorderlessFullscreen,
+    );
+    hotkeys.insert("Win+Shift+M".into(), CommandAction::MinimizeToTray);
+    hotkeys.insert("Win+Shift+C".into(), CommandAction::CenterWindow);
+    hotkeys.insert("PrintScreen".into(), CommandAction::CaptureRegion);
+    hotkeys.insert("Shift+PrintScreen".into(), CommandAction::CaptureScreen);
+    hotkeys.insert("Alt+PrintScreen".into(), CommandAction::CaptureActiveWindow);
+    hotkeys.insert(
+        "Ctrl+PrintScreen".into(),
+        CommandAction::OpenScreenshotHistory,
+    );
+    hotkeys.insert("Win+F".into(), CommandAction::ToggleLauncher);
+    hotkeys.insert("Win+Shift+E".into(), CommandAction::OpenImageEditor);
+    hotkeys.insert("Win+Shift+A".into(), CommandAction::OpenWindowActionMenu);
+    hotkeys.insert("Win+Shift+R".into(), CommandAction::ToggleRollWindow);
+    hotkeys
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,7 +594,9 @@ pub struct AppConfig {
     #[serde(default = "default_screenshots_preview_duration_sec")]
     pub screenshots_preview_duration_sec: u8,
 
+    #[serde(default = "default_true")]
     pub enable_middle_click_transfer: bool,
+    #[serde(default = "default_true")]
     pub enable_wheel_opacity: bool,
     #[serde(default = "default_transfer_trigger")]
     pub transfer_trigger: String,
@@ -557,6 +604,7 @@ pub struct AppConfig {
     pub opacity_up_trigger: String,
     #[serde(default = "default_opacity_down_trigger")]
     pub opacity_down_trigger: String,
+    #[serde(default = "default_free_cursor_interval_ms")]
     pub free_cursor_interval_ms: u64,
     #[serde(default = "default_true")]
     pub run_at_startup: bool,
@@ -592,38 +640,16 @@ pub struct AppConfig {
     pub window_snap_x1_action: SnapMouseAction,
     #[serde(default = "default_window_snap_none")]
     pub window_snap_x2_action: SnapMouseAction,
+    #[serde(default = "default_excluded_classes")]
     pub excluded_classes: Vec<String>,
     #[serde(default = "default_window_memory_exclusions")]
     pub window_memory_exclusions: Vec<String>,
+    #[serde(default = "default_hotkeys")]
     pub hotkeys: HashMap<String, CommandAction>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let mut hotkeys = HashMap::new();
-        hotkeys.insert("Alt+Backquote".into(), CommandAction::ToggleFreeCursor);
-        hotkeys.insert("Win+Shift+X".into(), CommandAction::MoveToNextMonitor);
-        hotkeys.insert("Win+Shift+Z".into(), CommandAction::MoveToPrevMonitor);
-        hotkeys.insert("Win+Shift+S".into(), CommandAction::SwapMonitorWindows);
-        hotkeys.insert("Win+Shift+T".into(), CommandAction::ToggleAlwaysOnTop);
-        hotkeys.insert(
-            "Win+Shift+B".into(),
-            CommandAction::ToggleBorderlessFullscreen,
-        );
-        hotkeys.insert("Win+Shift+M".into(), CommandAction::MinimizeToTray);
-        hotkeys.insert("Win+Shift+C".into(), CommandAction::CenterWindow);
-        hotkeys.insert("PrintScreen".into(), CommandAction::CaptureRegion);
-        hotkeys.insert("Shift+PrintScreen".into(), CommandAction::CaptureScreen);
-        hotkeys.insert("Alt+PrintScreen".into(), CommandAction::CaptureActiveWindow);
-        hotkeys.insert(
-            "Ctrl+PrintScreen".into(),
-            CommandAction::OpenScreenshotHistory,
-        );
-        hotkeys.insert("Win+F".into(), CommandAction::ToggleLauncher);
-        hotkeys.insert("Win+Shift+E".into(), CommandAction::OpenImageEditor);
-        hotkeys.insert("Win+Shift+A".into(), CommandAction::OpenWindowActionMenu);
-        hotkeys.insert("Win+Shift+R".into(), CommandAction::ToggleRollWindow);
-
         Self {
             enable_titlebar_gestures: true,
             enable_hotkeys: true,
@@ -662,7 +688,7 @@ impl Default for AppConfig {
             transfer_trigger: default_transfer_trigger(),
             opacity_up_trigger: default_opacity_up_trigger(),
             opacity_down_trigger: default_opacity_down_trigger(),
-            free_cursor_interval_ms: 16,
+            free_cursor_interval_ms: default_free_cursor_interval_ms(),
             run_at_startup: true,
             auto_create_start_menu_shortcuts: true,
             alt_tab_mode: default_alt_tab_mode(),
@@ -680,46 +706,113 @@ impl Default for AppConfig {
             window_snap_mmb_action: default_window_snap_mmb(),
             window_snap_x1_action: default_window_snap_none(),
             window_snap_x2_action: default_window_snap_none(),
-            excluded_classes: vec![
-                "Shell_TrayWnd".into(),
-                "Shell_SecondaryTrayWnd".into(),
-                "Progman".into(),
-                "WorkerW".into(),
-            ],
+            excluded_classes: default_excluded_classes(),
             window_memory_exclusions: default_window_memory_exclusions(),
-            hotkeys,
+            hotkeys: default_hotkeys(),
         }
     }
 }
 
 impl AppConfig {
-    /// Resolves `file_name` strictly next to the executable image rather than the mutable CWD,
-    /// rejects symlink targets, enforces a 64 KB cap, and avoids clobbering malformed user configs.
+    /// Resolves `file_name` next to the executable image (with fallback to
+    /// `%APPDATA%\Easilith\<file_name>` when `<exe_dir>` is read-only), rejects symlink targets,
+    /// enforces a 256 KB cap, and avoids clobbering malformed user configs.
     pub fn load_or_default(file_name: &str) -> Self {
-        let safe_path = resolve_config_path(file_name);
+        Self::load_or_default_with_warning(file_name).0
+    }
 
-        match fs::symlink_metadata(&safe_path) {
-            Ok(meta) => {
-                if !meta.file_type().is_symlink()
-                    && meta.is_file()
-                    && meta.len() <= MAX_CONFIG_FILE_BYTES
-                {
-                    if let Ok(raw) = fs::read_to_string(&safe_path) {
-                        if let Ok(mut parsed) = toml::from_str::<Self>(&raw) {
-                            parsed.sanitize();
-                            return parsed;
-                        }
-                    }
-                }
-                // Preserve an existing malformed/unreadable config instead of silently overwriting it.
-                Self::default()
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    /// Loads configuration with the same portable-first / AppData-fallback rules as `windows.db`
+    /// and `launcher.db`, returning an optional user-facing warning message if an existing
+    /// `config.toml` failed validation or TOML parsing.
+    pub fn load_or_default_with_warning(file_name: &str) -> (Self, Option<String>) {
+        let portable_path = resolve_config_path(file_name);
+        let appdata_path = resolve_appdata_config_path(file_name);
+
+        let portable_exists = fs::symlink_metadata(&portable_path).is_ok();
+        let appdata_exists = appdata_path
+            .as_ref()
+            .is_some_and(|p| fs::symlink_metadata(p).is_ok());
+
+        let target_path = match (portable_exists, appdata_exists, appdata_path.as_ref()) {
+            (true, true, Some(ap)) if !is_existing_file_writable(&portable_path) => ap.clone(),
+            (true, _, _) => portable_path,
+            (false, true, Some(ap)) => ap.clone(),
+            (false, false, _) => {
                 let default_cfg = Self::default();
                 let _ = default_cfg.save(file_name);
-                default_cfg
+                return (default_cfg, None);
             }
-            Err(_) => Self::default(),
+            (false, true, None) => portable_path,
+        };
+
+        Self::load_from_checked_path(&target_path)
+    }
+
+    fn load_from_checked_path(path: &Path) -> (Self, Option<String>) {
+        if reject_symlink_path(path, "Refusing to read config through a symbolic link").is_err() {
+            return (
+                Self::default(),
+                Some(
+                    "Файл config.toml является символической ссылкой или расположен в небезопасном каталоге. Используются настройки по умолчанию."
+                        .into(),
+                ),
+            );
+        }
+
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return (
+                        Self::default(),
+                        Some(
+                            "Некорректный тип файла config.toml. Используются настройки по умолчанию."
+                                .into(),
+                        ),
+                    );
+                }
+                if meta.len() > MAX_CONFIG_FILE_BYTES {
+                    return (
+                        Self::default(),
+                        Some(
+                            "Файл config.toml превышает лимит 256 КБ. Используются настройки по умолчанию; исходный файл сохранён."
+                                .into(),
+                        ),
+                    );
+                }
+                match fs::read_to_string(path) {
+                    Ok(raw) => match toml::from_str::<Self>(&raw) {
+                        Ok(mut parsed) => {
+                            parsed.sanitize();
+                            (parsed, None)
+                        }
+                        Err(err) => {
+                            // Preserve an existing malformed config instead of silently overwriting it.
+                            let detail = format_toml_parse_error(&err);
+                            (
+                                Self::default(),
+                                Some(format!(
+                                    "Ошибка разбора config.toml ({}). Используются настройки по умолчанию; исходный файл не перезаписан.",
+                                    detail
+                                )),
+                            )
+                        }
+                    },
+                    Err(err) => (
+                        Self::default(),
+                        Some(format!(
+                            "Не удалось прочитать config.toml ({}). Используются настройки по умолчанию.",
+                            err
+                        )),
+                    ),
+                }
+            }
+            Err(err) => (
+                Self::default(),
+                Some(format!(
+                    "Не удалось открыть config.toml ({}). Используются настройки по умолчанию.",
+                    err
+                )),
+            ),
         }
     }
 
@@ -974,25 +1067,34 @@ impl AppConfig {
     }
 
     pub fn save(&self, file_name: &str) -> std::io::Result<()> {
-        let safe_path = resolve_config_path(file_name);
-        reject_symlink_path(&safe_path, "Refusing to write config through a symbolic link")?;
-
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let portable_path = resolve_config_path(file_name);
 
-        let tmp_path = write_atomic_temp_config(&safe_path, serialized.as_bytes())?;
-        // Re-check target immediately before rename to narrow TOCTOU window.
-        if let Err(err) =
-            reject_symlink_path(&safe_path, "Refusing to overwrite symbolic link config")
-        {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+        match try_save_config_bytes(&portable_path, serialized.as_bytes()) {
+            Ok(()) => Ok(()),
+            Err(SaveAttemptError::Symlink(err)) => Err(err),
+            Err(SaveAttemptError::Io(err)) if is_readonly_or_access_denied(&err) => {
+                let Some(appdata_path) = resolve_appdata_config_path(file_name) else {
+                    return Err(err);
+                };
+                if let Some(app_dir) = appdata_path.parent() {
+                    reject_symlink_path(
+                        app_dir,
+                        "Refusing to create AppData config directory through a symbolic link",
+                    )?;
+                    fs::create_dir_all(app_dir)?;
+                    reject_symlink_path(
+                        app_dir,
+                        "Refusing to write config into a symlinked AppData directory",
+                    )?;
+                }
+                try_save_config_bytes(&appdata_path, serialized.as_bytes()).map_err(|e| match e {
+                    SaveAttemptError::Symlink(io_err) | SaveAttemptError::Io(io_err) => io_err,
+                })
+            }
+            Err(SaveAttemptError::Io(err)) => Err(err),
         }
-        if let Err(err) = fs::rename(&tmp_path, &safe_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
     }
 
     pub fn hotkey_for_action(&self, target: CommandAction) -> Option<HotkeyBinding> {
@@ -1282,6 +1384,59 @@ pub(crate) fn reject_symlink_path(path: &Path, err_msg: &str) -> std::io::Result
     Ok(())
 }
 
+enum SaveAttemptError {
+    Symlink(std::io::Error),
+    Io(std::io::Error),
+}
+
+fn is_readonly_or_access_denied(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Windows ERROR_ACCESS_DENIED (5) or ERROR_WRITE_PROTECT (19).
+    matches!(err.raw_os_error(), Some(5) | Some(19))
+}
+
+fn is_existing_file_writable(path: &Path) -> bool {
+    if reject_symlink_path(path, "Refusing symlink config").is_err() {
+        return false;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(windows)]
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    opts.open(path).is_ok()
+}
+
+fn format_toml_parse_error(err: &toml::de::Error) -> String {
+    let raw = err.to_string();
+    let first_line = raw
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("синтаксическая ошибка")
+        .trim();
+    first_line.chars().take(140).collect()
+}
+
+fn try_save_config_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), SaveAttemptError> {
+    reject_symlink_path(target_path, "Refusing to write config through a symbolic link")
+        .map_err(SaveAttemptError::Symlink)?;
+
+    let tmp_path = write_atomic_temp_config(target_path, bytes).map_err(SaveAttemptError::Io)?;
+    // Re-check target immediately before rename to narrow TOCTOU window.
+    if let Err(err) =
+        reject_symlink_path(target_path, "Refusing to overwrite symbolic link config")
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SaveAttemptError::Symlink(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SaveAttemptError::Io(err));
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_config_path(file_name: &str) -> PathBuf {
     let clean_name = Path::new(file_name)
         .file_name()
@@ -1293,6 +1448,25 @@ pub(crate) fn resolve_config_path(file_name: &str) -> PathBuf {
         }
     }
     PathBuf::from(clean_name)
+}
+
+pub(crate) fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(path) = query_known_folder_path(&FOLDERID_RoamingAppData) {
+            return Some(path);
+        }
+    }
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn resolve_appdata_config_path(file_name: &str) -> Option<PathBuf> {
+    let clean_name = Path::new(file_name)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("config.toml"));
+    resolve_roaming_appdata_dir().map(|dir| dir.join(APPDATA_SUBDIR).join(clean_name))
 }
 
 /// Resolves the default screenshots root folder next to the executable (`<exe_dir>\Screenshots`).
@@ -1438,21 +1612,46 @@ pub fn validate_autostart_location() -> std::io::Result<()> {
     verify_autostart_binary_location(&exe_path)
 }
 
+static AUTOSTART_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Non-blocking autostart synchronization for UI threads:
 /// - Under standard user (`asInvoker`), updates `HKCU\...\Run` inline (~0.05 ms, zero subprocess).
 /// - Under elevated Admin, validates location synchronously and executes `schtasks.exe` on a
 ///   short-lived background thread so neither the daemon nor Settings UI thread stalls.
 pub fn sync_autostart_nonblocking(enabled: bool) -> std::io::Result<()> {
+    sync_autostart_nonblocking_inner(enabled, false)
+}
+
+/// Same as `sync_autostart_nonblocking`, additionally surfacing a background warning toast
+/// if elevated `schtasks.exe` execution fails after returning to the caller.
+pub fn sync_autostart_nonblocking_notify(enabled: bool) -> std::io::Result<()> {
+    sync_autostart_nonblocking_inner(enabled, true)
+}
+
+fn sync_autostart_nonblocking_inner(enabled: bool, notify_on_error: bool) -> std::io::Result<()> {
     if enabled {
         validate_autostart_location()?;
     }
+    let sync_gen = AUTOSTART_SYNC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if !crate::ipc::is_process_elevated() {
         return sync_autostart(enabled);
     }
     let _ = std::thread::Builder::new()
         .name("easilith-autostart".into())
         .spawn(move || {
-            let _ = sync_autostart(enabled);
+            if AUTOSTART_SYNC_GEN.load(Ordering::SeqCst) != sync_gen {
+                return;
+            }
+            if let Err(err) = sync_autostart(enabled) {
+                if notify_on_error && AUTOSTART_SYNC_GEN.load(Ordering::SeqCst) == sync_gen {
+                    crate::ui_common::toast::notify_background_toast(
+                        &crate::ui_common::toast::toast_warning(
+                            "Ошибка автозагрузки",
+                            format!("{}", err),
+                        ),
+                    );
+                }
+            }
         });
     Ok(())
 }
