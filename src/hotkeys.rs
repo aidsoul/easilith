@@ -667,3 +667,101 @@ fn swap_top_windows_across_monitors(fg_hwnd: HWND) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn hotkey_binding_parse_canonical_and_bare_key_policy() {
+        // Bare typing keys must be rejected as global hotkeys.
+        assert_eq!(HotkeyBinding::parse("A"), None);
+        assert_eq!(HotkeyBinding::parse("Space"), None);
+        assert_eq!(HotkeyBinding::parse("Enter"), None);
+        assert_eq!(HotkeyBinding::parse(""), None);
+        assert_eq!(HotkeyBinding::parse("Ctrl+"), None);
+
+        // Bare function keys and PrintScreen are allowed globally.
+        let f12 = HotkeyBinding::parse("f12").expect("F12 must parse");
+        assert_eq!(f12.modifiers, 0);
+        assert_eq!(f12.format_canonical(), "F12");
+
+        let prtsc = HotkeyBinding::parse("prtsc").expect("PrintScreen must parse");
+        assert_eq!(prtsc.modifiers, 0);
+        assert_eq!(prtsc.format_canonical(), "PrintScreen");
+
+        // Canonical modifier order is Win+Ctrl+Alt+Shift.
+        let combo = HotkeyBinding::parse("shift + super + alt + ctrl + `")
+            .expect("combo with backquote must parse");
+        assert_eq!(combo.modifiers, MOD_WIN | MOD_CTRL | MOD_ALT | MOD_SHIFT);
+        assert_eq!(combo.format_canonical(), "Win+Ctrl+Alt+Shift+Backquote");
+        assert_eq!(combo.format_display(), "Win+Ctrl+Alt+Shift+`");
+        assert_eq!(
+            HotkeyBinding::parse(&combo.format_canonical()),
+            Some(combo)
+        );
+    }
+
+    #[test]
+    fn titlebar_trigger_parse_pack_roundtrip_and_lmb_guard() {
+        // Bare LeftClick must be rejected so normal window dragging/clicking isn't hijacked.
+        assert_eq!(TitlebarTrigger::parse("LeftClick"), None);
+        assert_eq!(TitlebarTrigger::parse("lmb"), None);
+
+        let alt_lmb = TitlebarTrigger::parse("alt+lmb").expect("Alt+LeftClick allowed");
+        assert_eq!(alt_lmb.format_canonical(), "Alt+LeftClick");
+
+        let samples = [
+            "MiddleClick",
+            "Ctrl+RightClick",
+            "Alt+LeftClick",
+            "Shift+MouseX1",
+            "Win+MouseX2",
+            "WheelUp",
+            "Ctrl+Alt+WheelDown",
+            "Alt+F2",
+        ];
+        for spec in samples {
+            let parsed = TitlebarTrigger::parse(spec).expect("valid trigger");
+            let packed = parsed.pack();
+            let unpacked = TitlebarTrigger::unpack(packed).expect("unpack succeeds");
+            assert_eq!(unpacked, parsed);
+            assert_eq!(
+                TitlebarTrigger::parse(&parsed.format_canonical()),
+                Some(parsed)
+            );
+        }
+        assert_eq!(TitlebarTrigger::unpack(0), None);
+    }
+
+    #[test]
+    fn hotkey_conflict_resolution_and_sanitize() {
+        let mut cfg = AppConfig::default();
+        let prev_binding = cfg
+            .hotkey_for_action(CommandAction::MoveToPrevMonitor)
+            .expect("default MoveToPrevMonitor binding");
+
+        // Assigning MoveToPrevMonitor's combo to MoveToNextMonitor must displace MoveToPrevMonitor.
+        let displaced = cfg.set_hotkey_for_action(CommandAction::MoveToNextMonitor, prev_binding);
+        assert_eq!(displaced, Some(CommandAction::MoveToPrevMonitor));
+        assert_eq!(cfg.hotkey_for_action(CommandAction::MoveToPrevMonitor), None);
+        assert_eq!(
+            cfg.hotkey_for_action(CommandAction::MoveToNextMonitor),
+            Some(prev_binding)
+        );
+
+        // Sanitize deduplicates conflicting actions/combos and rejects bare keys.
+        cfg.hotkeys.clear();
+        cfg.hotkeys
+            .insert("A".into(), CommandAction::CenterWindow);
+        cfg.hotkeys
+            .insert("control+shift+c".into(), CommandAction::CenterWindow);
+        cfg.hotkeys
+            .insert("Ctrl+Shift+C".into(), CommandAction::LowerWindow);
+        cfg.sanitize();
+        assert_eq!(cfg.hotkeys.len(), 1);
+        assert!(cfg.hotkeys.contains_key("Ctrl+Shift+C"));
+    }
+}
+

@@ -328,6 +328,10 @@ fn is_corruption_error(err: &rusqlite::Error) -> bool {
 /// Safely quarantines a corrupted database file (and removes stale WAL/SHM/journal sidecars)
 /// so Easilith can automatically recreate a clean database instead of failing silently forever.
 fn quarantine_corrupt_db(db_path: &Path) {
+    crate::diag_log::log_warn(
+        "storage",
+        format!("Quarantining corrupt SQLite DB at {}", db_path.display()),
+    );
     if reject_db_and_sidecar_symlinks(db_path).is_err() {
         return;
     }
@@ -363,11 +367,22 @@ fn quarantine_corrupt_db(db_path: &Path) {
 /// Automatically quarantines and recreates the database if file corruption is detected.
 fn open_portable_or_appdata_db() -> rusqlite::Result<Connection> {
     let portable_path = resolve_config_path(DB_FILE_NAME);
-    if let Ok(conn) = open_with_recovery(&portable_path) {
-        return Ok(conn);
+    match open_with_recovery(&portable_path) {
+        Ok(conn) => return Ok(conn),
+        Err(err) => {
+            crate::diag_log::log_warn(
+                "storage",
+                format!(
+                    "Portable SQLite DB open failed ({}), falling back to AppData: {}",
+                    portable_path.display(),
+                    err
+                ),
+            );
+        }
     }
 
     let Some(roaming) = resolve_roaming_appdata_dir() else {
+        crate::diag_log::log_error("storage", "Failed to resolve Roaming AppData directory for SQLite");
         return Err(rusqlite::Error::InvalidPath(portable_path));
     };
     let app_dir = roaming.join(APPDATA_SUBDIR);
@@ -382,7 +397,11 @@ fn open_portable_or_appdata_db() -> rusqlite::Result<Connection> {
         return Err(rusqlite::Error::InvalidPath(app_dir));
     }
 
-    open_with_recovery(&app_dir.join(DB_FILE_NAME))
+    let res = open_with_recovery(&app_dir.join(DB_FILE_NAME));
+    if let Err(ref err) = res {
+        crate::diag_log::log_error("storage", format!("AppData SQLite DB open failed: {}", err));
+    }
+    res
 }
 
 fn open_with_recovery(db_path: &Path) -> rusqlite::Result<Connection> {
@@ -820,8 +839,12 @@ impl PendingWriteBatch {
         let touches = std::mem::take(&mut self.touches);
         self.first_dirty_at = None;
 
-        let Ok(tx) = conn.transaction() else {
-            return;
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(err) => {
+                crate::diag_log::log_error("storage", format!("Failed to begin write transaction: {}", err));
+                return;
+            }
         };
 
         if !upserts.is_empty() {
@@ -885,7 +908,9 @@ impl PendingWriteBatch {
             }
         }
 
-        let _ = tx.commit();
+        if let Err(err) = tx.commit() {
+            crate::diag_log::log_error("storage", format!("Failed to commit write batch: {}", err));
+        }
 
         if *writes_since_cap_check >= 32 {
             *writes_since_cap_check = 0;
@@ -1005,3 +1030,181 @@ fn run_storage_worker(
          PRAGMA wal_checkpoint(TRUNCATE);",
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_record(app_key: &str, last_used: u64) -> WindowStorageRecord {
+        WindowStorageRecord {
+            app_key: app_key.into(),
+            monitor_topology: "mon0:1920x1080".into(),
+            monitor_id: "mon0".into(),
+            x: 100,
+            y: 120,
+            width: 800,
+            height: 600,
+            work_left: 0,
+            work_top: 0,
+            work_right: 1920,
+            work_bottom: 1040,
+            saved_dpi: 96,
+            is_maximized: false,
+            is_excluded: false,
+            last_used,
+        }
+    }
+
+    #[test]
+    fn window_storage_record_validation() {
+        let ok = sample_record("notepad.exe::Notepad", 1_700_000_000);
+        assert!(ok.is_valid());
+
+        let mut empty_key = ok.clone();
+        empty_key.app_key.clear();
+        assert!(!empty_key.is_valid());
+
+        let mut huge_key = ok.clone();
+        huge_key.monitor_id = "x".repeat(MAX_KEY_BYTES + 1);
+        assert!(!huge_key.is_valid());
+
+        let mut zero_w = ok.clone();
+        zero_w.width = 0;
+        assert!(!zero_w.is_valid());
+
+        let mut out_of_bounds = ok.clone();
+        out_of_bounds.x = MAX_COORD_ABS - 10;
+        out_of_bounds.width = 100;
+        assert!(!out_of_bounds.is_valid());
+
+        let mut overflow = ok;
+        overflow.x = i32::MAX;
+        overflow.width = 10;
+        assert!(!overflow.is_valid());
+    }
+
+    #[test]
+    fn sqlite_migrate_v1_to_v2_drops_pii_and_filters_invalid_rows() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE windows (
+                app_key TEXT NOT NULL,
+                monitor_topology TEXT NOT NULL,
+                monitor_id TEXT NOT NULL,
+                exe_path TEXT NOT NULL,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                work_left INTEGER NOT NULL,
+                work_top INTEGER NOT NULL,
+                work_right INTEGER NOT NULL,
+                work_bottom INTEGER NOT NULL,
+                saved_dpi INTEGER NOT NULL,
+                is_maximized INTEGER NOT NULL,
+                is_excluded INTEGER NOT NULL,
+                last_used INTEGER NOT NULL,
+                PRIMARY KEY (app_key, monitor_topology)
+            );
+            INSERT INTO windows VALUES (
+                'notepad.exe::Notepad', 'topo1', 'mon1', 'C:\\Users\\Alice\\notepad.exe',
+                50, 60, 800, 600, 0, 0, 1920, 1040, 72, 5, 0, 1000
+            );
+            INSERT INTO windows VALUES (
+                'bad.exe::Bad', 'topo1', 'mon1', 'C:\\bad.exe',
+                0, 0, 0, 100, 0, 0, 1920, 1040, 96, 0, 0, 1000
+            );
+            PRAGMA user_version = 1;",
+        )
+        .expect("seed v1 schema");
+
+        migrate_schema(&mut conn).expect("migrate v1 -> v2");
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("query user_version");
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        // Verify `exe_path` PII column was physically removed.
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(windows)")
+            .expect("table_info");
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query cols")
+            .flatten()
+            .collect();
+        assert!(!cols.iter().any(|c| c == "exe_path"));
+
+        // Verify valid row survived with sanitized DPI/flags and invalid row was dropped.
+        let loaded = load_all_windows(&conn);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].app_key, "notepad.exe::Notepad");
+        assert_eq!(loaded[0].saved_dpi, 96);
+        assert!(loaded[0].is_maximized);
+    }
+
+    #[test]
+    fn sqlite_lru_cap_evicts_oldest_non_excluded_rows() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        migrate_schema(&mut conn).expect("init v2 schema");
+
+        let tx = conn.transaction().expect("begin tx");
+        for i in 1..=(MAX_WINDOW_ENTRIES + 5) {
+            let key = format!("app{i}.exe::Class{i}");
+            tx.execute(
+                "INSERT INTO windows (
+                    app_key, monitor_topology, monitor_id,
+                    x, y, width, height,
+                    work_left, work_top, work_right, work_bottom, saved_dpi,
+                    is_maximized, is_excluded, last_used
+                 ) VALUES (?1, 't', 'm', 10, 10, 200, 200, 0, 0, 1920, 1080, 96, 0, 0, ?2)",
+                params![key, i as i64],
+            )
+            .expect("insert active row");
+        }
+        // Excluded rows must never be counted or evicted by the LRU cap.
+        tx.execute(
+            "INSERT INTO windows (
+                app_key, monitor_topology, monitor_id,
+                x, y, width, height,
+                work_left, work_top, work_right, work_bottom, saved_dpi,
+                is_maximized, is_excluded, last_used
+             ) VALUES ('excluded.exe::Excl', 't', 'm', 10, 10, 200, 200, 0, 0, 1920, 1080, 96, 0, 1, 0)",
+            [],
+        )
+        .expect("insert excluded row");
+        tx.commit().expect("commit tx");
+
+        let evicted = db_enforce_window_cap(&conn);
+        assert_eq!(evicted, 5);
+
+        let remaining_active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM windows WHERE is_excluded = 0",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count active");
+        assert_eq!(remaining_active as usize, MAX_WINDOW_ENTRIES);
+
+        let min_active_last_used: i64 = conn
+            .query_row(
+                "SELECT MIN(last_used) FROM windows WHERE is_excluded = 0",
+                [],
+                |r| r.get(0),
+            )
+            .expect("min last_used");
+        assert_eq!(min_active_last_used, 6);
+
+        let excluded_still_present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM windows WHERE is_excluded = 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count excluded");
+        assert_eq!(excluded_still_present, 1);
+    }
+}
+

@@ -30,19 +30,19 @@
 
 ## 2. Инженерное качество и рефакторинг (Приоритет P1)
 
-- [ ] **Юнит-тесты (`#[cfg(test)]`) для Win32-независимой логики:**
-  - [ ] `src/config.rs`: `AppConfig::sanitize()`, проверка отсутствующих полей (`#[serde(default)]`), TOML round-trip (защита от `ValueAfterTable`).
-  - [ ] `src/hotkeys.rs`: парсинг, канонизация и конфликты хоткеев и триггеров заголовка.
-  - [ ] `src/ipc.rs`: `FrameDecoder` (фрагментация, лимит 256 КБ, невалидные заголовки) и `WireEnvelope` TOML round-trip.
-  - [ ] `src/storage.rs`: миграция SQLite v1 → v2, валидация `WindowStorageRecord`, квоты LRU.
-  - [ ] `src/launcher/index.rs`: `fuzzy_score`, `swap_ru_en_layout`, дедупликация и ранжирование `RamIndex`.
-  - [ ] `src/screenshots/`: `CapturedFrame::crop`, повороты `rotate_90` / `rotate_180` в `io.rs`.
-- [ ] **Декомпозиция монолитных файлов:**
-  - [ ] Разбить `src/settings_ui/module_window.rs` (~8.8k строк) на отдельные файлы страниц модулей (`src/settings_ui/pages/<module>.rs`).
-  - [ ] Разбить `src/screenshots/editor.rs` (~6.8k строк) на подмодули (состояние/undo, рендер холста, инструменты, тулбар/IO).
-  - [ ] Поэтапно разделить `src/image_viewer.rs` (~3.7k строк) и `src/ui_common.rs` (~3.4k строк).
-- [ ] **Опциональное диагностическое логирование (off by default):**
-  - [ ] Добавить кольцевой буфер последних ошибок в памяти (0 байт записи на диск в обычном режиме) и/или флаг запуска `--log` для диагностики сбоев хуков, IPC, SQLite и DXGI/WGC у пользователей.
+- [x] **Юнит-тесты (`#[cfg(test)]`) для Win32-независимой логики:**
+  - [x] `src/config.rs`: `AppConfig::sanitize()`, проверка отсутствующих полей (`#[serde(default)]`), TOML round-trip (защита от `ValueAfterTable`).
+  - [x] `src/hotkeys.rs`: парсинг, канонизация и конфликты хоткеев и триггеров заголовка.
+  - [x] `src/ipc.rs`: `FrameDecoder` (фрагментация, лимит 256 КБ, невалидные заголовки) и `WireEnvelope` TOML round-trip.
+  - [x] `src/storage.rs`: миграция SQLite v1 → v2, валидация `WindowStorageRecord`, квоты LRU.
+  - [x] `src/launcher/index.rs`: `fuzzy_score`, `swap_ru_en_layout`, дедупликация и ранжирование `RamIndex`.
+  - [x] `src/screenshots/`: `CapturedFrame::crop`, повороты `rotate_90` / `rotate_180` в `io.rs`.
+- [x] **Декомпозиция монолитных файлов:**
+  - [x] Разбить `src/settings_ui/module_window.rs` (~8.8k строк) на отдельные файлы страниц модулей (`src/settings_ui/pages/<module>.rs`).
+  - [x] Разбить `src/screenshots/editor.rs` (~6.8k строк) на подмодули (состояние/undo, рендер холста, инструменты, тулбар/IO).
+  - [x] Поэтапно разделить `src/image_viewer.rs` (~3.7k строк) и `src/ui_common.rs` (~3.4k строк).
+- [x] **Опциональное диагностическое логирование (off by default):**
+  - [x] Добавить кольцевой буфер последних ошибок в памяти (0 байт записи на диск в обычном режиме) и/или флаг запуска `--log` для диагностики сбоев хуков, IPC, SQLite и DXGI/WGC у пользователей.
 
 ---
 

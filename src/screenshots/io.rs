@@ -3113,3 +3113,79 @@ fn query_reparse_tag(path: &Path, is_dir: bool) -> Option<u32> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_bgr24_2x3() -> PixelSurface {
+        // 2x3 pixels, each pixel tagged as [x, y, 99]
+        let mut data = Vec::new();
+        for y in 0u8..3 {
+            for x in 0u8..2 {
+                data.extend_from_slice(&[x, y, 99]);
+            }
+        }
+        PixelSurface {
+            width: 2,
+            height: 3,
+            pixels: PixelBuffer::Bgr24(data),
+        }
+    }
+
+    fn px_at(surf: &PixelSurface, x: u32, y: u32) -> &[u8] {
+        let bpp = surf.bytes_per_pixel();
+        let off = (y as usize * surf.width as usize + x as usize) * bpp;
+        &surf.as_bytes()[off..off + bpp]
+    }
+
+    #[test]
+    fn pixel_surface_rotate_90_cw_and_ccw_and_180() {
+        let surf = sample_bgr24_2x3();
+
+        // 90 deg clockwise: 2x3 -> 3x2, (x, y) -> (h - 1 - y, x)
+        let cw = surf.rotate_90(true).expect("rotate 90 cw");
+        assert_eq!(cw.width, 3);
+        assert_eq!(cw.height, 2);
+        assert_eq!(px_at(&cw, 2, 0), &[0, 0, 99]); // (0,0) -> (2,0)
+        assert_eq!(px_at(&cw, 0, 0), &[0, 2, 99]); // (0,2) -> (0,0)
+        assert_eq!(px_at(&cw, 0, 1), &[1, 2, 99]); // (1,2) -> (0,1)
+
+        // 90 deg counter-clockwise: 2x3 -> 3x2, (x, y) -> (y, w - 1 - x)
+        let ccw = surf.rotate_90(false).expect("rotate 90 ccw");
+        assert_eq!(ccw.width, 3);
+        assert_eq!(ccw.height, 2);
+        assert_eq!(px_at(&ccw, 0, 1), &[0, 0, 99]); // (0,0) -> (0,1)
+        assert_eq!(px_at(&ccw, 2, 0), &[1, 2, 99]); // (1,2) -> (2,0)
+
+        // 180 deg in-place on Bgra32 surface
+        let mut bgra_data = Vec::new();
+        for i in 0u8..6 {
+            bgra_data.extend_from_slice(&[i, i * 10, 200, 128]);
+        }
+        let mut s180 = PixelSurface {
+            width: 3,
+            height: 2,
+            pixels: PixelBuffer::Bgra32(bgra_data),
+        };
+        s180.rotate_180_in_place();
+        assert_eq!(px_at(&s180, 0, 0), &[5, 50, 200, 128]);
+        assert_eq!(px_at(&s180, 2, 1), &[0, 0, 200, 128]);
+
+        // 4 clockwise quarter turns equals identity
+        let mut round = sample_bgr24_2x3();
+        for _ in 0..4 {
+            round = round.rotate_90(true).unwrap();
+        }
+        assert_eq!(round.width, 2);
+        assert_eq!(round.height, 3);
+        assert_eq!(round.as_bytes(), surf.as_bytes());
+
+        // rotate_quarters(2) matches rotate_180_in_place
+        let q2 = sample_bgr24_2x3().rotate_quarters(2).unwrap();
+        let mut direct_180 = sample_bgr24_2x3();
+        direct_180.rotate_180_in_place();
+        assert_eq!(q2.as_bytes(), direct_180.as_bytes());
+    }
+}
+

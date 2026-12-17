@@ -3,6 +3,7 @@
 mod alt_tab;
 mod config;
 mod cursor_guard;
+mod diag_log;
 mod hooks;
 mod hotkeys;
 mod icon;
@@ -103,99 +104,117 @@ enum LaunchMode {
 
 fn parse_launch_mode() -> LaunchMode {
     let mut autostart = false;
+    let mut log_enabled = false;
+    let mut mode: Option<LaunchMode> = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if let Some(s) = arg.to_str() {
-            if s.eq_ignore_ascii_case("--settings") {
-                return LaunchMode::Settings;
-            }
-            if s.eq_ignore_ascii_case("--history") {
-                return LaunchMode::History;
-            }
-            if s.eq_ignore_ascii_case("--shot-region") {
-                return LaunchMode::Shot(screenshots::ShotCommand::CaptureRegion);
-            }
-            if s.eq_ignore_ascii_case("--shot-screen") {
-                return LaunchMode::Shot(screenshots::ShotCommand::CaptureScreen);
-            }
-            if s.eq_ignore_ascii_case("--shot-window") {
-                let fg_hwnd = args
-                    .next()
-                    .and_then(|v| v.to_str()?.parse::<isize>().ok())
-                    .unwrap_or(0);
-                return LaunchMode::Shot(screenshots::ShotCommand::CaptureActiveWindow {
-                    fg_hwnd,
-                });
-            }
-            if s.eq_ignore_ascii_case("--editor") {
-                let path = args
-                    .next()
-                    .filter(|v| !v.is_empty() && !v.to_str().is_some_and(|t| t.starts_with('-')))
-                    .map(std::path::PathBuf::from);
-                return LaunchMode::Shot(screenshots::ShotCommand::OpenEditor {
-                    path,
-                    force_open: true,
-                });
-            }
-            if s.eq_ignore_ascii_case("--shot-editor") {
-                if let Some(path) = args.next() {
-                    return LaunchMode::Shot(screenshots::ShotCommand::OpenEditor {
-                        path: Some(std::path::PathBuf::from(path)),
-                        force_open: false,
-                    });
-                }
+            if s.eq_ignore_ascii_case("--log") {
+                log_enabled = true;
                 continue;
-            }
-            if s.eq_ignore_ascii_case("--viewer") || s.eq_ignore_ascii_case("--shot-viewer") {
-                if let Some(path) = args.next() {
-                    return LaunchMode::ImageViewer(std::path::PathBuf::from(path));
-                }
-                continue;
-            }
-            if s.eq_ignore_ascii_case("--toast") {
-                let severity = args
-                    .next()
-                    .and_then(|v| v.to_str().map(ui_common::toast::ToastSeverity::from_arg))
-                    .unwrap_or(ui_common::toast::ToastSeverity::Info);
-                let duration_ms = args
-                    .next()
-                    .and_then(|v| v.to_str()?.parse::<u32>().ok())
-                    .unwrap_or(4000)
-                    .clamp(2000, 12_000);
-                let action = args
-                    .next()
-                    .and_then(|v| v.to_str().map(ui_common::toast::ToastAction::from_arg))
-                    .unwrap_or(ui_common::toast::ToastAction::None);
-                let title = args
-                    .next()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let message = args
-                    .next()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                return LaunchMode::Toast(ui_common::toast::ToastSpec {
-                    title,
-                    message,
-                    severity,
-                    duration_ms,
-                    action,
-                });
             }
             if s.eq_ignore_ascii_case("--autostart") {
                 autostart = true;
                 continue;
+            }
+            if mode.is_none() {
+                if s.eq_ignore_ascii_case("--settings") {
+                    mode = Some(LaunchMode::Settings);
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--history") {
+                    mode = Some(LaunchMode::History);
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--shot-region") {
+                    mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureRegion));
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--shot-screen") {
+                    mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureScreen));
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--shot-window") {
+                    let fg_hwnd = args
+                        .next()
+                        .and_then(|v| v.to_str()?.parse::<isize>().ok())
+                        .unwrap_or(0);
+                    mode = Some(LaunchMode::Shot(
+                        screenshots::ShotCommand::CaptureActiveWindow { fg_hwnd },
+                    ));
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--editor") {
+                    let path = args
+                        .next()
+                        .filter(|v| !v.is_empty() && !v.to_str().is_some_and(|t| t.starts_with('-')))
+                        .map(std::path::PathBuf::from);
+                    mode = Some(LaunchMode::Shot(screenshots::ShotCommand::OpenEditor {
+                        path,
+                        force_open: true,
+                    }));
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--shot-editor") {
+                    if let Some(path) = args.next() {
+                        mode = Some(LaunchMode::Shot(screenshots::ShotCommand::OpenEditor {
+                            path: Some(std::path::PathBuf::from(path)),
+                            force_open: false,
+                        }));
+                    }
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--viewer") || s.eq_ignore_ascii_case("--shot-viewer") {
+                    if let Some(path) = args.next() {
+                        mode = Some(LaunchMode::ImageViewer(std::path::PathBuf::from(path)));
+                    }
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--toast") {
+                    let severity = args
+                        .next()
+                        .and_then(|v| v.to_str().map(ui_common::toast::ToastSeverity::from_arg))
+                        .unwrap_or(ui_common::toast::ToastSeverity::Info);
+                    let duration_ms = args
+                        .next()
+                        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                        .unwrap_or(4000)
+                        .clamp(2000, 12_000);
+                    let action = args
+                        .next()
+                        .and_then(|v| v.to_str().map(ui_common::toast::ToastAction::from_arg))
+                        .unwrap_or(ui_common::toast::ToastAction::None);
+                    let title = args
+                        .next()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let message = args
+                        .next()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    mode = Some(LaunchMode::Toast(ui_common::toast::ToastSpec {
+                        title,
+                        message,
+                        severity,
+                        duration_ms,
+                        action,
+                    }));
+                    continue;
+                }
             }
             if s.starts_with('-') {
                 continue;
             }
         }
         // Positional file path (e.g. Windows Explorer "Open with", Default Apps, or drag-onto-exe).
-        if !arg.is_empty() {
-            return LaunchMode::ImageViewer(std::path::PathBuf::from(arg));
+        if mode.is_none() && !arg.is_empty() {
+            mode = Some(LaunchMode::ImageViewer(std::path::PathBuf::from(arg)));
         }
     }
-    LaunchMode::Daemon { autostart }
+    if log_enabled {
+        diag_log::enable_file_logging();
+    }
+    mode.unwrap_or(LaunchMode::Daemon { autostart })
 }
 
 fn is_early_boot_session() -> bool {
@@ -462,6 +481,7 @@ fn main() -> windows::core::Result<()> {
     let ipc_server = IpcServer::start(daemon_hwnd);
 
     if let Some(warning) = config_warning {
+        diag_log::log_warn("config", format!("Config load warning: {}", warning));
         ui_common::toast::notify_background_toast(
             &ui_common::toast::toast_warning("Ошибка config.toml", warning)
                 .with_action(ui_common::toast::ToastAction::OpenSettings)
@@ -872,6 +892,12 @@ fn main() -> windows::core::Result<()> {
                                     None,
                                 );
                             } else {
+                                if missing_hooks {
+                                    diag_log::log_error(
+                                        "hooks",
+                                        "Low-level hooks still missing after max post-shell retries",
+                                    );
+                                }
                                 ipc::trim_process_working_set();
                             }
                         }
@@ -992,6 +1018,7 @@ fn handle_ipc_requests(
                 }
 
                 if let Err(err) = new_cfg.save("config.toml") {
+                    diag_log::log_error("config", format!("Failed to save config.toml: {}", err));
                     if autostart_changed && !elevated {
                         let _ = config::sync_autostart_nonblocking(prev_cfg.run_at_startup);
                     }

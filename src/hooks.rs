@@ -466,14 +466,26 @@ unsafe fn reconcile_hooks_on_pump_thread(
     let want_mouse = WANT_MOUSE_HOOK.load(Ordering::Acquire);
     let want_keyboard = WANT_KEYBOARD_HOOK.load(Ordering::Acquire);
 
-    let Ok(hmod) = GetModuleHandleW(None) else {
-        return;
+    let hmod = match GetModuleHandleW(None) {
+        Ok(m) => m,
+        Err(err) => {
+            crate::diag_log::log_error("hooks", format!("GetModuleHandleW failed: {}", err));
+            return;
+        }
     };
     let hinstance = HINSTANCE(hmod.0);
 
     if want_mouse && mouse_hook.is_none() {
-        if let Ok(hk) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0) {
-            *mouse_hook = Some(hk);
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0) {
+            Ok(hk) => {
+                *mouse_hook = Some(hk);
+            }
+            Err(err) => {
+                crate::diag_log::log_error(
+                    "hooks",
+                    format!("SetWindowsHookExW(WH_MOUSE_LL) failed: {}", err),
+                );
+            }
         }
     } else if !want_mouse {
         if let Some(hk) = mouse_hook.take() {
@@ -487,10 +499,16 @@ unsafe fn reconcile_hooks_on_pump_thread(
     }
 
     if want_keyboard && keyboard_hook.is_none() {
-        if let Ok(hk) =
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-        {
-            *keyboard_hook = Some(hk);
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0) {
+            Ok(hk) => {
+                *keyboard_hook = Some(hk);
+            }
+            Err(err) => {
+                crate::diag_log::log_error(
+                    "hooks",
+                    format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {}", err),
+                );
+            }
         }
     } else if !want_keyboard {
         if let Some(hk) = keyboard_hook.take() {
@@ -513,18 +531,29 @@ unsafe fn reinstall_hooks_on_pump_thread(
     let want_mouse = WANT_MOUSE_HOOK.load(Ordering::Acquire);
     let want_keyboard = WANT_KEYBOARD_HOOK.load(Ordering::Acquire);
 
-    let Ok(hmod) = GetModuleHandleW(None) else {
-        return;
+    let hmod = match GetModuleHandleW(None) {
+        Ok(m) => m,
+        Err(err) => {
+            crate::diag_log::log_error("hooks", format!("GetModuleHandleW failed: {}", err));
+            return;
+        }
     };
     let hinstance = HINSTANCE(hmod.0);
 
     if want_mouse {
-        if let Ok(new_hk) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0)
-        {
-            if let Some(old_hk) = mouse_hook.replace(new_hk) {
-                if !old_hk.is_invalid() {
-                    let _ = UnhookWindowsHookEx(old_hk);
+        match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hinstance, 0) {
+            Ok(new_hk) => {
+                if let Some(old_hk) = mouse_hook.replace(new_hk) {
+                    if !old_hk.is_invalid() {
+                        let _ = UnhookWindowsHookEx(old_hk);
+                    }
                 }
+            }
+            Err(err) => {
+                crate::diag_log::log_error(
+                    "hooks",
+                    format!("Reinstall WH_MOUSE_LL failed: {}", err),
+                );
             }
         }
     } else if let Some(hk) = mouse_hook.take() {
@@ -537,13 +566,19 @@ unsafe fn reinstall_hooks_on_pump_thread(
     }
 
     if want_keyboard {
-        if let Ok(new_hk) =
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0)
-        {
-            if let Some(old_hk) = keyboard_hook.replace(new_hk) {
-                if !old_hk.is_invalid() {
-                    let _ = UnhookWindowsHookEx(old_hk);
+        match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0) {
+            Ok(new_hk) => {
+                if let Some(old_hk) = keyboard_hook.replace(new_hk) {
+                    if !old_hk.is_invalid() {
+                        let _ = UnhookWindowsHookEx(old_hk);
+                    }
                 }
+            }
+            Err(err) => {
+                crate::diag_log::log_error(
+                    "hooks",
+                    format!("Reinstall WH_KEYBOARD_LL failed: {}", err),
+                );
             }
         }
     } else if let Some(hk) = keyboard_hook.take() {

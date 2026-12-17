@@ -1281,3 +1281,112 @@ fn find_best_substring(query: &[char], haystack: &[char]) -> Option<usize> {
 fn is_word_sep(c: char) -> bool {
     matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '[' | ']' | '\\' | '/')
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_row(id: i64, path: &str, name: &str, kind: ItemKind, frecency: f64, last: u64) -> DbItemRow {
+        DbItemRow {
+            id,
+            path_key: normalize_path_key(path),
+            path_orig: path.into(),
+            name_orig: name.into(),
+            name_fold: fold_lower(name),
+            kind,
+            source_root: 0,
+            target_path: None,
+            mtime_unix: 1000,
+            launch_count: if frecency > 0.0 { 1 } else { 0 },
+            frecency_score: frecency,
+            last_launched: last,
+        }
+    }
+
+    #[test]
+    fn swap_ru_en_layout_bidirectional() {
+        assert_eq!(swap_ru_en_layout("ghbdtn").as_deref(), Some("привет"));
+        assert_eq!(swap_ru_en_layout("тщеузфв").as_deref(), Some("notepad"));
+        assert_eq!(swap_ru_en_layout("12345"), None);
+    }
+
+    #[test]
+    fn fuzzy_score_ranking_hierarchy() {
+        let mut pos = Vec::new();
+        let q: Vec<char> = "note".chars().collect();
+
+        let exact: Vec<char> = "note".chars().collect();
+        let prefix: Vec<char> = "notepad".chars().collect();
+        let boundary_sub: Vec<char> = "my note app".chars().collect();
+        let inner_sub: Vec<char> = "keynoter".chars().collect();
+        let subseq: Vec<char> = "n_o_t_e".chars().collect();
+        let miss: Vec<char> = "calc".chars().collect();
+
+        let s_exact = fuzzy_score(&q, &exact, "Note", &mut pos).unwrap();
+        pos.clear();
+        let s_prefix = fuzzy_score(&q, &prefix, "Notepad", &mut pos).unwrap();
+        pos.clear();
+        let s_boundary = fuzzy_score(&q, &boundary_sub, "My Note App", &mut pos).unwrap();
+        pos.clear();
+        let s_inner = fuzzy_score(&q, &inner_sub, "keynoter", &mut pos).unwrap();
+        pos.clear();
+        let s_subseq = fuzzy_score(&q, &subseq, "n_o_t_e", &mut pos).unwrap();
+        pos.clear();
+        assert_eq!(fuzzy_score(&q, &miss, "Calc", &mut pos), None);
+
+        assert!(s_exact > s_prefix);
+        assert!(s_prefix > s_boundary);
+        assert!(s_boundary > s_inner);
+        assert!(s_inner > s_subseq);
+    }
+
+    #[test]
+    fn ram_index_deduplication_rename_and_ranking() {
+        let now = 1_700_000_000u64;
+        let mut idx = RamIndex::new();
+        idx.hydrate(
+            vec![
+                make_row(1, r"C:\Apps\Note.txt", "Note.txt", ItemKind::File, 0.0, 0),
+                make_row(2, r"C:\Windows\Notepad.exe", "Notepad", ItemKind::DesktopApp, 0.0, 0),
+                make_row(3, r"C:\Apps\Code.exe", "Visual Studio Code", ItemKind::DesktopApp, 20.0, now),
+            ],
+            vec![QueryAliasRow {
+                query_norm: "vsc".into(),
+                item_id: 3,
+                select_count: 3,
+            }],
+        );
+        assert_eq!(idx.len(), 3);
+
+        // Upserting the same path with different casing/slashes must deduplicate in-place.
+        idx.upsert_live(make_row(
+            2,
+            "c:/windows/notepad.exe",
+            "Notepad",
+            ItemKind::DesktopApp,
+            15.0,
+            now,
+        ));
+        assert_eq!(idx.len(), 3);
+
+        // App beats File for the same query, and RU layout fallback finds Notepad.
+        let res = idx.search("тщеу", 8, now);
+        assert!(!res.is_empty());
+        assert_eq!(res[0].name_orig, "Notepad");
+
+        // Alias boost surfaces Visual Studio Code on top for "vsc".
+        let alias_res = idx.search("vsc", 8, now);
+        assert_eq!(alias_res[0].name_orig, "Visual Studio Code");
+
+        // Rename preserves entry count and updates search name.
+        assert!(idx.rename_path(r"c:\apps\note.txt", r"C:\Apps\Journal.txt", "Journal.txt"));
+        assert_eq!(idx.len(), 3);
+        assert!(idx.search("journal", 5, now).iter().any(|r| r.name_orig == "Journal.txt"));
+
+        // Removing a directory removes its descendants.
+        let removed = idx.remove_path_or_subtree(r"c:\apps");
+        assert_eq!(removed, 2);
+        assert_eq!(idx.len(), 1);
+    }
+}
+

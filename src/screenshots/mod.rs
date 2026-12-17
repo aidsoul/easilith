@@ -165,8 +165,11 @@ fn spawn_shot_child(args: &[&OsStr]) {
         return;
     };
     let mut cmd = Command::new(exe_path);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args);
+    if crate::diag_log::is_file_logging_enabled() {
+        cmd.arg("--log");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(child) = cmd.spawn() {
@@ -420,6 +423,7 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
             let process_stem = window_map::resolve_process_stem_at_point(cur.x, cur.y, fg_hwnd);
 
             let Some(frame) = capture::capture_monitor_one_shot(&mon) else {
+                crate::diag_log::log_error("screenshots", "capture_monitor_one_shot failed");
                 return CaptureOutcome::Aborted;
             };
             commit_captured_frame(frame, &process_stem, cfg, mon.rc_work, mon.dpi as i32)
@@ -439,6 +443,7 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
                 .or_else(get_primary_monitor);
 
             let Some(frame) = capture::capture_window_one_shot(hwnd) else {
+                crate::diag_log::log_error("screenshots", "capture_window_one_shot failed");
                 return CaptureOutcome::Aborted;
             };
             let (work_rect, mon_dpi) = mon
@@ -449,6 +454,7 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
         ShotCommand::CaptureRegion => {
             let fg_hwnd = unsafe { GetForegroundWindow() };
             let Some(frozen_frame) = capture::capture_virtual_desktop_one_shot() else {
+                crate::diag_log::log_error("screenshots", "capture_virtual_desktop_one_shot failed");
                 return CaptureOutcome::Aborted;
             };
             let windows = window_map::collect_visible_windows(frozen_frame.bounds);
@@ -727,3 +733,62 @@ pub fn pick_multiple_folders_dialog(owner: HWND) -> Vec<String> {
 
     unsafe { run_dialog(owner) }.unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_frame(w: u32, h: u32) -> CapturedFrame {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.push(x as u8);
+                bgra.push(y as u8);
+                bgra.push((x + y) as u8);
+                bgra.push(255);
+            }
+        }
+        CapturedFrame {
+            width: w,
+            height: h,
+            bgra,
+            bounds: RECT {
+                left: 100,
+                top: 200,
+                right: 100 + w as i32,
+                bottom: 200 + h as i32,
+            },
+            dpi: 120,
+        }
+    }
+
+    #[test]
+    fn captured_frame_crop_valid_clamped_and_invalid() {
+        let frame = make_frame(4, 3);
+        assert!(frame.is_valid());
+
+        let cropped = frame.crop(1, 1, 2, 2).expect("valid subrect");
+        assert_eq!(cropped.width, 2);
+        assert_eq!(cropped.height, 2);
+        assert_eq!(cropped.dpi, 120);
+        assert_eq!(cropped.bounds.left, 101);
+        assert_eq!(cropped.bounds.top, 201);
+        assert_eq!(cropped.bounds.right, 103);
+        assert_eq!(cropped.bounds.bottom, 203);
+        // Pixel (0,0) of cropped corresponds to (1,1) -> B=1, G=1, R=2, A=255
+        assert_eq!(&cropped.bgra[0..4], &[1, 1, 2, 255]);
+        // Pixel (1,1) of cropped corresponds to (2,2) -> B=2, G=2, R=4, A=255
+        assert_eq!(&cropped.bgra[12..16], &[2, 2, 4, 255]);
+
+        // Clamped crop when requested size extends past edge
+        let clamped = frame.crop(2, 1, 10, 10).expect("clamped crop");
+        assert_eq!(clamped.width, 2);
+        assert_eq!(clamped.height, 2);
+
+        // Zero size or out-of-bounds origin returns None
+        assert!(frame.crop(0, 0, 0, 2).is_none());
+        assert!(frame.crop(4, 0, 1, 1).is_none());
+        assert!(frame.crop(0, 3, 1, 1).is_none());
+    }
+}
+

@@ -1,5 +1,7 @@
+mod history_window;
 mod layout;
 mod module_window;
+mod pages;
 mod state;
 mod tabs;
 
@@ -18,13 +20,14 @@ use crate::ui_common::{
     COL_CARD_BORDER, COL_DIVIDER,
 };
 use crate::window_memory::clear_saved_history_and_count;
+use history_window::read_clipboard_text;
+pub use history_window::run_history_process;
 use layout::ShellLayout;
 use module_window::{
     draw_inline_module_content_shapes, draw_inline_module_content_text,
     draw_inline_module_dropdown_overlay, draw_inline_module_header_shapes,
-    draw_inline_module_header_text, read_clipboard_text, ModuleHitTarget,
+    draw_inline_module_header_text, ModuleHitTarget,
 };
-pub use module_window::run_history_process;
 use state::{
     build_alt_tab_options, build_taskbar_monitor_options, cursor_inside_client_rect,
     filter_modules_by_query, invalidate_all_windows, ActivePage, CaptureTarget, ModuleId,

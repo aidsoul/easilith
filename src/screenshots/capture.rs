@@ -340,7 +340,7 @@ fn capture_monitor_dxgi_isolated(mon: &MonitorDescriptor) -> Option<CapturedFram
         let mut device_opt: Option<ID3D11Device> = None;
         let mut context_opt: Option<ID3D11DeviceContext> = None;
 
-        D3D11CreateDevice(
+        if let Err(err) = D3D11CreateDevice(
             &adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
@@ -350,13 +350,27 @@ fn capture_monitor_dxgi_isolated(mon: &MonitorDescriptor) -> Option<CapturedFram
             Some(&mut device_opt),
             None,
             Some(&mut context_opt),
-        )
-        .ok()?;
+        ) {
+            crate::diag_log::log_warn(
+                "screenshots",
+                format!("DXGI D3D11CreateDevice failed: {}", err),
+            );
+            return None;
+        }
 
         let device = device_opt?;
         let context = context_opt?;
 
-        let duplication: IDXGIOutputDuplication = output1.DuplicateOutput(&device).ok()?;
+        let duplication: IDXGIOutputDuplication = match output1.DuplicateOutput(&device) {
+            Ok(d) => d,
+            Err(err) => {
+                crate::diag_log::log_warn(
+                    "screenshots",
+                    format!("DXGI DuplicateOutput failed: {}", err),
+                );
+                return None;
+            }
+        };
         let dupl_desc = duplication.GetDesc();
         let dupl_rotation = dupl_desc.Rotation;
 
@@ -424,9 +438,11 @@ fn capture_monitor_dxgi_isolated(mon: &MonitorDescriptor) -> Option<CapturedFram
                     continue;
                 }
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
+                    crate::diag_log::log_warn("screenshots", "DXGI_ERROR_ACCESS_LOST during AcquireNextFrame");
                     break;
                 }
-                Err(_) => {
+                Err(err) => {
+                    crate::diag_log::log_warn("screenshots", format!("DXGI AcquireNextFrame failed: {}", err));
                     break;
                 }
             }
@@ -515,7 +531,13 @@ fn capture_window_wgc_isolated(hwnd: HWND) -> Option<CapturedFrame> {
         let winrt_device: IDirect3DDevice = inspectable.cast().ok()?;
 
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
-        let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd).ok()?;
+        let item: GraphicsCaptureItem = match interop.CreateForWindow(hwnd) {
+            Ok(it) => it,
+            Err(err) => {
+                crate::diag_log::log_warn("screenshots", format!("WGC CreateForWindow failed: {}", err));
+                return None;
+            }
+        };
 
         let size = item.Size().ok()?;
         if size.Width <= 0 || size.Height <= 0 {
@@ -530,7 +552,16 @@ fn capture_window_wgc_isolated(hwnd: HWND) -> Option<CapturedFrame> {
         )
         .ok()?;
 
-        let session: GraphicsCaptureSession = frame_pool.CreateCaptureSession(&item).ok()?;
+        let session: GraphicsCaptureSession = match frame_pool.CreateCaptureSession(&item) {
+            Ok(s) => s,
+            Err(err) => {
+                crate::diag_log::log_warn(
+                    "screenshots",
+                    format!("WGC CreateCaptureSession failed: {}", err),
+                );
+                return None;
+            }
+        };
 
         // Disable yellow recording border on Windows 11 / supported Windows 10 builds.
         if session.IsBorderRequired().is_ok() {
@@ -559,27 +590,34 @@ fn capture_window_wgc_isolated(hwnd: HWND) -> Option<CapturedFrame> {
 
         let mut captured: Option<CapturedFrame> = None;
 
-        if session.StartCapture().is_ok() {
-            if rx
-                .recv_timeout(Duration::from_millis(WGC_FIRST_FRAME_TIMEOUT_MS))
-                .is_ok()
-            {
-                if let Ok(frame) = frame_pool.TryGetNextFrame() {
-                    if let Ok(surface) = frame.Surface() {
-                        if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
-                            if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
-                                captured = copy_d3d11_texture_to_ram(
-                                    &device,
-                                    &context,
-                                    &tex,
-                                    win_rect,
-                                    dpi,
-                                );
+        match session.StartCapture() {
+            Ok(()) => {
+                if rx
+                    .recv_timeout(Duration::from_millis(WGC_FIRST_FRAME_TIMEOUT_MS))
+                    .is_ok()
+                {
+                    if let Ok(frame) = frame_pool.TryGetNextFrame() {
+                        if let Ok(surface) = frame.Surface() {
+                            if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                                if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
+                                    captured = copy_d3d11_texture_to_ram(
+                                        &device,
+                                        &context,
+                                        &tex,
+                                        win_rect,
+                                        dpi,
+                                    );
+                                }
                             }
                         }
+                        let _ = frame.Close();
                     }
-                    let _ = frame.Close();
+                } else {
+                    crate::diag_log::log_warn("screenshots", "WGC first-frame wait timed out");
                 }
+            }
+            Err(err) => {
+                crate::diag_log::log_warn("screenshots", format!("WGC StartCapture failed: {}", err));
             }
         }
 

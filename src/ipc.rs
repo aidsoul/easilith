@@ -1097,16 +1097,22 @@ fn run_ipc_server_thread(shared: Arc<ServerShared>, daemon_hwnd_raw: isize) {
             || shared.outbox_event == 0
             || shared.outbox_event == INVALID_HANDLE_VAL
         {
+            crate::diag_log::log_error("ipc", "Failed to create IPC server synchronization events");
             return;
         }
         let pipe = create_secured_named_pipe(&pipe_name);
         if !pipe.is_valid() {
+            crate::diag_log::log_error(
+                "ipc",
+                format!("create_secured_named_pipe failed (win32 err={})", GetLastError()),
+            );
             return;
         }
 
         let io_event = OwnedHandle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
         let write_event = OwnedHandle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
         if !io_event.is_valid() || !write_event.is_valid() {
+            crate::diag_log::log_error("ipc", "Failed to create IPC server I/O events");
             return;
         }
 
@@ -1329,14 +1335,20 @@ fn process_server_chunk(
     shared: &ServerShared,
     daemon_hwnd_raw: isize,
 ) -> bool {
-    let Ok(frames) = decoder.push_and_drain(chunk) else {
-        return false;
+    let frames = match decoder.push_and_drain(chunk) {
+        Ok(f) => f,
+        Err(()) => {
+            crate::diag_log::log_warn("ipc", "Server FrameDecoder rejected malformed/oversized frame");
+            return false;
+        }
     };
     for payload in frames {
         if let Some(env) = decode_payload(&payload) {
             if let Some(req) = env.into_request() {
                 push_server_request(shared, req, daemon_hwnd_raw);
             }
+        } else {
+            crate::diag_log::log_warn("ipc", "Server failed to decode WireEnvelope request");
         }
     }
     true
@@ -1662,8 +1674,12 @@ fn notify_client_hwnd(shared: &ClientShared) {
 
 #[cfg(windows)]
 fn process_client_chunk(decoder: &mut FrameDecoder, chunk: &[u8], shared: &ClientShared) -> bool {
-    let Ok(frames) = decoder.push_and_drain(chunk) else {
-        return false;
+    let frames = match decoder.push_and_drain(chunk) {
+        Ok(f) => f,
+        Err(()) => {
+            crate::diag_log::log_warn("ipc", "Client FrameDecoder rejected malformed/oversized frame");
+            return false;
+        }
     };
     let mut pushed = false;
     for payload in frames {
@@ -1677,6 +1693,8 @@ fn process_client_chunk(decoder: &mut FrameDecoder, chunk: &[u8], shared: &Clien
                     pushed = true;
                 }
             }
+        } else {
+            crate::diag_log::log_warn("ipc", "Client failed to decode WireEnvelope response");
         }
     }
     if pushed {
@@ -1695,3 +1713,130 @@ fn process_client_chunk(decoder: &mut FrameDecoder, chunk: &[u8], shared: &Clien
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_decoder_handles_fragmentation_and_multiple_frames() {
+        let env1 = WireEnvelope::from_request(&IpcRequest::GetRuntimeState).unwrap();
+        let env2 = WireEnvelope::from_request(&IpcRequest::ApplyConfig(AppConfig::default())).unwrap();
+        let f1 = encode_frame(&env1).unwrap();
+        let f2 = encode_frame(&env2).unwrap();
+
+        let mut stream = Vec::with_capacity(f1.len() + f2.len());
+        stream.extend_from_slice(&f1);
+        stream.extend_from_slice(&f2);
+
+        // Feed 1 byte at a time to test header and payload fragmentation.
+        let mut dec = FrameDecoder::new();
+        let mut collected = Vec::new();
+        for b in &stream {
+            let drained = dec.push_and_drain(std::slice::from_ref(b)).unwrap();
+            collected.extend(drained);
+        }
+        assert_eq!(collected.len(), 2);
+
+        let dec1 = decode_payload(&collected[0]).unwrap().into_request().unwrap();
+        let dec2 = decode_payload(&collected[1]).unwrap().into_request().unwrap();
+        assert!(matches!(dec1, IpcRequest::GetRuntimeState));
+        assert!(matches!(dec2, IpcRequest::ApplyConfig(_)));
+
+        // Also test receiving both frames in a single chunk.
+        let mut dec_bulk = FrameDecoder::new();
+        let all = dec_bulk.push_and_drain(&stream).unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn frame_decoder_rejects_invalid_headers_and_oversized_frames() {
+        // Zero-length header
+        let mut dec = FrameDecoder::new();
+        assert!(dec.push_and_drain(&[0, 0, 0, 0]).is_err());
+
+        // Frame exceeding 256 KB limit
+        let mut dec_big = FrameDecoder::new();
+        let too_big = ((MAX_IPC_FRAME_BYTES as u32) + 1).to_le_bytes();
+        assert!(dec_big.push_and_drain(&too_big).is_err());
+
+        // Oversized incoming chunk exceeding decoder buffer cap
+        let mut dec_flood = FrameDecoder::new();
+        let flood = vec![1u8; MAX_IPC_FRAME_BYTES * 2 + 32];
+        assert!(dec_flood.push_and_drain(&flood).is_err());
+    }
+
+    #[test]
+    fn wire_envelope_toml_roundtrip_all_variants() {
+        let mut cfg = AppConfig::default();
+        cfg.launcher_folders.push(r"C:\Games".into());
+        let snap = ActiveModulesSnapshot {
+            mouse_hook_active: true,
+            keyboard_hook_active: true,
+            saved_window_entries: 42,
+            daemon_working_set_bytes: 4_000_000,
+            ..Default::default()
+        };
+
+        let requests = [
+            IpcRequest::GetRuntimeState,
+            IpcRequest::ApplyConfig(cfg.clone()),
+            IpcRequest::BeginInputCapture(InputCaptureKind::Hotkey),
+            IpcRequest::BeginInputCapture(InputCaptureKind::Trigger),
+            IpcRequest::CancelInputCapture,
+            IpcRequest::ClearWindowMemory,
+            IpcRequest::RebuildLauncherIndex,
+            IpcRequest::OpenScreenshotEditor(r"C:\shot.png".into()),
+            IpcRequest::OpenScreenshotViewer(r"C:\shot.webp".into()),
+            IpcRequest::OpenImageEditor(None),
+            IpcRequest::OpenImageEditor(Some(r"C:\edit.png".into())),
+        ];
+        for req in &requests {
+            let env = WireEnvelope::from_request(req).expect("request serializes");
+            let frame = encode_frame(&env).expect("frame encodes without ValueAfterTable");
+            let mut dec = FrameDecoder::new();
+            let payloads = dec.push_and_drain(&frame).unwrap();
+            assert_eq!(payloads.len(), 1);
+            let parsed = decode_payload(&payloads[0]).unwrap().into_request();
+            assert!(parsed.is_some());
+        }
+        assert!(WireEnvelope::from_request(&IpcRequest::ClientDisconnected).is_none());
+
+        let responses = [
+            IpcResponse::RuntimeState {
+                config: cfg,
+                modules: snap.clone(),
+            },
+            IpcResponse::ApplyResult {
+                ok: false,
+                error: Some("test error".into()),
+                modules: snap,
+            },
+            IpcResponse::WindowHistoryCleared { cleared_count: 7 },
+            IpcResponse::LauncherIndexRebuilt { indexed_count: 1234 },
+            IpcResponse::InputCapturedHotkey {
+                modifiers: 5,
+                vk: 0x46,
+            },
+            IpcResponse::InputCapturedTrigger { packed: 0x0104_0000 },
+            IpcResponse::ScreenshotsHistoryChanged,
+            IpcResponse::FocusWindow,
+            IpcResponse::DaemonExiting,
+        ];
+        for resp in &responses {
+            let env = WireEnvelope::from_response(resp);
+            let frame = encode_frame(&env).expect("response encodes without ValueAfterTable");
+            let mut dec = FrameDecoder::new();
+            let payloads = dec.push_and_drain(&frame).unwrap();
+            assert_eq!(payloads.len(), 1);
+            let parsed = decode_payload(&payloads[0]).unwrap().into_response();
+            assert!(parsed.is_some());
+        }
+
+        // Version mismatch must be rejected cleanly.
+        let mut bad_ver = WireEnvelope::empty("get_state");
+        bad_ver.version = IPC_PROTOCOL_VERSION + 1;
+        assert!(bad_ver.into_request().is_none());
+    }
+}
+

@@ -194,8 +194,11 @@ pub fn open_or_spawn_settings(ipc_server: &IpcServer) {
     }
     if let Ok(exe_path) = std::env::current_exe() {
         let mut cmd = Command::new(exe_path);
-        cmd.arg("--settings")
-            .stdin(Stdio::null())
+        cmd.arg("--settings");
+        if crate::diag_log::is_file_logging_enabled() {
+            cmd.arg("--log");
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let _ = cmd.spawn();
