@@ -1,9 +1,12 @@
+pub mod calc;
+pub mod commands;
 pub mod crawler;
 pub mod db;
 pub mod icons;
 pub mod index;
 pub mod overlay;
 pub mod watcher;
+pub mod windows_search;
 
 use crate::config::AppConfig;
 use crawler::LauncherIgnoreFilter;

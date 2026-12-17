@@ -51,6 +51,7 @@ pub const IGNORED_CLASSES: &[&str] = &[
     "EasilithNotificationToast",
     "EasilithSecondaryTaskbarCtrl",
     "EasilithSnapActionMenu",
+    "EasilithLauncherOverlay",
 ];
 
 /// Classes belonging to Windows 10/11 system Alt+Tab switcher overlays.
@@ -80,6 +81,7 @@ pub const IGNORED_SWITCHER_CLASSES: &[&str] = &[
     "EasilithNotificationToast",
     "EasilithSecondaryTaskbarCtrl",
     "EasilithSnapActionMenu",
+    "EasilithLauncherOverlay",
 ];
 
 /// Zero-allocation check whether `wide` UTF-16 class name matches any entry in `list`.

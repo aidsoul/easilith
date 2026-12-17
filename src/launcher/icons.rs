@@ -60,6 +60,14 @@ fn extract_icon_rgba(path_orig: &str, kind: ItemKind, target_px: i32) -> Option<
         ItemKind::File | ItemKind::Folder | ItemKind::DesktopApp => {
             extract_shell_file_icon(path_orig, target_px)
         }
+        ItemKind::OpenWindow => {
+            if path_orig.is_empty() {
+                None
+            } else {
+                extract_shell_file_icon(path_orig, target_px)
+            }
+        }
+        ItemKind::Calculator | ItemKind::Color | ItemKind::Command | ItemKind::Url => None,
     }
 }
 

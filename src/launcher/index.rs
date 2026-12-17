@@ -11,6 +11,11 @@ pub enum ItemKind {
     Folder = 1,
     DesktopApp = 2,
     UwpApp = 3,
+    Calculator = 4,
+    Color = 5,
+    Command = 6,
+    Url = 7,
+    OpenWindow = 8,
 }
 
 impl ItemKind {
@@ -40,7 +45,58 @@ impl ItemKind {
             ItemKind::File => "Файл",
             ItemKind::Folder => "Папка",
             ItemKind::DesktopApp | ItemKind::UwpApp => "Приложение",
+            ItemKind::Calculator => "Калькулятор",
+            ItemKind::Color => "Цвет",
+            ItemKind::Command => "Команда",
+            ItemKind::Url => "Ссылка",
+            ItemKind::OpenWindow => "Окно",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFilter {
+    All,
+    Apps,
+    Files,
+    Dirs,
+    Windows,
+}
+
+impl SearchFilter {
+    #[inline]
+    pub fn matches_index_kind(self, kind: ItemKind) -> bool {
+        match self {
+            SearchFilter::All => true,
+            SearchFilter::Apps => kind.is_app(),
+            SearchFilter::Files => kind == ItemKind::File,
+            SearchFilter::Dirs => kind == ItemKind::Folder,
+            SearchFilter::Windows => false,
+        }
+    }
+}
+
+/// Parses optional leading filter prefixes (`app:`, `file:`, `dir:`, `win:`) case-insensitively.
+pub fn parse_search_filter(raw_query: &str) -> (SearchFilter, &str) {
+    let trimmed = raw_query.trim();
+    let Some(colon_idx) = trimmed.find(':') else {
+        return (SearchFilter::All, trimmed);
+    };
+    let prefix = &trimmed[..colon_idx];
+    let rest = trimmed[colon_idx + 1..].trim();
+    if prefix.eq_ignore_ascii_case("app") || prefix.eq_ignore_ascii_case("apps") {
+        (SearchFilter::Apps, rest)
+    } else if prefix.eq_ignore_ascii_case("file") || prefix.eq_ignore_ascii_case("files") {
+        (SearchFilter::Files, rest)
+    } else if prefix.eq_ignore_ascii_case("dir")
+        || prefix.eq_ignore_ascii_case("dirs")
+        || prefix.eq_ignore_ascii_case("folder")
+    {
+        (SearchFilter::Dirs, rest)
+    } else if prefix.eq_ignore_ascii_case("win") || prefix.eq_ignore_ascii_case("window") {
+        (SearchFilter::Windows, rest)
+    } else {
+        (SearchFilter::All, trimmed)
     }
 }
 
@@ -92,6 +148,8 @@ pub struct SearchResult {
     pub section: ResultSection,
     pub match_positions: Vec<u16>,
     pub score: i32,
+    pub color_swatch: Option<u32>,
+    pub window_hwnd: isize,
 }
 
 /// Canonical lowercase key for path deduplication and SQLite indexing.
@@ -338,6 +396,7 @@ impl IndexEntry {
                     shorten_display_dir(dir)
                 }
             }
+            _ => self.kind.display_label().into(),
         }
     }
 }
@@ -826,6 +885,8 @@ impl RamIndex {
                 section: ResultSection::FrequentApps,
                 match_positions: Vec::new(),
                 score: (score * 10.0) as i32,
+                color_swatch: None,
+                window_hwnd: 0,
             });
         }
 
@@ -899,6 +960,8 @@ impl RamIndex {
                     section: ResultSection::RecentFiles,
                     match_positions: Vec::new(),
                     score: 0,
+                    color_swatch: None,
+                    window_hwnd: 0,
                 });
             }
         }
@@ -907,14 +970,39 @@ impl RamIndex {
     }
 
     /// Ultra-fast in-memory fuzzy search (target 2–4 ms on 50k entries) with:
+    /// - optional filter prefixes (`app:`, `file:`, `dir:`)
     /// - short-query alias boost (`query_aliases`)
     /// - automatic QWERTY <-> ЙЦУКЕН keyboard layout fallback
     /// - prefix / word-boundary / camelCase / contiguous subsequence scoring
     /// - app-over-file priority + exponential-decay Frecency boost.
     pub fn search(&self, raw_query: &str, max_results: usize, now_secs: u64) -> Vec<SearchResult> {
+        let (filter, clean_query) = parse_search_filter(raw_query);
+        self.search_filtered(clean_query, filter, max_results, now_secs)
+    }
+
+    /// Runs fuzzy search restricted to `filter` (`All`, `Apps`, `Files`, `Dirs`).
+    pub fn search_filtered(
+        &self,
+        raw_query: &str,
+        filter: SearchFilter,
+        max_results: usize,
+        now_secs: u64,
+    ) -> Vec<SearchResult> {
+        if filter == SearchFilter::Windows {
+            return Vec::new();
+        }
         let trimmed = raw_query.trim();
+        let max_out = max_results.clamp(1, 12);
+
         if trimmed.is_empty() {
-            return self.query_zero_state(max_results, true, now_secs);
+            return match filter {
+                SearchFilter::All => self.query_zero_state(max_out, true, now_secs),
+                SearchFilter::Apps => self.query_zero_state(max_out, false, now_secs),
+                SearchFilter::Files | SearchFilter::Dirs => {
+                    self.query_top_by_filter(filter, max_out, now_secs)
+                }
+                SearchFilter::Windows => Vec::new(),
+            };
         }
 
         let q_fold = fold_lower(trimmed);
@@ -924,8 +1012,6 @@ impl RamIndex {
         }
         let q_swapped_chars: Option<Vec<char>> =
             swap_ru_en_layout(&q_fold).map(|s| s.chars().collect());
-
-        let max_out = max_results.clamp(1, 12);
 
         // Pre-lookup aliases for both raw and swapped layout queries.
         let direct_aliases = self.aliases.get(q_fold.as_str());
@@ -942,6 +1028,9 @@ impl RamIndex {
         let mut pos_buf_b: Vec<u16> = Vec::with_capacity(32);
 
         for (idx, entry) in self.entries.iter().enumerate() {
+            if !filter.matches_index_kind(entry.kind) {
+                continue;
+            }
             // Fast char-level match against folded display name.
             name_chars_buf.clear();
             name_chars_buf.extend(entry.name_fold.chars());
@@ -974,7 +1063,7 @@ impl RamIndex {
             let kind_bonus = match entry.kind {
                 ItemKind::DesktopApp | ItemKind::UwpApp => 260,
                 ItemKind::Folder => 80,
-                ItemKind::File => 0,
+                _ => 0,
             };
 
             let frecency = compute_live_frecency(entry.frecency_score, entry.last_launched, now_secs);
@@ -1036,10 +1125,13 @@ impl RamIndex {
                     section: ResultSection::None,
                     match_positions: positions,
                     score,
+                    color_swatch: None,
+                    window_hwnd: 0,
                 });
             }
         }
 
+        if matches!(filter, SearchFilter::All | SearchFilter::Files) {
         for rec in &self.recent_files {
             if seen.contains(&rec.path_key) {
                 continue;
@@ -1112,11 +1204,91 @@ impl RamIndex {
                             section: ResultSection::None,
                             match_positions: positions,
                             score: total_score,
+                            color_swatch: None,
+                            window_hwnd: 0,
                         },
                     );
                     if results.len() > max_out {
                         results.pop();
                     }
+                }
+            }
+        }
+        }
+
+        results
+    }
+
+    fn query_top_by_filter(
+        &self,
+        filter: SearchFilter,
+        max_out: usize,
+        now_secs: u64,
+    ) -> Vec<SearchResult> {
+        let mut candidates: Vec<(usize, f64, u64)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| filter.matches_index_kind(e.kind))
+            .map(|(i, e)| {
+                let f = compute_live_frecency(e.frecency_score, e.last_launched, now_secs);
+                (i, f, e.mtime_unix)
+            })
+            .collect();
+
+        candidates.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| self.entries[a.0].name_fold.cmp(&self.entries[b.0].name_fold))
+        });
+
+        let mut results = Vec::with_capacity(max_out);
+        let mut seen: HashSet<String> = HashSet::with_capacity(max_out * 2);
+
+        for (idx, score, _) in candidates.into_iter().take(max_out) {
+            let e = &self.entries[idx];
+            let pk = e.reconstruct_path_key(&self.dirs);
+            if seen.insert(pk.clone()) {
+                results.push(SearchResult {
+                    path_key: pk,
+                    path_orig: e.reconstruct_orig_path(&self.dirs),
+                    name_orig: e.name_orig.to_string(),
+                    subtitle: e.display_subtitle(&self.dirs),
+                    kind: e.kind,
+                    section: ResultSection::None,
+                    match_positions: Vec::new(),
+                    score: (score * 10.0) as i32,
+                    color_swatch: None,
+                    window_hwnd: 0,
+                });
+            }
+        }
+
+        if filter == SearchFilter::Files && results.len() < max_out {
+            for rec in &self.recent_files {
+                if results.len() >= max_out {
+                    break;
+                }
+                if seen.insert(rec.path_key.clone()) {
+                    let (parent, _) = split_parent_and_leaf(&rec.path_orig);
+                    let subtitle = if parent.is_empty() {
+                        "Недавний файл".into()
+                    } else {
+                        shorten_display_dir(parent)
+                    };
+                    results.push(SearchResult {
+                        path_key: rec.path_key.clone(),
+                        path_orig: rec.path_orig.clone(),
+                        name_orig: rec.name_orig.clone(),
+                        subtitle,
+                        kind: ItemKind::File,
+                        section: ResultSection::None,
+                        match_positions: Vec::new(),
+                        score: 0,
+                        color_swatch: None,
+                        window_hwnd: 0,
+                    });
                 }
             }
         }
@@ -1160,7 +1332,7 @@ impl RamIndex {
 /// 3. Substring match (+620)
 /// 4. Word-boundary & CamelCase initials (+120 per boundary hit)
 /// 5. Contiguous character runs (+45 per consecutive char)
-fn fuzzy_score(
+pub(crate) fn fuzzy_score(
     query: &[char],
     name_fold: &[char],
     name_orig: &str,
@@ -1387,6 +1559,43 @@ mod tests {
         let removed = idx.remove_path_or_subtree(r"c:\apps");
         assert_eq!(removed, 2);
         assert_eq!(idx.len(), 1);
+    }
+
+    #[test]
+    fn filter_prefixes_narrow_search_results() {
+        assert_eq!(parse_search_filter("app: note"), (SearchFilter::Apps, "note"));
+        assert_eq!(parse_search_filter("FILE:report"), (SearchFilter::Files, "report"));
+        assert_eq!(parse_search_filter("dir:projects"), (SearchFilter::Dirs, "projects"));
+        assert_eq!(parse_search_filter("win:code"), (SearchFilter::Windows, "code"));
+        assert_eq!(parse_search_filter("C:\\Windows"), (SearchFilter::All, "C:\\Windows"));
+
+        let now = 1_700_000_000u64;
+        let mut idx = RamIndex::new();
+        idx.hydrate(
+            vec![
+                make_row(1, r"C:\Work\Notes.txt", "Notes.txt", ItemKind::File, 0.0, 0),
+                make_row(2, r"C:\Work\Notes", "Notes", ItemKind::Folder, 0.0, 0),
+                make_row(3, r"C:\Apps\Notepad.exe", "Notepad", ItemKind::DesktopApp, 0.0, 0),
+            ],
+            Vec::new(),
+        );
+
+        let apps = idx.search("app:note", 8, now);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].kind, ItemKind::DesktopApp);
+
+        let files = idx.search("file:note", 8, now);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].kind, ItemKind::File);
+
+        let dirs = idx.search("dir:note", 8, now);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].kind, ItemKind::Folder);
+
+        // Empty query after dir: lists indexed folders
+        let all_dirs = idx.search("dir:", 8, now);
+        assert_eq!(all_dirs.len(), 1);
+        assert_eq!(all_dirs[0].kind, ItemKind::Folder);
     }
 }
 

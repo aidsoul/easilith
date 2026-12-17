@@ -1,14 +1,21 @@
+use super::calc;
+use super::commands;
 #[cfg(windows)]
 use super::crawler::ComStaGuard;
 use super::db::{LauncherDbCmd, LauncherDbWorker};
 use super::icons::IconCache;
-use super::index::{fold_lower, ItemKind, RamIndex, ResultSection, SearchResult};
+use super::index::{
+    fold_lower, parse_search_filter, ItemKind, RamIndex, ResultSection, SearchFilter, SearchResult,
+};
+use super::windows_search::{
+    activate_open_window, collect_open_windows, search_open_windows, OpenWindowEntry,
+};
 use crate::storage::now_unix_secs;
 use crate::ui_common::{
-    create_ui_font, draw_icon_folder, draw_icon_search, draw_text_line, measure_text_width,
-    ui_display_font_face, ui_font_face, Canvas, COL_ACCENT, COL_BG, COL_CARD_ROW_HOVER,
-    COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER, COL_TEXT_DIM, COL_TEXT_MUTED,
-    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
+    create_ui_font, draw_icon_folder, draw_icon_search, draw_icon_windows, draw_text_line,
+    measure_text_width, rgb, to_wide, ui_display_font_face, ui_font_face, Canvas, COL_ACCENT,
+    COL_BG, COL_CARD_ROW_HOVER, COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER,
+    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
 };
 use std::cell::RefCell;
 use std::path::Path;
@@ -176,14 +183,16 @@ mod win32_overlay {
         MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_CONTROL, VK_DOWN,
-        VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
+        VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
     };
     use windows::Win32::UI::Shell::{
         ApplicationActivationManager, IApplicationActivationManager, ILFree,
@@ -193,19 +202,24 @@ mod win32_overlay {
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, ASFW_ANY, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
-        IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_SHOWNORMAL, ULW_ALPHA, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, LoadCursorW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        TranslateMessage, UpdateLayeredWindow, ASFW_ANY, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+        HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, ULW_ALPHA, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     #[link(name = "user32")]
     extern "system" {
         fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     }
 
     const OVERLAY_CLASS: PCWSTR = w!("EasilithLauncherOverlay");
@@ -294,6 +308,7 @@ mod win32_overlay {
         query: String,
         select_all: bool,
         high_surrogate: Option<u16>,
+        open_windows: Vec<OpenWindowEntry>,
         results: Vec<SearchResult>,
         row_slots: Vec<RowVisualSlot>,
         selected_idx: usize,
@@ -335,6 +350,7 @@ mod win32_overlay {
                 query: String::new(),
                 select_all: false,
                 high_surrogate: None,
+                open_windows: Vec::new(),
                 results: Vec::new(),
                 row_slots: Vec::new(),
                 selected_idx: 0,
@@ -362,13 +378,69 @@ mod win32_overlay {
             let limit = (self.max_results.load(Ordering::Relaxed) as usize).clamp(5, 10);
             let show_recent = self.index_recent.load(Ordering::Relaxed);
             let now = now_unix_secs();
-            if let Ok(guard) = self.ram_index.read() {
-                if self.query.trim().is_empty() {
+            let trimmed = self.query.trim();
+
+            if trimmed.is_empty() {
+                if let Ok(guard) = self.ram_index.read() {
                     self.results = guard.query_zero_state(limit, show_recent, now);
                 } else {
-                    self.results = guard.search(&self.query, limit, now);
+                    self.results.clear();
+                }
+            } else if let Some(cmd_results) = commands::match_system_commands(trimmed, limit) {
+                self.results = cmd_results;
+            } else {
+                let (calc_exclusive, calc_results) = calc::evaluate_query(trimmed);
+                if calc_exclusive {
+                    self.results = calc_results;
+                } else {
+                    let (filter, clean_query) = parse_search_filter(trimmed);
+                    match filter {
+                        SearchFilter::Windows => {
+                            self.results =
+                                search_open_windows(&self.open_windows, clean_query, limit, true);
+                        }
+                        SearchFilter::Apps | SearchFilter::Files | SearchFilter::Dirs => {
+                            if let Ok(guard) = self.ram_index.read() {
+                                self.results =
+                                    guard.search_filtered(clean_query, filter, limit, now);
+                            } else {
+                                self.results.clear();
+                            }
+                        }
+                        SearchFilter::All => {
+                            let mut merged: Vec<SearchResult> = Vec::with_capacity(limit + 4);
+                            merged.extend(calc_results);
+                            if let Some(url_res) = commands::detect_url_result(trimmed) {
+                                merged.push(url_res);
+                            }
+
+                            let mut ranked: Vec<SearchResult> = Vec::with_capacity(limit + 4);
+                            if let Ok(guard) = self.ram_index.read() {
+                                ranked.extend(guard.search_filtered(
+                                    clean_query,
+                                    SearchFilter::All,
+                                    limit,
+                                    now,
+                                ));
+                            }
+                            let win_cap = limit.min(4);
+                            ranked.extend(search_open_windows(
+                                &self.open_windows,
+                                clean_query,
+                                win_cap,
+                                false,
+                            ));
+                            ranked.sort_by(|a, b| b.score.cmp(&a.score));
+
+                            let remaining = limit.saturating_sub(merged.len());
+                            merged.extend(ranked.into_iter().take(remaining));
+                            merged.truncate(limit);
+                            self.results = merged;
+                        }
+                    }
                 }
             }
+
             if self.results.is_empty() {
                 self.selected_idx = 0;
             } else if self.selected_idx >= self.results.len() {
@@ -526,6 +598,9 @@ mod win32_overlay {
             (GetDpiForWindow(hwnd) as i32).max(96)
         };
 
+        // Collect open top-level windows strictly on demand while overlay is shown (zero background RAM).
+        let open_windows = collect_open_windows(hwnd.0 as isize);
+
         let (x, y, w, h) = {
             let mut state = cell.borrow_mut();
             state.query.clear();
@@ -534,6 +609,7 @@ mod win32_overlay {
             state.status_notice = None;
             state.selected_idx = 0;
             state.hovered_idx = None;
+            state.open_windows = open_windows;
             state.work_area = work;
             state.update_dpi(mon_dpi);
             state.refresh_results();
@@ -622,6 +698,8 @@ mod win32_overlay {
             state.query.shrink_to_fit();
             state.select_all = false;
             state.high_surrogate = None;
+            state.open_windows.clear();
+            state.open_windows.shrink_to_fit();
             state.results.clear();
             state.results.shrink_to_fit();
             state.row_slots.clear();
@@ -662,22 +740,78 @@ mod win32_overlay {
             (item, query_snapshot)
         };
 
-        if item.kind == ItemKind::UwpApp {
-            let launched = launch_uwp_app(&item.path_orig);
-            if launched {
-                {
-                    let state = cell.borrow();
-                    record_successful_launch(&state, &item.path_key, &query_snapshot);
+        match item.kind {
+            ItemKind::Calculator | ItemKind::Color => {
+                if item.path_orig.is_empty() {
+                    return;
+                }
+                if copy_text_to_clipboard(hwnd, &item.path_orig) {
+                    hide_and_drop(hwnd, cell);
+                } else {
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.status_notice =
+                            Some("Не удалось скопировать результат в буфер обмена".to_string());
+                    }
+                    resize_to_content(hwnd, cell);
+                }
+                return;
+            }
+            ItemKind::Command => {
+                hide_and_drop(hwnd, cell);
+                let _ = commands::execute_system_command(&item.path_orig);
+                return;
+            }
+            ItemKind::Url => {
+                let launched = shell_execute_path(&item.path_orig, Some("open"), None);
+                if launched {
+                    hide_and_drop(hwnd, cell);
+                } else {
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.status_notice = Some("Не удалось открыть ссылку".to_string());
+                    }
+                    resize_to_content(hwnd, cell);
+                }
+                return;
+            }
+            ItemKind::OpenWindow => {
+                let target_alive = item.window_hwnd != 0
+                    && IsWindow(HWND(item.window_hwnd as *mut _)).as_bool();
+                if !target_alive {
+                    let refreshed = collect_open_windows(hwnd.0 as isize);
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.open_windows = refreshed;
+                        state.refresh_results();
+                        state.status_notice = Some("Окно уже закрыто".to_string());
+                    }
+                    resize_to_content(hwnd, cell);
+                    return;
                 }
                 hide_and_drop(hwnd, cell);
-            } else {
-                {
-                    let mut state = cell.borrow_mut();
-                    state.status_notice = Some("Не удалось запустить UWP-приложение".to_string());
-                }
-                resize_to_content(hwnd, cell);
+                let _ = activate_open_window(item.window_hwnd);
+                return;
             }
-            return;
+            ItemKind::UwpApp => {
+                let launched = launch_uwp_app(&item.path_orig);
+                if launched {
+                    {
+                        let state = cell.borrow();
+                        record_successful_launch(&state, &item.path_key, &query_snapshot);
+                    }
+                    hide_and_drop(hwnd, cell);
+                } else {
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.status_notice =
+                            Some("Не удалось запустить UWP-приложение".to_string());
+                    }
+                    resize_to_content(hwnd, cell);
+                }
+                return;
+            }
+            ItemKind::File | ItemKind::Folder | ItemKind::DesktopApp => {}
         }
 
         // Lazy cleanup: verify file/folder still exists on disk before launching.
@@ -720,7 +854,8 @@ mod win32_overlay {
 
     fn record_successful_launch(state: &OverlayState, path_key: &str, query: &str) {
         let now = now_unix_secs();
-        let trimmed = query.trim();
+        let (_, clean_q) = parse_search_filter(query);
+        let trimmed = clean_q.trim();
         let query_fold = if !trimmed.is_empty() && trimmed.chars().count() <= 32 {
             Some(fold_lower(trimmed))
         } else {
@@ -848,6 +983,48 @@ mod win32_overlay {
         }
         let _ = CloseClipboard();
         out
+    }
+
+    unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+        let wide = to_wide(text);
+        let byte_len = wide.len().saturating_mul(size_of::<u16>());
+        if byte_len == 0 {
+            return false;
+        }
+
+        let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            if !hglobal.0.is_null() {
+                let _ = GlobalFree(hglobal.0);
+            }
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hglobal);
+
+        if OpenClipboard(hwnd).is_err() {
+            if !hglobal.0.is_null() {
+                let _ = GlobalFree(hglobal.0);
+            }
+            return false;
+        }
+
+        let mut ok = false;
+        if EmptyClipboard().is_ok() {
+            if SetClipboardData(CF_UNICODETEXT, HANDLE(hglobal.0)).is_ok() {
+                ok = true;
+            } else if !hglobal.0.is_null() {
+                let _ = GlobalFree(hglobal.0);
+            }
+        } else if !hglobal.0.is_null() {
+            let _ = GlobalFree(hglobal.0);
+        }
+
+        let _ = CloseClipboard();
+        ok
     }
 
     unsafe fn key_down(vk: u16) -> bool {
@@ -1035,6 +1212,32 @@ mod win32_overlay {
                         state.select_all = !state.query.is_empty();
                     }
                     present_layered(hwnd, cell);
+                    return LRESULT(0);
+                }
+                if ctrl && vk == VK_C.0 {
+                    let copy_payload = {
+                        let state = cell.borrow();
+                        state
+                            .results
+                            .get(state.selected_idx)
+                            .filter(|r| {
+                                matches!(r.kind, ItemKind::Calculator | ItemKind::Color)
+                                    && !r.path_orig.is_empty()
+                            })
+                            .map(|r| r.path_orig.clone())
+                    };
+                    if let Some(val) = copy_payload {
+                        let ok = copy_text_to_clipboard(hwnd, &val);
+                        {
+                            let mut state = cell.borrow_mut();
+                            state.status_notice = Some(if ok {
+                                format!("Скопировано: {}", val)
+                            } else {
+                                "Не удалось скопировать в буфер обмена".to_string()
+                            });
+                        }
+                        resize_to_content(hwnd, cell);
+                    }
                     return LRESULT(0);
                 }
                 if ctrl && vk == VK_V.0 {
@@ -1423,36 +1626,79 @@ mod win32_overlay {
             if let Some(item) = state.results.get(idx) {
                 let ix = slot.rect.left + icon_pad_l;
                 let iy = slot.rect.top + (slot.rect.bottom - slot.rect.top - icon_px) / 2;
-                if let Some(icon) = state.icon_cache.get_or_load(&item.path_orig, item.kind) {
-                    state
-                        .canvas
-                        .draw_rgba(ix, iy, icon.width, icon.height, &icon.rgba);
-                } else {
-                    // Fallback vector glyph when Shell icon is unavailable.
-                    let cx = (ix + icon_px / 2) as f32;
-                    let cy = (iy + icon_px / 2) as f32;
-                    match item.kind {
-                        ItemKind::Folder => {
-                            draw_icon_folder(
-                                &mut state.canvas,
-                                cx,
-                                cy,
-                                scalef(1.15, dpi),
-                                COL_ACCENT,
-                            );
-                        }
-                        _ => {
-                            state.canvas.draw_rounded_box(
-                                RECT {
-                                    left: ix + scale(2, dpi),
-                                    top: iy + scale(2, dpi),
-                                    right: ix + icon_px - scale(2, dpi),
-                                    bottom: iy + icon_px - scale(2, dpi),
-                                },
-                                scalef(4.0, dpi),
-                                COL_MENU_BORDER,
-                                None,
-                            );
+                let cx = (ix + icon_px / 2) as f32;
+                let cy = (iy + icon_px / 2) as f32;
+                match item.kind {
+                    ItemKind::Color => {
+                        let c = item.color_swatch.unwrap_or(0x808080);
+                        let swatch_col = COLORREF(rgb(
+                            ((c >> 16) & 0xFF) as u8,
+                            ((c >> 8) & 0xFF) as u8,
+                            (c & 0xFF) as u8,
+                        ));
+                        state.canvas.draw_rounded_box(
+                            RECT {
+                                left: ix + scale(2, dpi),
+                                top: iy + scale(2, dpi),
+                                right: ix + icon_px - scale(2, dpi),
+                                bottom: iy + icon_px - scale(2, dpi),
+                            },
+                            scalef(5.0, dpi),
+                            swatch_col,
+                            Some((COL_MENU_BORDER, scalef(1.1, dpi).max(1.0))),
+                        );
+                    }
+                    ItemKind::Calculator => {
+                        draw_icon_calc(&mut state.canvas, ix, iy, icon_px, dpi);
+                    }
+                    ItemKind::Command => {
+                        draw_icon_command(&mut state.canvas, ix, iy, icon_px, dpi);
+                    }
+                    ItemKind::Url => {
+                        draw_icon_globe(&mut state.canvas, cx, cy, scalef(1.05, dpi), COL_ACCENT);
+                    }
+                    _ => {
+                        if let Some(icon) =
+                            state.icon_cache.get_or_load(&item.path_orig, item.kind)
+                        {
+                            state
+                                .canvas
+                                .draw_rgba(ix, iy, icon.width, icon.height, &icon.rgba);
+                        } else {
+                            // Fallback vector glyph when Shell icon is unavailable.
+                            match item.kind {
+                                ItemKind::Folder => {
+                                    draw_icon_folder(
+                                        &mut state.canvas,
+                                        cx,
+                                        cy,
+                                        scalef(1.15, dpi),
+                                        COL_ACCENT,
+                                    );
+                                }
+                                ItemKind::OpenWindow => {
+                                    draw_icon_windows(
+                                        &mut state.canvas,
+                                        cx,
+                                        cy,
+                                        scalef(1.15, dpi),
+                                        COL_ACCENT,
+                                    );
+                                }
+                                _ => {
+                                    state.canvas.draw_rounded_box(
+                                        RECT {
+                                            left: ix + scale(2, dpi),
+                                            top: iy + scale(2, dpi),
+                                            right: ix + icon_px - scale(2, dpi),
+                                            bottom: iy + icon_px - scale(2, dpi),
+                                        },
+                                        scalef(4.0, dpi),
+                                        COL_MENU_BORDER,
+                                        None,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1519,7 +1765,7 @@ mod win32_overlay {
                 state.fonts.search,
                 COL_TEXT_DIM,
                 query_rect,
-                "Поиск приложений и файлов...",
+                "Поиск, = расчёт, > команды, app:/file:/dir:/win:...",
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             // Caret at start of placeholder
@@ -1573,12 +1819,19 @@ mod win32_overlay {
 
         // 2. Results list or empty hint
         if state.results.is_empty() {
-            let empty_msg = if state.query.trim().is_empty() {
+            let trimmed_q = state.query.trim();
+            let empty_msg = if trimmed_q.is_empty() {
                 if state.indexing_flag.load(Ordering::Relaxed) {
                     "Индексация приложений и файлов..."
                 } else {
-                    "Начните вводить название приложения или файла"
+                    "Начните вводить название, = выражение или > команду"
                 }
+            } else if trimmed_q.starts_with('>') {
+                "Команда не найдена (lock, sleep, settings, shot, restart explorer, empty bin)"
+            } else if trimmed_q.starts_with('=') {
+                "Не удалось вычислить выражение"
+            } else if parse_search_filter(trimmed_q).0 == SearchFilter::Windows {
+                "Открытые окна не найдены"
             } else {
                 "Ничего не найдено"
             };
@@ -1626,7 +1879,7 @@ mod win32_overlay {
 
                 let is_selected = slot.result_idx == state.selected_idx;
                 let text_x = slot.rect.left + icon_pad_l + icon_px + scale(12, dpi);
-                let badge_w = if is_selected { scale(86, dpi) } else { scale(12, dpi) };
+                let badge_w = if is_selected { scale(96, dpi) } else { scale(12, dpi) };
                 let text_right = slot.rect.right - badge_w;
                 let mid_y = slot.rect.top + scale(24, dpi);
 
@@ -1666,11 +1919,7 @@ mod win32_overlay {
                 );
 
                 if is_selected {
-                    let kind_label = match item.kind {
-                        ItemKind::DesktopApp | ItemKind::UwpApp => "Приложение",
-                        ItemKind::Folder => "Папка",
-                        ItemKind::File => "Файл",
-                    };
+                    let kind_label = item.kind.display_label();
                     draw_text_line(
                         mem_dc,
                         state.fonts.footer,
@@ -1706,7 +1955,16 @@ mod win32_overlay {
             );
         }
 
-        // 4. Footer keyboard shortcut legend
+        // 4. Context-aware footer keyboard shortcut legend
+        let footer_hint = match state.results.get(state.selected_idx).map(|r| r.kind) {
+            Some(ItemKind::Calculator | ItemKind::Color) => {
+                "Enter  Копировать   ·   Ctrl+C  Копировать без закрытия   ·   Esc  Закрыть"
+            }
+            Some(ItemKind::Command) => "Enter  Выполнить команду   ·   Esc  Закрыть",
+            Some(ItemKind::Url) => "Enter  Открыть в браузере   ·   Esc  Закрыть",
+            Some(ItemKind::OpenWindow) => "Enter  Переключиться на окно   ·   Esc  Закрыть",
+            _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  От администратора   ·   Esc  Закрыть",
+        };
         draw_text_line(
             mem_dc,
             state.fonts.footer,
@@ -1717,7 +1975,7 @@ mod win32_overlay {
                 right: w - scale(18, dpi),
                 bottom: h,
             },
-            "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  От администратора   ·   Esc  Закрыть",
+            footer_hint,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
 
@@ -1829,6 +2087,77 @@ mod win32_overlay {
             let _ = FillRect(hdc, &r, brush);
             let _ = DeleteObject(brush);
         }
+    }
+
+    fn draw_icon_calc(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32, dpi: i32) {
+        let pad = scale(1, dpi);
+        canvas.draw_rounded_box(
+            RECT {
+                left: ix + pad,
+                top: iy + pad,
+                right: ix + icon_px - pad,
+                bottom: iy + icon_px - pad,
+            },
+            scalef(5.0, dpi),
+            COL_BG,
+            Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
+        );
+        let cx = (ix + icon_px / 2) as f32;
+        let cy = (iy + icon_px / 2) as f32;
+        let half_w = scalef(4.5, dpi);
+        let off_y = scalef(2.4, dpi);
+        let stroke = scalef(1.6, dpi).max(1.2);
+        canvas.draw_segment(cx - half_w, cy - off_y, cx + half_w, cy - off_y, stroke, COL_ACCENT);
+        canvas.draw_segment(cx - half_w, cy + off_y, cx + half_w, cy + off_y, stroke, COL_ACCENT);
+    }
+
+    fn draw_icon_command(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32, dpi: i32) {
+        let pad = scale(1, dpi);
+        canvas.draw_rounded_box(
+            RECT {
+                left: ix + pad,
+                top: iy + pad,
+                right: ix + icon_px - pad,
+                bottom: iy + icon_px - pad,
+            },
+            scalef(5.0, dpi),
+            COL_BG,
+            Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
+        );
+        let cx = (ix + icon_px / 2) as f32;
+        let cy = (iy + icon_px / 2) as f32;
+        let sc = scalef(1.0, dpi);
+        let stroke = (1.5 * sc).max(1.2);
+        // `>` prompt glyph
+        canvas.draw_segment(cx - 4.4 * sc, cy - 3.2 * sc, cx - 0.8 * sc, cy, stroke, COL_ACCENT);
+        canvas.draw_segment(cx - 0.8 * sc, cy, cx - 4.4 * sc, cy + 3.2 * sc, stroke, COL_ACCENT);
+        // `_` cursor glyph
+        canvas.draw_segment(cx + 0.8 * sc, cy + 3.2 * sc, cx + 4.8 * sc, cy + 3.2 * sc, stroke, COL_ACCENT);
+    }
+
+    fn draw_icon_globe(canvas: &mut Canvas, cx: f32, cy: f32, sc: f32, col: COLORREF) {
+        let r = 7.4 * sc;
+        let stroke = (1.25 * sc).max(1.05);
+        canvas.draw_circle_ring(cx, cy, r, stroke, col);
+        // Equator + vertical meridian + latitude lines
+        canvas.draw_segment(cx - r + 0.8 * sc, cy, cx + r - 0.8 * sc, cy, stroke * 0.9, col);
+        canvas.draw_segment(cx, cy - r + 0.8 * sc, cx, cy + r - 0.8 * sc, stroke * 0.9, col);
+        canvas.draw_segment(
+            cx - r * 0.72,
+            cy - r * 0.45,
+            cx + r * 0.72,
+            cy - r * 0.45,
+            stroke * 0.8,
+            col,
+        );
+        canvas.draw_segment(
+            cx - r * 0.72,
+            cy + r * 0.45,
+            cx + r * 0.72,
+            cy + r * 0.45,
+            stroke * 0.8,
+            col,
+        );
     }
 
     /// Renders `name` with fuzzy-matched character indices highlighted in `accent_col`.
