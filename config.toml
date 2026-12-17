@@ -1,0 +1,43 @@
+enable_titlebar_gestures = true
+enable_hotkeys = true
+enable_free_cursor_module = true
+enable_alt_tab_module = true
+enable_screenshots_module = true
+screenshots_dir = ""
+screenshots_copy_to_clipboard = true
+screenshots_format = "WebP"
+screenshots_quality = 90
+enable_middle_click_transfer = true
+enable_wheel_opacity = true
+transfer_trigger = "MiddleClick"
+opacity_up_trigger = "WheelUp"
+opacity_down_trigger = "WheelDown"
+free_cursor_interval_ms = 16
+run_at_startup = true
+auto_create_start_menu_shortcuts = true
+alt_tab_mode = "System"
+alt_tab_monitor_id = ""
+remember_window_positions = true
+excluded_classes = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"]
+window_memory_exclusions = [
+    "explorer.exe",
+    "ApplicationFrameHost.exe",
+    "SearchHost.exe",
+    "ShellExperienceHost.exe",
+    "StartMenuExperienceHost.exe",
+    "TextInputHost.exe",
+]
+
+[hotkeys]
+"Alt+Backquote" = "ToggleFreeCursor"
+"Win+Shift+X" = "MoveToNextMonitor"
+"Win+Shift+Z" = "MoveToPrevMonitor"
+"Win+Shift+S" = "SwapMonitorWindows"
+"Win+Shift+T" = "ToggleAlwaysOnTop"
+"Win+Shift+B" = "ToggleBorderlessFullscreen"
+"Win+Shift+M" = "MinimizeToTray"
+"Win+Shift+C" = "CenterWindow"
+"PrintScreen" = "CaptureScreen"
+"Alt+PrintScreen" = "CaptureActiveWindow"
+"Shift+PrintScreen" = "CaptureRegion"
+"Ctrl+PrintScreen" = "OpenScreenshotHistory"

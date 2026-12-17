@@ -1,0 +1,1099 @@
+use super::window_map::{hit_test_window, WindowSnap};
+use super::{set_active_overlay_hwnd, CapturedFrame};
+use crate::monitors::enumerate_monitors_fast;
+use crate::ui_common::{
+    create_ui_font, draw_text_line, ui_font_face, unpack_lparam_coords, COL_TEXT_PRIMARY,
+};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    GdiFlush, InvalidateRect, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT,
+    HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HCURSOR,
+    HWND_TOPMOST, IDC_CROSS, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+
+const DRAG_THRESHOLD_PX: i32 = 4;
+const OVERLAY_BAND_HEIGHT: i32 = 128;
+const COL_BORDER_ACCENT: u32 = 0xFF4C_C2FF;
+const COL_BORDER_WINDOW: u32 = 0xFF60_CDFF;
+const COL_BORDER_OUTLINE: u32 = 0xFF0A_0E14;
+const COL_BADGE_BG: u32 = 0xFF18_1C22;
+const COL_BADGE_BORDER: u32 = 0xFF3A_424E;
+const COL_CROSSHAIR: u32 = 0xFF4C_C2FF;
+
+static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) enum OverlayResult {
+    Captured {
+        frame: CapturedFrame,
+        process_stem: String,
+        anchor_screen_pt: POINT,
+    },
+    Cancelled,
+}
+
+struct OverlayBackbuffer {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+}
+
+impl OverlayBackbuffer {
+    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.0.is_null() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(
+            dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            HANDLE::default(),
+            0,
+        ) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        if bitmap.0.is_null() || bits_ptr.is_null() {
+            if !bitmap.0.is_null() {
+                let _ = DeleteObject(bitmap);
+            }
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let old_obj = SelectObject(dc, bitmap);
+        Some(Self {
+            dc,
+            bitmap,
+            old_obj,
+            bits: bits_ptr.cast::<u32>(),
+            width,
+            height,
+        })
+    }
+
+    #[inline]
+    unsafe fn pixels_mut(&mut self) -> &mut [u32] {
+        std::slice::from_raw_parts_mut(self.bits, (self.width as usize) * (self.height as usize))
+    }
+}
+
+impl Drop for OverlayBackbuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.dc.0.is_null() {
+                if !self.old_obj.0.is_null() {
+                    SelectObject(self.dc, self.old_obj);
+                }
+                if !self.bitmap.0.is_null() {
+                    let _ = DeleteObject(self.bitmap);
+                }
+                let _ = DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+struct OverlayFont(HFONT);
+
+impl OverlayFont {
+    fn new(dpi: i32, pt: i32, weight: i32) -> Self {
+        Self(unsafe { create_ui_font(dpi, pt, weight, ui_font_face()) })
+    }
+}
+
+impl Drop for OverlayFont {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+struct MonitorRectDpi {
+    rect: RECT,
+    dpi: i32,
+}
+
+struct OverlayState {
+    width: i32,
+    height: i32,
+    bounds: RECT,
+    orig_bgra: Vec<u8>,
+    windows: Vec<WindowSnap>,
+    monitors: Vec<MonitorRectDpi>,
+    fallback_fg_stem: String,
+    backbuffer: Option<OverlayBackbuffer>,
+    font_badge: OverlayFont,
+    badge_dpi: i32,
+    cursor_cross: HCURSOR,
+
+    mouse_x: i32,
+    mouse_y: i32,
+    lmb_down: bool,
+    press_x: i32,
+    press_y: i32,
+    dragging: bool,
+    hovered_window_idx: Option<usize>,
+
+    committed_rect: Option<RECT>,
+    committed_process: String,
+    committed_anchor: POINT,
+    cancelled: bool,
+}
+
+impl OverlayState {
+    fn from_frame(
+        frozen: CapturedFrame,
+        windows: Vec<WindowSnap>,
+        fallback_fg_stem: String,
+    ) -> Option<Self> {
+        if !frozen.is_valid() {
+            return None;
+        }
+        let width = frozen.width as i32;
+        let height = frozen.height as i32;
+        let bounds = frozen.bounds;
+        // Move frozen.bgra directly with zero duplicate full-frame allocation.
+        let orig_bgra = frozen.bgra;
+
+        let monitors = enumerate_monitors_fast()
+            .into_iter()
+            .map(|m| MonitorRectDpi {
+                rect: m.rc_monitor,
+                dpi: (m.dpi as i32).max(96),
+            })
+            .collect::<Vec<_>>();
+
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let mouse_x = (pt.x - bounds.left).clamp(0, width.saturating_sub(1));
+        let mouse_y = (pt.y - bounds.top).clamp(0, height.saturating_sub(1));
+        let hovered_window_idx =
+            find_hovered_window_index(&windows, bounds.left + mouse_x, bounds.top + mouse_y);
+
+        let primary_dpi = monitors.first().map(|m| m.dpi).unwrap_or(96);
+        let backbuffer = unsafe { OverlayBackbuffer::new(width, height.min(OVERLAY_BAND_HEIGHT)) };
+        let cursor_cross = unsafe { LoadCursorW(HINSTANCE::default(), IDC_CROSS).unwrap_or_default() };
+
+        Some(Self {
+            width,
+            height,
+            bounds,
+            orig_bgra,
+            windows,
+            monitors,
+            fallback_fg_stem,
+            backbuffer,
+            font_badge: OverlayFont::new(primary_dpi, 10, 600),
+            badge_dpi: primary_dpi,
+            cursor_cross,
+            mouse_x,
+            mouse_y,
+            lmb_down: false,
+            press_x: mouse_x,
+            press_y: mouse_y,
+            dragging: false,
+            hovered_window_idx,
+            committed_rect: None,
+            committed_process: String::new(),
+            committed_anchor: pt,
+            cancelled: true,
+        })
+    }
+
+    fn active_local_rect(&self) -> Option<(RECT, bool)> {
+        if self.dragging {
+            let x0 = self.press_x.min(self.mouse_x).clamp(0, self.width);
+            let y0 = self.press_y.min(self.mouse_y).clamp(0, self.height);
+            let x1 = self.press_x.max(self.mouse_x).clamp(0, self.width);
+            let y1 = self.press_y.max(self.mouse_y).clamp(0, self.height);
+            if x1 > x0 && y1 > y0 {
+                return Some((
+                    RECT {
+                        left: x0,
+                        top: y0,
+                        right: x1,
+                        bottom: y1,
+                    },
+                    true,
+                ));
+            }
+            return None;
+        }
+        if let Some(idx) = self.hovered_window_idx {
+            if let Some(win) = self.windows.get(idx) {
+                let r = RECT {
+                    left: (win.rect.left - self.bounds.left).clamp(0, self.width),
+                    top: (win.rect.top - self.bounds.top).clamp(0, self.height),
+                    right: (win.rect.right - self.bounds.left).clamp(0, self.width),
+                    bottom: (win.rect.bottom - self.bounds.top).clamp(0, self.height),
+                };
+                if r.right > r.left && r.bottom > r.top {
+                    return Some((r, false));
+                }
+            }
+        }
+        // Default selection on empty desktop: the entire active monitor under the cursor.
+        self.monitor_at_local(self.mouse_x, self.mouse_y)
+            .and_then(|(r, _)| (r.right > r.left && r.bottom > r.top).then_some((r, false)))
+    }
+
+    fn monitor_at_local(&self, local_x: i32, local_y: i32) -> Option<(RECT, i32)> {
+        let sx = self.bounds.left + local_x;
+        let sy = self.bounds.top + local_y;
+        self.monitors
+            .iter()
+            .find(|m| sx >= m.rect.left && sx < m.rect.right && sy >= m.rect.top && sy < m.rect.bottom)
+            .or_else(|| self.monitors.first())
+            .map(|m| {
+                (
+                    RECT {
+                        left: (m.rect.left - self.bounds.left).clamp(0, self.width),
+                        top: (m.rect.top - self.bounds.top).clamp(0, self.height),
+                        right: (m.rect.right - self.bounds.left).clamp(0, self.width),
+                        bottom: (m.rect.bottom - self.bounds.top).clamp(0, self.height),
+                    },
+                    m.dpi,
+                )
+            })
+    }
+
+    fn extract_cropped_frame(&mut self, local_rect: RECT) -> Option<CapturedFrame> {
+        let x0 = local_rect.left.clamp(0, self.width) as usize;
+        let y0 = local_rect.top.clamp(0, self.height) as usize;
+        let x1 = local_rect.right.clamp(0, self.width) as usize;
+        let y1 = local_rect.bottom.clamp(0, self.height) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+
+        let bgra = if x0 == 0 && y0 == 0 && cw == src_w && ch == src_h {
+            std::mem::take(&mut self.orig_bgra)
+        } else {
+            let src_stride = src_w.checked_mul(4)?;
+            let dst_stride = cw.checked_mul(4)?;
+            let mut out = vec![0u8; dst_stride.checked_mul(ch)?];
+            for row in 0..ch {
+                let src_off = (y0 + row) * src_stride + x0 * 4;
+                let dst_off = row * dst_stride;
+                out[dst_off..dst_off + dst_stride]
+                    .copy_from_slice(&self.orig_bgra[src_off..src_off + dst_stride]);
+            }
+            self.orig_bgra = Vec::new();
+            out
+        };
+
+        let dpi = self
+            .monitor_at_local((local_rect.left + local_rect.right) / 2, (local_rect.top + local_rect.bottom) / 2)
+            .map(|(_, d)| d)
+            .unwrap_or(96);
+
+        Some(CapturedFrame {
+            width: cw as u32,
+            height: ch as u32,
+            bgra,
+            bounds: RECT {
+                left: self.bounds.left + local_rect.left,
+                top: self.bounds.top + local_rect.top,
+                right: self.bounds.left + local_rect.right,
+                bottom: self.bounds.top + local_rect.bottom,
+            },
+            dpi,
+        })
+    }
+
+    unsafe fn paint(&mut self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.0.is_null() {
+            return;
+        }
+
+        let active = self.active_local_rect();
+        let width = self.width;
+        let height = self.height;
+        let mouse_x = self.mouse_x;
+        let mouse_y = self.mouse_y;
+        let is_dragging = self.dragging;
+        let hovered_exe = self
+            .hovered_window_idx
+            .and_then(|i| self.windows.get(i))
+            .map(|w| w.exe_stem.as_str())
+            .unwrap_or("");
+        let mon_info = self.monitor_at_local(mouse_x, mouse_y);
+        let active_dpi = mon_info
+            .map(|(_, d)| d.max(96))
+            .unwrap_or_else(|| self.badge_dpi.max(96));
+        if active_dpi != self.badge_dpi {
+            self.font_badge = OverlayFont::new(active_dpi, 10, 600);
+            self.badge_dpi = active_dpi;
+        }
+
+        let mut badge_box: Option<(RECT, String)> = None;
+        if let Some((sel, dragging)) = active {
+            let sel_w = sel.right - sel.left;
+            let sel_h = sel.bottom - sel.top;
+            let label = if dragging || hovered_exe.is_empty() {
+                format!("{} × {}", sel_w, sel_h)
+            } else {
+                format!("{} × {}  ·  {}", sel_w, sel_h, hovered_exe)
+            };
+
+            let badge_dpi = active_dpi;
+            let s = |px: i32| ((px * badge_dpi) + 48) / 96;
+            let badge_w = ((label.chars().count() as i32) * s(8) + s(20)).clamp(s(84), s(360));
+            let badge_h = s(26);
+            let pad_edge = s(8);
+            let mon_r = mon_info
+                .map(|(r, _)| r)
+                .unwrap_or(RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                });
+
+            let (bx, by) = if dragging {
+                let mut x = mouse_x + s(16);
+                let mut y = mouse_y + s(18);
+                if x + badge_w > mon_r.right - pad_edge {
+                    x = (mouse_x - badge_w - s(14)).max(mon_r.left + pad_edge);
+                }
+                if y + badge_h > mon_r.bottom - pad_edge {
+                    y = (mouse_y - badge_h - s(14)).max(mon_r.top + pad_edge);
+                }
+                (x, y)
+            } else {
+                let x = sel.left.clamp(
+                    mon_r.left + pad_edge,
+                    (mon_r.right - badge_w - pad_edge).max(mon_r.left + pad_edge),
+                );
+                let y = if sel.top - badge_h - pad_edge >= mon_r.top + s(4) {
+                    sel.top - badge_h - pad_edge
+                } else {
+                    (sel.top + s(10)).min(mon_r.bottom - badge_h - pad_edge)
+                };
+                (x, y)
+            };
+
+            let br = RECT {
+                left: bx,
+                top: by,
+                right: bx + badge_w,
+                bottom: by + badge_h,
+            };
+            badge_box = Some((br, label));
+        }
+
+        let paint_y0 = if ps.rcPaint.bottom > ps.rcPaint.top {
+            ps.rcPaint.top.clamp(0, height)
+        } else {
+            0
+        };
+        let paint_y1 = if ps.rcPaint.bottom > ps.rcPaint.top {
+            ps.rcPaint.bottom.clamp(paint_y0, height)
+        } else {
+            height
+        };
+
+        if let Some(bb) = self.backbuffer.as_mut() {
+            let band_cap = bb.height.max(1);
+            let w_usize = width.max(0) as usize;
+            let src_stride = w_usize.saturating_mul(4);
+            let expected_bytes = src_stride.saturating_mul(height.max(0) as usize);
+
+            if self.orig_bgra.len() == expected_bytes && w_usize > 0 {
+                let mut band_y0 = paint_y0;
+                while band_y0 < paint_y1 {
+                    let band_h = (paint_y1 - band_y0).min(band_cap);
+                    let band_y1 = band_y0 + band_h;
+                    let band_pixels_len = w_usize.saturating_mul(band_h as usize);
+                    let dst_all = bb.pixels_mut();
+                    if dst_all.len() < band_pixels_len {
+                        break;
+                    }
+                    let dst = &mut dst_all[..band_pixels_len];
+
+                    // Step 1: Fast inline dim of outside area, crisp 1:1 copy inside active rect.
+                    match active {
+                        Some((sel, _)) => {
+                            let sy0 = sel.top.clamp(0, height);
+                            let sy1 = sel.bottom.clamp(0, height);
+                            let sx0 = sel.left.clamp(0, width) as usize;
+                            let sx1 = sel.right.clamp(0, width) as usize;
+
+                            for y in band_y0..band_y1 {
+                                let local_y = (y - band_y0) as usize;
+                                let row_off = local_y * w_usize;
+                                let src_byte_off = (y as usize) * src_stride;
+                                let src_row =
+                                    &self.orig_bgra[src_byte_off..src_byte_off + src_stride];
+                                let dst_row = &mut dst[row_off..row_off + w_usize];
+                                if y < sy0 || y >= sy1 {
+                                    dim_row_fast(src_row, dst_row);
+                                } else {
+                                    if sx0 > 0 {
+                                        dim_row_fast(&src_row[..sx0 * 4], &mut dst_row[..sx0]);
+                                    }
+                                    if sx1 > sx0 {
+                                        copy_row_bgra_u32(
+                                            &src_row[sx0 * 4..sx1 * 4],
+                                            &mut dst_row[sx0..sx1],
+                                        );
+                                    }
+                                    if sx1 < w_usize {
+                                        dim_row_fast(&src_row[sx1 * 4..], &mut dst_row[sx1..]);
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            for y in band_y0..band_y1 {
+                                let local_y = (y - band_y0) as usize;
+                                let row_off = local_y * w_usize;
+                                let src_byte_off = (y as usize) * src_stride;
+                                let src_row =
+                                    &self.orig_bgra[src_byte_off..src_byte_off + src_stride];
+                                let dst_row = &mut dst[row_off..row_off + w_usize];
+                                dim_row_fast(src_row, dst_row);
+                            }
+                        }
+                    }
+
+                    // Step 2: Subtle full-monitor crosshair guides when dragging or over empty desktop.
+                    if is_dragging || self.hovered_window_idx.is_none() {
+                        if let Some((mon_r, _)) = mon_info {
+                            draw_crosshair_guides_band(
+                                dst, width, band_y0, band_h, mouse_x, mouse_y, mon_r,
+                            );
+                        }
+                    }
+
+                    // Step 3: Draw ShareX-style frame around active window, active monitor, or dragged region.
+                    if let Some((sel, dragging)) = active {
+                        let border_col = if dragging {
+                            COL_BORDER_ACCENT
+                        } else {
+                            COL_BORDER_WINDOW
+                        };
+                        draw_selection_border_band(
+                            dst,
+                            width,
+                            height,
+                            band_y0,
+                            band_h,
+                            sel,
+                            border_col,
+                            !dragging,
+                        );
+                    }
+
+                    // Step 4: Badge pill + GDI text clipped seamlessly to this band.
+                    if let Some((br, ref text)) = badge_box {
+                        if br.bottom > band_y0 && br.top < band_y1 {
+                            draw_pill_box_band(
+                                dst,
+                                width,
+                                band_y0,
+                                band_h,
+                                br,
+                                COL_BADGE_BG,
+                                COL_BADGE_BORDER,
+                            );
+                            let pad_x = ((8 * active_dpi) + 48) / 96;
+                            SetBkMode(bb.dc, TRANSPARENT);
+                            draw_text_line(
+                                bb.dc,
+                                self.font_badge.0,
+                                COL_TEXT_PRIMARY,
+                                RECT {
+                                    left: br.left + pad_x,
+                                    top: br.top - band_y0,
+                                    right: br.right - pad_x,
+                                    bottom: br.bottom - band_y0,
+                                },
+                                text,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
+
+                    let _ = BitBlt(hdc, 0, band_y0, width, band_h, bb.dc, 0, 0, SRCCOPY);
+                    let _ = GdiFlush();
+                    band_y0 = band_y1;
+                }
+            }
+        }
+
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Runs the fullscreen ShareX-style selection overlay over the frozen virtual desktop frame.
+/// Blocks until the user clicks a window, drags a region, or cancels via `Esc` / `RMB`.
+/// Frees the full-screen pixel buffers and destroys all GDI resources before returning.
+pub(crate) fn run_selection_overlay(
+    frozen_frame: CapturedFrame,
+    windows: Vec<WindowSnap>,
+    fallback_fg_stem: String,
+) -> OverlayResult {
+    let Some(state) = OverlayState::from_frame(frozen_frame, windows, fallback_fg_stem) else {
+        return OverlayResult::Cancelled;
+    };
+
+    let x = state.bounds.left;
+    let y = state.bounds.top;
+    let w = state.width;
+    let h = state.height;
+
+    let mut boxed_state = Box::new(state);
+    let state_ptr: *mut OverlayState = &mut *boxed_state;
+
+    unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return OverlayResult::Cancelled;
+        };
+        let hinstance = HINSTANCE(hmod.0);
+        let class_name = w!("EasilithRegionOverlay");
+
+        if !OVERLAY_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wnd_proc),
+                hInstance: hinstance,
+                hCursor: LoadCursorW(HINSTANCE::default(), IDC_CROSS).unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_name,
+            PCWSTR::null(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            HWND::default(),
+            None,
+            hinstance,
+            Some(state_ptr.cast()),
+        ) else {
+            return OverlayResult::Cancelled;
+        };
+
+        set_active_overlay_hwnd(hwnd.0 as isize);
+
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        let _ = InvalidateRect(hwnd, None, false);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        set_active_overlay_hwnd(0);
+    }
+
+    // Release backbuffer GDI handles immediately before cropping and returning.
+    boxed_state.backbuffer = None;
+
+    if boxed_state.cancelled {
+        return OverlayResult::Cancelled;
+    }
+
+    let Some(local_rect) = boxed_state.committed_rect else {
+        return OverlayResult::Cancelled;
+    };
+    let Some(cropped) = boxed_state.extract_cropped_frame(local_rect) else {
+        return OverlayResult::Cancelled;
+    };
+
+    OverlayResult::Captured {
+        frame: cropped,
+        process_stem: boxed_state.committed_process.clone(),
+        anchor_screen_pt: boxed_state.committed_anchor,
+    }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            let cursor = (*ptr).cursor_cross;
+            if !cursor.0.is_null() {
+                windows::Win32::UI::WindowsAndMessaging::SetCursor(cursor);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT => {
+            (&mut *ptr).paint(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let state = &mut *ptr;
+            let (mx, my) = unpack_lparam_coords(lparam);
+            state.mouse_x = mx.clamp(0, state.width.saturating_sub(1));
+            state.mouse_y = my.clamp(0, state.height.saturating_sub(1));
+
+            if state.lmb_down {
+                if !state.dragging
+                    && ((state.mouse_x - state.press_x).abs() > DRAG_THRESHOLD_PX
+                        || (state.mouse_y - state.press_y).abs() > DRAG_THRESHOLD_PX)
+                {
+                    state.dragging = true;
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            } else {
+                let new_hover = find_hovered_window_index(
+                    &state.windows,
+                    state.bounds.left + state.mouse_x,
+                    state.bounds.top + state.mouse_y,
+                );
+                if new_hover != state.hovered_window_idx || new_hover.is_none() {
+                    state.hovered_window_idx = new_hover;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            {
+                let state = &mut *ptr;
+                let (mx, my) = unpack_lparam_coords(lparam);
+                state.mouse_x = mx.clamp(0, state.width.saturating_sub(1));
+                state.mouse_y = my.clamp(0, state.height.saturating_sub(1));
+                state.press_x = state.mouse_x;
+                state.press_y = state.mouse_y;
+                state.lmb_down = true;
+                state.dragging = false;
+            }
+            SetCapture(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let release_capture = {
+                let state = &mut *ptr;
+                if state.lmb_down {
+                    state.lmb_down = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if release_capture {
+                let _ = ReleaseCapture();
+            }
+
+            let should_destroy = {
+                let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState;
+                if ptr_now.is_null() {
+                    return LRESULT(0);
+                }
+                let state = &mut *ptr_now;
+                let (mx, my) = unpack_lparam_coords(lparam);
+                state.mouse_x = mx.clamp(0, state.width.saturating_sub(1));
+                state.mouse_y = my.clamp(0, state.height.saturating_sub(1));
+
+                if state.dragging {
+                    let x0 = state.press_x.min(state.mouse_x).clamp(0, state.width);
+                    let y0 = state.press_y.min(state.mouse_y).clamp(0, state.height);
+                    let x1 = state.press_x.max(state.mouse_x).clamp(0, state.width);
+                    let y1 = state.press_y.max(state.mouse_y).clamp(0, state.height);
+                    if (x1 - x0) >= 2 && (y1 - y0) >= 2 {
+                        let cx_screen = state.bounds.left + (x0 + x1) / 2;
+                        let cy_screen = state.bounds.top + (y0 + y1) / 2;
+                        let px_screen = state.bounds.left + state.press_x;
+                        let py_screen = state.bounds.top + state.press_y;
+                        let proc_stem = hit_test_window(&state.windows, cx_screen, cy_screen)
+                            .or_else(|| hit_test_window(&state.windows, px_screen, py_screen))
+                            .map(|w| w.exe_stem.clone())
+                            .unwrap_or_else(|| state.fallback_fg_stem.clone());
+
+                        state.committed_rect = Some(RECT {
+                            left: x0,
+                            top: y0,
+                            right: x1,
+                            bottom: y1,
+                        });
+                        state.committed_process = proc_stem;
+                        state.committed_anchor = POINT {
+                            x: cx_screen,
+                            y: cy_screen,
+                        };
+                        state.cancelled = false;
+                        true
+                    } else {
+                        state.dragging = false;
+                        let _ = InvalidateRect(hwnd, None, false);
+                        false
+                    }
+                } else {
+                    // Single click without drag: capture hovered window (or cursor monitor on empty desktop).
+                    let screen_x = state.bounds.left + state.mouse_x;
+                    let screen_y = state.bounds.top + state.mouse_y;
+                    if let Some(win) = hit_test_window(&state.windows, screen_x, screen_y) {
+                        let local = RECT {
+                            left: (win.rect.left - state.bounds.left).clamp(0, state.width),
+                            top: (win.rect.top - state.bounds.top).clamp(0, state.height),
+                            right: (win.rect.right - state.bounds.left).clamp(0, state.width),
+                            bottom: (win.rect.bottom - state.bounds.top).clamp(0, state.height),
+                        };
+                        if (local.right - local.left) >= 2 && (local.bottom - local.top) >= 2 {
+                            state.committed_rect = Some(local);
+                            state.committed_process = win.exe_stem.clone();
+                            state.committed_anchor = POINT {
+                                x: screen_x,
+                                y: screen_y,
+                            };
+                            state.cancelled = false;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some((mon_local, _)) =
+                        state.monitor_at_local(state.mouse_x, state.mouse_y)
+                    {
+                        if (mon_local.right - mon_local.left) >= 2
+                            && (mon_local.bottom - mon_local.top) >= 2
+                        {
+                            state.committed_rect = Some(mon_local);
+                            state.committed_process = "unknown".into();
+                            state.committed_anchor = POINT {
+                                x: screen_x,
+                                y: screen_y,
+                            };
+                            state.cancelled = false;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_destroy {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let release_capture = {
+                let state = &mut *ptr;
+                state.cancelled = true;
+                if state.lmb_down {
+                    state.lmb_down = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if release_capture {
+                let _ = ReleaseCapture();
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if (wparam.0 as u16) == VK_ESCAPE.0 {
+                let release_capture = {
+                    let state = &mut *ptr;
+                    state.cancelled = true;
+                    if state.lmb_down {
+                        state.lmb_down = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if release_capture {
+                    let _ = ReleaseCapture();
+                }
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            (*ptr).lmb_down = false;
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            (*ptr).cancelled = true;
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[inline]
+fn find_hovered_window_index(windows: &[WindowSnap], screen_x: i32, screen_y: i32) -> Option<usize> {
+    windows.iter().position(|w| {
+        screen_x >= w.rect.left
+            && screen_x < w.rect.right
+            && screen_y >= w.rect.top
+            && screen_y < w.rect.bottom
+    })
+}
+
+/// Fast branchless ~48% darken for dimmed regions outside the active selection.
+#[inline]
+fn dim_row_fast(src_bgra: &[u8], dst: &mut [u32]) {
+    for (s, d) in src_bgra.chunks_exact(4).zip(dst.iter_mut()) {
+        let px = u32::from_le_bytes([s[0], s[1], s[2], 0xFF]);
+        // Mask out bit 0 of each channel, shift right by 1 (~50% brightness), force alpha 0xFF.
+        *d = 0xFF00_0000 | ((px & 0x00FE_FEFE) >> 1);
+    }
+}
+
+/// Fast 1:1 copy from BGRA bytes into packed top-down 32bpp DIB pixels (`0xFFRRGGBB`).
+#[inline]
+fn copy_row_bgra_u32(src_bgra: &[u8], dst: &mut [u32]) {
+    for (s, d) in src_bgra.chunks_exact(4).zip(dst.iter_mut()) {
+        *d = u32::from_le_bytes([s[0], s[1], s[2], 0xFF]);
+    }
+}
+
+fn draw_crosshair_guides_band(
+    dst: &mut [u32],
+    width: i32,
+    band_y0: i32,
+    band_h: i32,
+    mx: i32,
+    my: i32,
+    mon_r: RECT,
+) {
+    let w_usize = width as usize;
+    let band_y1 = band_y0 + band_h;
+    let x0 = mon_r.left.clamp(0, width);
+    let x1 = mon_r.right.clamp(0, width);
+    let y0 = mon_r.top.clamp(band_y0, band_y1);
+    let y1 = mon_r.bottom.clamp(band_y0, band_y1);
+
+    if my >= y0 && my < y1 {
+        let row = ((my - band_y0) as usize) * w_usize;
+        for x in x0..x1 {
+            if (x & 3) < 2 {
+                dst[row + x as usize] = blend_u32(dst[row + x as usize], COL_CROSSHAIR, 110);
+            }
+        }
+    }
+    if mx >= x0 && mx < x1 {
+        let xu = mx as usize;
+        for y in y0..y1 {
+            if (y & 3) < 2 {
+                let idx = ((y - band_y0) as usize) * w_usize + xu;
+                dst[idx] = blend_u32(dst[idx], COL_CROSSHAIR, 110);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_selection_border_band(
+    dst: &mut [u32],
+    width: i32,
+    total_height: i32,
+    band_y0: i32,
+    band_h: i32,
+    r: RECT,
+    accent: u32,
+    dashed: bool,
+) {
+    let w_usize = width as usize;
+    let band_y1 = band_y0 + band_h;
+    let x0 = r.left.clamp(0, width - 1);
+    let y0 = r.top.clamp(0, total_height - 1);
+    let x1 = (r.right - 1).clamp(x0, width - 1);
+    let y1 = (r.bottom - 1).clamp(y0, total_height - 1);
+
+    if y1 + 1 < band_y0 || y0 - 1 >= band_y1 {
+        return;
+    }
+
+    let set_px = |buf: &mut [u32], px: i32, py: i32, col: u32| {
+        if px >= 0 && px < width && py >= band_y0 && py < band_y1 {
+            buf[((py - band_y0) as usize) * w_usize + px as usize] = col;
+        }
+    };
+
+    // Outer 1px dark contrast halo
+    if (y0 - 1 >= band_y0 && y0 - 1 < band_y1) || (y1 + 1 >= band_y0 && y1 + 1 < band_y1) {
+        for x in (x0 - 1)..=(x1 + 1) {
+            set_px(dst, x, y0 - 1, COL_BORDER_OUTLINE);
+            set_px(dst, x, y1 + 1, COL_BORDER_OUTLINE);
+        }
+    }
+    let halo_y_start = (y0 - 1).max(band_y0);
+    let halo_y_end = (y1 + 1).min(band_y1 - 1);
+    for y in halo_y_start..=halo_y_end {
+        set_px(dst, x0 - 1, y, COL_BORDER_OUTLINE);
+        set_px(dst, x1 + 1, y, COL_BORDER_OUTLINE);
+    }
+
+    // 2px accent border (ShareX-style dashed for window hover, solid for dragged region)
+    let top_in_band = (y0 >= band_y0 && y0 < band_y1) || (y0 + 1 >= band_y0 && y0 + 1 < band_y1);
+    let bot_in_band = (y1 >= band_y0 && y1 < band_y1) || (y1 - 1 >= band_y0 && y1 - 1 < band_y1);
+    if top_in_band || bot_in_band {
+        for x in x0..=x1 {
+            let col = if !dashed || ((x / 6) & 1) == 0 {
+                accent
+            } else {
+                COL_BORDER_OUTLINE
+            };
+            set_px(dst, x, y0, col);
+            set_px(dst, x, (y0 + 1).min(y1), col);
+            set_px(dst, x, y1, col);
+            set_px(dst, x, (y1 - 1).max(y0), col);
+        }
+    }
+    let body_y_start = y0.max(band_y0);
+    let body_y_end = y1.min(band_y1 - 1);
+    for y in body_y_start..=body_y_end {
+        let col = if !dashed || ((y / 6) & 1) == 0 {
+            accent
+        } else {
+            COL_BORDER_OUTLINE
+        };
+        set_px(dst, x0, y, col);
+        set_px(dst, (x0 + 1).min(x1), y, col);
+        set_px(dst, x1, y, col);
+        set_px(dst, (x1 - 1).max(x0), y, col);
+    }
+}
+
+fn draw_pill_box_band(
+    dst: &mut [u32],
+    width: i32,
+    band_y0: i32,
+    band_h: i32,
+    r: RECT,
+    fill: u32,
+    border: u32,
+) {
+    let w_usize = width as usize;
+    let band_y1 = band_y0 + band_h;
+    let x0 = r.left.clamp(0, width);
+    let x1 = r.right.clamp(0, width);
+    let y0 = r.top.max(band_y0);
+    let y1 = r.bottom.min(band_y1);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    for y in y0..y1 {
+        let row = ((y - band_y0) as usize) * w_usize;
+        let is_y_edge = y == r.top || y == r.bottom - 1;
+        for x in x0..x1 {
+            let is_x_edge = x == r.left || x == r.right - 1;
+            // Subtle 1px corner softening
+            if is_y_edge && is_x_edge {
+                continue;
+            }
+            let idx = row + x as usize;
+            if is_y_edge || is_x_edge {
+                dst[idx] = border;
+            } else {
+                dst[idx] = blend_u32(dst[idx], fill, 232);
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_u32(dst: u32, src: u32, alpha: u32) -> u32 {
+    let inv = 255 - alpha;
+    let sr = (src >> 16) & 0xFF;
+    let sg = (src >> 8) & 0xFF;
+    let sb = src & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let r = (sr * alpha + dr * inv) / 255;
+    let g = (sg * alpha + dg * inv) / 255;
+    let b = (sb * alpha + db * inv) / 255;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}

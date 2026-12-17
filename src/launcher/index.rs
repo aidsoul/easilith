@@ -1,0 +1,1283 @@
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
+
+pub const MAX_INDEX_ENTRIES: usize = 100_000;
+const FRECENCY_HALF_LIFE_SECS: f64 = 14.0 * 86_400.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ItemKind {
+    File = 0,
+    Folder = 1,
+    DesktopApp = 2,
+    UwpApp = 3,
+}
+
+impl ItemKind {
+    #[inline]
+    pub fn from_i64(v: i64) -> Self {
+        match v {
+            1 => ItemKind::Folder,
+            2 => ItemKind::DesktopApp,
+            3 => ItemKind::UwpApp,
+            _ => ItemKind::File,
+        }
+    }
+
+    #[inline]
+    pub const fn as_i64(self) -> i64 {
+        self as u8 as i64
+    }
+
+    #[inline]
+    pub const fn is_app(self) -> bool {
+        matches!(self, ItemKind::DesktopApp | ItemKind::UwpApp)
+    }
+
+    #[inline]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            ItemKind::File => "Файл",
+            ItemKind::Folder => "Папка",
+            ItemKind::DesktopApp | ItemKind::UwpApp => "Приложение",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultSection {
+    None,
+    FrequentApps,
+    RecentFiles,
+}
+
+#[derive(Debug, Clone)]
+pub struct DbItemRow {
+    pub id: i64,
+    pub path_key: String,
+    pub path_orig: String,
+    pub name_orig: String,
+    pub name_fold: String,
+    pub kind: ItemKind,
+    pub source_root: u32,
+    pub target_path: Option<String>,
+    pub mtime_unix: u64,
+    pub launch_count: u32,
+    pub frecency_score: f64,
+    pub last_launched: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryAliasRow {
+    pub query_norm: String,
+    pub item_id: i64,
+    pub select_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentFileRecord {
+    pub path_key: String,
+    pub path_orig: String,
+    pub name_orig: String,
+    pub mtime_unix: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub path_key: String,
+    pub path_orig: String,
+    pub name_orig: String,
+    pub subtitle: String,
+    pub kind: ItemKind,
+    pub section: ResultSection,
+    pub match_positions: Vec<u16>,
+    pub score: i32,
+}
+
+/// Canonical lowercase key for path deduplication and SQLite indexing.
+pub fn normalize_path_key(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("uwp::").or_else(|| path.strip_prefix("UWP::")) {
+        return format!("uwp::{}", rest.trim().to_lowercase());
+    }
+    let mut s = path.trim().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() == 2 && s.as_bytes()[1] == b':' {
+        s.push('\\');
+    }
+    s.to_lowercase()
+}
+
+#[inline]
+pub fn fold_lower(s: &str) -> String {
+    s.to_lowercase()
+}
+
+/// Safely strips a case-folded prefix from an original-case string without ever slicing
+/// inside a multi-byte UTF-8 character (handles Unicode case mappings that change byte length).
+pub(crate) fn strip_folded_prefix_tail<'a>(orig: &'a str, fold_prefix: &str) -> Option<&'a str> {
+    let mut rem_prefix = fold_prefix;
+    let mut scratch = String::with_capacity(8);
+    for (byte_idx, ch) in orig.char_indices() {
+        if rem_prefix.is_empty() {
+            return Some(&orig[byte_idx..]);
+        }
+        scratch.clear();
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+        if let Some(next_rem) = rem_prefix.strip_prefix(scratch.as_str()) {
+            rem_prefix = next_rem;
+        } else {
+            return None;
+        }
+    }
+    if rem_prefix.is_empty() {
+        Some("")
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub fn compute_live_frecency(score: f64, last_launched: u64, now_secs: u64) -> f64 {
+    if score <= 0.0 || last_launched == 0 {
+        return 0.0;
+    }
+    let elapsed = now_secs.saturating_sub(last_launched) as f64;
+    score * 0.5_f64.powf(elapsed / FRECENCY_HALF_LIFE_SECS)
+}
+
+#[inline]
+pub fn record_frecency_hit(old_score: f64, last_launched: u64, now_secs: u64) -> f64 {
+    compute_live_frecency(old_score, last_launched, now_secs) + 10.0
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Translates a lowercased query between US QWERTY and Russian ЙЦУКЕН keyboard layouts.
+/// Returns `Some(mapped)` only if at least one character changed.
+pub fn swap_ru_en_layout(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut changed = false;
+    for ch in input.chars() {
+        let mapped = match ch {
+            // EN -> RU
+            'q' => 'й',
+            'w' => 'ц',
+            'e' => 'у',
+            'r' => 'к',
+            't' => 'е',
+            'y' => 'н',
+            'u' => 'г',
+            'i' => 'ш',
+            'o' => 'щ',
+            'p' => 'з',
+            '[' => 'х',
+            ']' => 'ъ',
+            'a' => 'ф',
+            's' => 'ы',
+            'd' => 'в',
+            'f' => 'а',
+            'g' => 'п',
+            'h' => 'р',
+            'j' => 'о',
+            'k' => 'л',
+            'l' => 'д',
+            ';' => 'ж',
+            '\'' => 'э',
+            'z' => 'я',
+            'x' => 'ч',
+            'c' => 'с',
+            'v' => 'м',
+            'b' => 'и',
+            'n' => 'т',
+            'm' => 'ь',
+            ',' => 'б',
+            '.' => 'ю',
+            '`' => 'ё',
+            // RU -> EN
+            'й' => 'q',
+            'ц' => 'w',
+            'у' => 'e',
+            'к' => 'r',
+            'е' => 't',
+            'н' => 'y',
+            'г' => 'u',
+            'ш' => 'i',
+            'щ' => 'o',
+            'з' => 'p',
+            'х' => '[',
+            'ъ' => ']',
+            'ф' => 'a',
+            'ы' => 's',
+            'в' => 'd',
+            'а' => 'f',
+            'п' => 'g',
+            'р' => 'h',
+            'о' => 'j',
+            'л' => 'k',
+            'д' => 'l',
+            'ж' => ';',
+            'э' => '\'',
+            'я' => 'z',
+            'ч' => 'x',
+            'с' => 'c',
+            'м' => 'v',
+            'и' => 'b',
+            'т' => 'n',
+            'ь' => 'm',
+            'б' => ',',
+            'ю' => '.',
+            'ё' => '`',
+            other => other,
+        };
+        if mapped != ch {
+            changed = true;
+        }
+        out.push(mapped);
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Compact directory node interned inside `RamIndex` so 50k+ files never duplicate parent paths.
+struct DirNode {
+    orig: Box<str>,
+    fold: Box<str>,
+}
+
+struct IndexEntry {
+    id: i64,
+    parent_id: u32,
+    kind: ItemKind,
+    source_root: u32,
+    name_orig: Box<str>,
+    name_fold: Box<str>,
+    /// Stored only when the filesystem leaf differs from `name_orig` (e.g. `.lnk` or UWP AUMID).
+    raw_leaf: Option<Box<str>>,
+    mtime_unix: u64,
+    launch_count: u32,
+    frecency_score: f64,
+    last_launched: u64,
+    path_hash: u64,
+}
+
+impl IndexEntry {
+    fn reconstruct_orig_path(&self, dirs: &[DirNode]) -> String {
+        let leaf: &str = self.raw_leaf.as_deref().unwrap_or(&self.name_orig);
+        if self.kind == ItemKind::UwpApp {
+            return leaf.to_string();
+        }
+        let dir = dirs
+            .get(self.parent_id as usize)
+            .map(|d| d.orig.as_ref())
+            .unwrap_or("");
+        if dir.is_empty() {
+            leaf.to_string()
+        } else if dir.ends_with('\\') {
+            format!("{}{}", dir, leaf)
+        } else {
+            format!("{}\\{}", dir, leaf)
+        }
+    }
+
+    fn reconstruct_path_key(&self, dirs: &[DirNode]) -> String {
+        if self.kind == ItemKind::UwpApp {
+            let aumid = self.raw_leaf.as_deref().unwrap_or(&self.name_orig);
+            return format!("uwp::{}", aumid.to_lowercase());
+        }
+        let leaf: &str = self.raw_leaf.as_deref().unwrap_or(&self.name_orig);
+        let dir = dirs
+            .get(self.parent_id as usize)
+            .map(|d| d.fold.as_ref())
+            .unwrap_or("");
+        if dir.is_empty() {
+            leaf.to_lowercase()
+        } else if dir.ends_with('\\') {
+            format!("{}{}", dir, leaf.to_lowercase())
+        } else {
+            format!("{}\\{}", dir, leaf.to_lowercase())
+        }
+    }
+
+    fn display_subtitle(&self, dirs: &[DirNode]) -> String {
+        match self.kind {
+            ItemKind::UwpApp => "Приложение Microsoft Store".into(),
+            ItemKind::DesktopApp => {
+                let dir = dirs
+                    .get(self.parent_id as usize)
+                    .map(|d| d.orig.as_ref())
+                    .unwrap_or("");
+                if dir.is_empty() {
+                    "Приложение".into()
+                } else {
+                    shorten_display_dir(dir)
+                }
+            }
+            ItemKind::Folder | ItemKind::File => {
+                let dir = dirs
+                    .get(self.parent_id as usize)
+                    .map(|d| d.orig.as_ref())
+                    .unwrap_or("");
+                if dir.is_empty() {
+                    self.kind.display_label().into()
+                } else {
+                    shorten_display_dir(dir)
+                }
+            }
+        }
+    }
+}
+
+fn shorten_display_dir(dir: &str) -> String {
+    // Strip `C:\Users\<Name>\` prefix visually for cleaner Spotlight-like subtitles.
+    let lower = dir.to_lowercase();
+    if let Some(after_users) = lower.strip_prefix("c:\\users\\") {
+        if let Some(slash_idx) = after_users.find('\\') {
+            let cut = "c:\\users\\".len() + slash_idx + 1;
+            if cut < dir.len() {
+                return format!("~\\{}", &dir[cut..]);
+            }
+            return "~".into();
+        }
+    }
+    dir.to_string()
+}
+
+fn split_parent_and_leaf(path: &str) -> (&str, &str) {
+    let trimmed = if path.len() > 3 && path.ends_with('\\') {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    if let Some(idx) = trimmed.rfind('\\') {
+        let parent = if idx == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+            &trimmed[..=idx]
+        } else {
+            &trimmed[..idx]
+        };
+        let leaf = &trimmed[idx + 1..];
+        (parent, leaf)
+    } else {
+        ("", trimmed)
+    }
+}
+
+/// Compact in-memory search slice hydrated from `launcher.db` and kept live by `ReadDirectoryChangesW`.
+/// All queries run strictly in RAM with zero disk I/O.
+pub struct RamIndex {
+    dirs: Vec<DirNode>,
+    dir_lookup: HashMap<Box<str>, u32>,
+    entries: Vec<IndexEntry>,
+    /// Maps FNV-1a 64-bit hash of `path_key` -> entry index (with tiny collision overflow vec).
+    hash_to_idx: HashMap<u64, u32>,
+    hash_overflow: Vec<(u64, u32)>,
+    id_to_idx: HashMap<i64, u32>,
+    /// Short-query aliases: `query_norm` -> list of `(item_id, select_count)`.
+    aliases: HashMap<Box<str>, Vec<(i64, u32)>>,
+    /// Merged & deduplicated Windows `FOLDERID_Recent` files.
+    recent_files: Vec<RecentFileRecord>,
+    /// Next synthetic negative ID assigned before DB assigns an autoincrement ID.
+    next_temp_id: i64,
+}
+
+impl RamIndex {
+    pub fn new() -> Self {
+        let mut dirs = Vec::with_capacity(256);
+        dirs.push(DirNode {
+            orig: "".into(),
+            fold: "".into(),
+        });
+        let mut dir_lookup = HashMap::with_capacity(256);
+        dir_lookup.insert("".into(), 0);
+        Self {
+            dirs,
+            dir_lookup,
+            entries: Vec::with_capacity(1024),
+            hash_to_idx: HashMap::with_capacity(1024),
+            hash_overflow: Vec::new(),
+            id_to_idx: HashMap::with_capacity(1024),
+            aliases: HashMap::with_capacity(64),
+            recent_files: Vec::with_capacity(32),
+            next_temp_id: -1,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn intern_dir(&mut self, dir_orig: &str) -> u32 {
+        if dir_orig.is_empty() {
+            return 0;
+        }
+        let fold = dir_orig.to_lowercase();
+        if let Some(&id) = self.dir_lookup.get(fold.as_str()) {
+            return id;
+        }
+        let id = self.dirs.len() as u32;
+        let fold_box: Box<str> = fold.into_boxed_str();
+        self.dirs.push(DirNode {
+            orig: dir_orig.into(),
+            fold: fold_box.clone(),
+        });
+        self.dir_lookup.insert(fold_box, id);
+        id
+    }
+
+    fn insert_hash_mapping(&mut self, hash: u64, idx: u32) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.hash_to_idx.entry(hash) {
+            e.insert(idx);
+        } else {
+            self.hash_overflow.push((hash, idx));
+        }
+    }
+
+    fn rebuild_lookups(&mut self) {
+        self.hash_to_idx.clear();
+        self.hash_overflow.clear();
+        self.id_to_idx.clear();
+        self.hash_to_idx.reserve(self.entries.len());
+        self.id_to_idx.reserve(self.entries.len());
+        for i in 0..self.entries.len() {
+            let idx = i as u32;
+            let (hash, id) = {
+                let entry = &self.entries[i];
+                (entry.path_hash, entry.id)
+            };
+            self.insert_hash_mapping(hash, idx);
+            if id != 0 {
+                self.id_to_idx.insert(id, idx);
+            }
+        }
+    }
+
+    fn find_idx_by_path_key(&self, path_key: &str) -> Option<usize> {
+        let hash = fnv1a_64(path_key.as_bytes());
+        if let Some(&idx) = self.hash_to_idx.get(&hash) {
+            let i = idx as usize;
+            if let Some(entry) = self.entries.get(i) {
+                if entry.reconstruct_path_key(&self.dirs) == path_key {
+                    return Some(i);
+                }
+            }
+        }
+        for &(h, idx) in &self.hash_overflow {
+            if h == hash {
+                let i = idx as usize;
+                if let Some(entry) = self.entries.get(i) {
+                    if entry.reconstruct_path_key(&self.dirs) == path_key {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Replaces the entire RAM snapshot from SQLite hydration.
+    pub fn hydrate(&mut self, rows: Vec<DbItemRow>, aliases: Vec<QueryAliasRow>) {
+        self.dirs.clear();
+        self.dir_lookup.clear();
+        self.dirs.push(DirNode {
+            orig: "".into(),
+            fold: "".into(),
+        });
+        self.dir_lookup.insert("".into(), 0);
+
+        self.entries.clear();
+        self.entries.reserve(rows.len().min(MAX_INDEX_ENTRIES));
+        self.hash_to_idx.clear();
+        self.hash_overflow.clear();
+        self.id_to_idx.clear();
+
+        for row in rows.into_iter().take(MAX_INDEX_ENTRIES) {
+            self.upsert_row_internal(row, false);
+        }
+        self.rebuild_lookups();
+
+        self.aliases.clear();
+        for al in aliases {
+            self.aliases
+                .entry(al.query_norm.into_boxed_str())
+                .or_default()
+                .push((al.item_id, al.select_count));
+        }
+
+        self.entries.shrink_to_fit();
+        self.dirs.shrink_to_fit();
+    }
+
+    fn upsert_row_internal(&mut self, row: DbItemRow, check_existing: bool) {
+        let path_key = if row.path_key.is_empty() {
+            normalize_path_key(&row.path_orig)
+        } else {
+            row.path_key
+        };
+
+        if check_existing {
+            if let Some(idx) = self.find_idx_by_path_key(&path_key) {
+                let entry = &mut self.entries[idx];
+                if row.id > 0 {
+                    entry.id = row.id;
+                }
+                entry.name_orig = row.name_orig.into_boxed_str();
+                entry.name_fold = row.name_fold.into_boxed_str();
+                entry.kind = row.kind;
+                entry.source_root = row.source_root;
+                entry.mtime_unix = row.mtime_unix;
+                if row.launch_count > entry.launch_count {
+                    entry.launch_count = row.launch_count;
+                }
+                if row.frecency_score > entry.frecency_score {
+                    entry.frecency_score = row.frecency_score;
+                }
+                if row.last_launched > entry.last_launched {
+                    entry.last_launched = row.last_launched;
+                }
+                if entry.id != 0 {
+                    self.id_to_idx.insert(entry.id, idx as u32);
+                }
+                return;
+            }
+        }
+
+        if self.entries.len() >= MAX_INDEX_ENTRIES {
+            return;
+        }
+
+        let (parent_id, raw_leaf) = if row.kind == ItemKind::UwpApp {
+            (0u32, Some(row.path_orig.into_boxed_str()))
+        } else {
+            let (parent, leaf) = split_parent_and_leaf(&row.path_orig);
+            let pid = self.intern_dir(parent);
+            let raw_leaf = if leaf == row.name_orig {
+                None
+            } else {
+                Some(leaf.into())
+            };
+            (pid, raw_leaf)
+        };
+
+        let id = if row.id != 0 {
+            row.id
+        } else {
+            let tid = self.next_temp_id;
+            self.next_temp_id -= 1;
+            tid
+        };
+
+        let path_hash = fnv1a_64(path_key.as_bytes());
+        let idx = self.entries.len() as u32;
+        self.entries.push(IndexEntry {
+            id,
+            parent_id,
+            kind: row.kind,
+            source_root: row.source_root,
+            name_orig: row.name_orig.into_boxed_str(),
+            name_fold: row.name_fold.into_boxed_str(),
+            raw_leaf,
+            mtime_unix: row.mtime_unix,
+            launch_count: row.launch_count,
+            frecency_score: row.frecency_score,
+            last_launched: row.last_launched,
+            path_hash,
+        });
+        if check_existing {
+            self.insert_hash_mapping(path_hash, idx);
+            if id != 0 {
+                self.id_to_idx.insert(id, idx);
+            }
+        }
+    }
+
+    pub fn upsert_live(&mut self, row: DbItemRow) {
+        self.upsert_row_internal(row, true);
+    }
+
+    pub fn update_mtime(&mut self, path_key: &str, mtime_unix: u64) {
+        if let Some(idx) = self.find_idx_by_path_key(path_key) {
+            self.entries[idx].mtime_unix = mtime_unix;
+        }
+    }
+
+    /// Removes an exact path AND any descendants if the path was a directory.
+    pub fn remove_path_or_subtree(&mut self, path_key: &str) -> usize {
+        let prefix = if path_key.ends_with('\\') {
+            path_key.to_string()
+        } else {
+            format!("{}\\", path_key)
+        };
+
+        let mut dead_dirs = vec![false; self.dirs.len()];
+        let mut any_dead_dir = false;
+        for (i, dir) in self.dirs.iter().enumerate().skip(1) {
+            if dir.fold.as_ref() == path_key || dir.fold.starts_with(&prefix) {
+                dead_dirs[i] = true;
+                any_dead_dir = true;
+            }
+        }
+
+        let before = self.entries.len();
+        if any_dead_dir {
+            let dirs_ref = &self.dirs;
+            self.entries.retain(|entry| {
+                if dead_dirs.get(entry.parent_id as usize).copied().unwrap_or(false) {
+                    return false;
+                }
+                entry.reconstruct_path_key(dirs_ref) != path_key
+            });
+        } else if let Some(idx) = self.find_idx_by_path_key(path_key) {
+            self.entries.swap_remove(idx);
+        }
+
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.rebuild_lookups();
+        }
+        // Also evict from recent_files cache if present.
+        self.recent_files
+            .retain(|r| r.path_key != path_key && !r.path_key.starts_with(&prefix));
+        removed
+    }
+
+    /// Renames a file or directory in-place while preserving `id`, `launch_count`,
+    /// `frecency_score`, `last_launched`, and all linked `query_aliases`.
+    pub fn rename_path(
+        &mut self,
+        old_path_key: &str,
+        new_path_orig: &str,
+        new_name_orig: &str,
+    ) -> bool {
+        let new_path_key = normalize_path_key(new_path_orig);
+        let old_prefix = if old_path_key.ends_with('\\') {
+            old_path_key.to_string()
+        } else {
+            format!("{}\\", old_path_key)
+        };
+        let new_orig_trimmed = if new_path_orig.len() > 3 && new_path_orig.ends_with('\\') {
+            &new_path_orig[..new_path_orig.len() - 1]
+        } else {
+            new_path_orig
+        };
+
+        let mut updated_any = false;
+
+        // 1. Update matching directory nodes in O(num_dirs) — cascades to all children automatically.
+        let mut touched_dirs = vec![false; self.dirs.len()];
+        for (i, dir) in self.dirs.iter_mut().enumerate().skip(1) {
+            if dir.fold.as_ref() == old_path_key {
+                dir.orig = new_orig_trimmed.into();
+                dir.fold = new_path_key.clone().into_boxed_str();
+                touched_dirs[i] = true;
+                updated_any = true;
+            } else if dir.fold.starts_with(&old_prefix) {
+                let tail_orig = strip_folded_prefix_tail(&dir.orig, old_path_key)
+                    .unwrap_or(&dir.fold[old_path_key.len()..]);
+                let new_d_orig = format!("{}{}", new_orig_trimmed, tail_orig);
+                let new_d_fold = new_d_orig.to_lowercase();
+                dir.orig = new_d_orig.into_boxed_str();
+                dir.fold = new_d_fold.into_boxed_str();
+                touched_dirs[i] = true;
+                updated_any = true;
+            }
+        }
+        if updated_any {
+            self.dir_lookup.clear();
+            for (i, dir) in self.dirs.iter().enumerate() {
+                self.dir_lookup.insert(dir.fold.clone(), i as u32);
+            }
+            let dirs_ref = &self.dirs;
+            for entry in &mut self.entries {
+                if touched_dirs.get(entry.parent_id as usize).copied().unwrap_or(false) {
+                    let pk = entry.reconstruct_path_key(dirs_ref);
+                    entry.path_hash = fnv1a_64(pk.as_bytes());
+                }
+            }
+        }
+
+        // 2. Update the renamed file or folder entry itself.
+        if let Some(idx) = self.find_idx_by_path_key(old_path_key) {
+            let (new_parent, new_leaf) = split_parent_and_leaf(new_orig_trimmed);
+            let new_parent_id = self.intern_dir(new_parent);
+            let raw_leaf = if new_leaf == new_name_orig {
+                None
+            } else {
+                Some(new_leaf.into())
+            };
+            let entry = &mut self.entries[idx];
+            entry.parent_id = new_parent_id;
+            entry.name_orig = new_name_orig.into();
+            entry.name_fold = fold_lower(new_name_orig).into_boxed_str();
+            entry.raw_leaf = raw_leaf;
+            entry.path_hash = fnv1a_64(new_path_key.as_bytes());
+            updated_any = true;
+        }
+
+        if updated_any {
+            self.rebuild_lookups();
+        }
+        updated_any
+    }
+
+    pub fn set_recent_files(&mut self, recents: Vec<RecentFileRecord>) {
+        self.recent_files = recents;
+    }
+
+    /// Records a launch in RAM immediately so the next `Win+F` reflects updated Frecency & alias.
+    pub fn record_launch_in_ram(
+        &mut self,
+        path_key: &str,
+        query_norm: Option<&str>,
+        now_secs: u64,
+    ) -> Option<(i64, f64, u32)> {
+        let idx = self.find_idx_by_path_key(path_key)?;
+        let entry = &mut self.entries[idx];
+        let new_score = record_frecency_hit(entry.frecency_score, entry.last_launched, now_secs);
+        entry.frecency_score = new_score;
+        entry.last_launched = now_secs;
+        entry.launch_count = entry.launch_count.saturating_add(1);
+        let item_id = entry.id;
+        let launch_count = entry.launch_count;
+
+        if let Some(q) = query_norm {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 32 {
+                let list = self.aliases.entry(trimmed.into()).or_default();
+                if let Some(slot) = list.iter_mut().find(|(id, _)| *id == item_id) {
+                    slot.1 = slot.1.saturating_add(1);
+                } else {
+                    list.push((item_id, 1));
+                }
+            }
+        }
+
+        Some((item_id, new_score, launch_count))
+    }
+
+    /// Returns the empty-query zero-state list: top `max_apps` (3–4) frequent apps + `max_recent` (4–5) recent files.
+    pub fn query_zero_state(
+        &self,
+        max_results: usize,
+        include_recent: bool,
+        now_secs: u64,
+    ) -> Vec<SearchResult> {
+        let max_total = max_results.clamp(5, 10);
+        let max_apps = if include_recent {
+            (max_total / 2).clamp(3, 4)
+        } else {
+            max_total
+        };
+        let max_recent = if include_recent {
+            max_total.saturating_sub(max_apps).min(5)
+        } else {
+            0
+        };
+
+        // 1. Top frequent apps (sorted by live frecency, then launch_count, then alphabetical fallback).
+        let mut app_candidates: Vec<(usize, f64)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind.is_app())
+            .map(|(i, e)| {
+                let f = compute_live_frecency(e.frecency_score, e.last_launched, now_secs);
+                (i, f)
+            })
+            .collect();
+
+        app_candidates.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    self.entries[b.0]
+                        .launch_count
+                        .cmp(&self.entries[a.0].launch_count)
+                })
+                .then_with(|| self.entries[a.0].name_fold.cmp(&self.entries[b.0].name_fold))
+        });
+
+        let mut results = Vec::with_capacity(max_total);
+        let mut seen_keys: HashSet<String> = HashSet::with_capacity(max_total * 2);
+
+        for (idx, score) in app_candidates.into_iter().take(max_apps) {
+            let e = &self.entries[idx];
+            let pk = e.reconstruct_path_key(&self.dirs);
+            seen_keys.insert(pk.clone());
+            results.push(SearchResult {
+                path_key: pk,
+                path_orig: e.reconstruct_orig_path(&self.dirs),
+                name_orig: e.name_orig.to_string(),
+                subtitle: e.display_subtitle(&self.dirs),
+                kind: e.kind,
+                section: ResultSection::FrequentApps,
+                match_positions: Vec::new(),
+                score: (score * 10.0) as i32,
+            });
+        }
+
+        if max_recent == 0 {
+            return results;
+        }
+
+        // 2. Merge Easilith's own recently launched files + Windows FOLDERID_Recent files.
+        #[derive(Clone)]
+        struct MergedRecent {
+            path_key: String,
+            path_orig: String,
+            name_orig: String,
+            subtitle: String,
+            kind: ItemKind,
+            ts: u64,
+        }
+
+        let mut merged: Vec<MergedRecent> = Vec::with_capacity(32);
+
+        for e in &self.entries {
+            if !e.kind.is_app() && e.last_launched > 0 {
+                let pk = e.reconstruct_path_key(&self.dirs);
+                if !seen_keys.contains(&pk) {
+                    merged.push(MergedRecent {
+                        path_key: pk,
+                        path_orig: e.reconstruct_orig_path(&self.dirs),
+                        name_orig: e.name_orig.to_string(),
+                        subtitle: e.display_subtitle(&self.dirs),
+                        kind: e.kind,
+                        ts: e.last_launched,
+                    });
+                }
+            }
+        }
+
+        for r in &self.recent_files {
+            if seen_keys.contains(&r.path_key) {
+                continue;
+            }
+            if let Some(existing) = merged.iter_mut().find(|m| m.path_key == r.path_key) {
+                existing.ts = existing.ts.max(r.mtime_unix);
+            } else {
+                let (parent, _) = split_parent_and_leaf(&r.path_orig);
+                let subtitle = if parent.is_empty() {
+                    "Недавний файл".into()
+                } else {
+                    shorten_display_dir(parent)
+                };
+                merged.push(MergedRecent {
+                    path_key: r.path_key.clone(),
+                    path_orig: r.path_orig.clone(),
+                    name_orig: r.name_orig.clone(),
+                    subtitle,
+                    kind: ItemKind::File,
+                    ts: r.mtime_unix,
+                });
+            }
+        }
+
+        merged.sort_unstable_by(|a, b| b.ts.cmp(&a.ts));
+
+        for rec in merged.into_iter().take(max_recent) {
+            if seen_keys.insert(rec.path_key.clone()) {
+                results.push(SearchResult {
+                    path_key: rec.path_key,
+                    path_orig: rec.path_orig,
+                    name_orig: rec.name_orig,
+                    subtitle: rec.subtitle,
+                    kind: rec.kind,
+                    section: ResultSection::RecentFiles,
+                    match_positions: Vec::new(),
+                    score: 0,
+                });
+            }
+        }
+
+        results
+    }
+
+    /// Ultra-fast in-memory fuzzy search (target 2–4 ms on 50k entries) with:
+    /// - short-query alias boost (`query_aliases`)
+    /// - automatic QWERTY <-> ЙЦУКЕН keyboard layout fallback
+    /// - prefix / word-boundary / camelCase / contiguous subsequence scoring
+    /// - app-over-file priority + exponential-decay Frecency boost.
+    pub fn search(&self, raw_query: &str, max_results: usize, now_secs: u64) -> Vec<SearchResult> {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return self.query_zero_state(max_results, true, now_secs);
+        }
+
+        let q_fold = fold_lower(trimmed);
+        let q_chars: Vec<char> = q_fold.chars().collect();
+        if q_chars.is_empty() {
+            return Vec::new();
+        }
+        let q_swapped_chars: Option<Vec<char>> =
+            swap_ru_en_layout(&q_fold).map(|s| s.chars().collect());
+
+        let max_out = max_results.clamp(1, 12);
+
+        // Pre-lookup aliases for both raw and swapped layout queries.
+        let direct_aliases = self.aliases.get(q_fold.as_str());
+        let swapped_q_str = swap_ru_en_layout(&q_fold);
+        let swapped_aliases = swapped_q_str
+            .as_deref()
+            .and_then(|s| self.aliases.get(s));
+
+        let mut top: Vec<(usize, i32, Vec<u16>)> = Vec::with_capacity(max_out + 1);
+        let mut min_score_in_top = i32::MIN;
+
+        let mut name_chars_buf: Vec<char> = Vec::with_capacity(64);
+        let mut pos_buf_a: Vec<u16> = Vec::with_capacity(32);
+        let mut pos_buf_b: Vec<u16> = Vec::with_capacity(32);
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            // Fast char-level match against folded display name.
+            name_chars_buf.clear();
+            name_chars_buf.extend(entry.name_fold.chars());
+            if name_chars_buf.len() < q_chars.len() {
+                continue;
+            }
+
+            let mut best_match: Option<(i32, bool)> = None;
+            pos_buf_a.clear();
+            if let Some(sc) = fuzzy_score(&q_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_a)
+            {
+                best_match = Some((sc, false));
+            }
+            if let Some(ref sw_chars) = q_swapped_chars {
+                pos_buf_b.clear();
+                if let Some(sc_sw) =
+                    fuzzy_score(sw_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_b)
+                {
+                    let adjusted = sc_sw - 15;
+                    if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
+                        best_match = Some((adjusted, true));
+                    }
+                }
+            }
+
+            let Some((base_score, used_swap)) = best_match else {
+                continue;
+            };
+
+            let kind_bonus = match entry.kind {
+                ItemKind::DesktopApp | ItemKind::UwpApp => 260,
+                ItemKind::Folder => 80,
+                ItemKind::File => 0,
+            };
+
+            let frecency = compute_live_frecency(entry.frecency_score, entry.last_launched, now_secs);
+            let frecency_bonus = (frecency * 6.0).min(420.0) as i32;
+
+            let mut alias_bonus = 0i32;
+            if let Some(list) = direct_aliases {
+                if let Some(&(_, cnt)) = list.iter().find(|&&(id, _)| id == entry.id) {
+                    alias_bonus = 1800 + (cnt.min(20) as i32) * 80;
+                }
+            } else if let Some(list) = swapped_aliases {
+                if let Some(&(_, cnt)) = list.iter().find(|&&(id, _)| id == entry.id) {
+                    alias_bonus = 1700 + (cnt.min(20) as i32) * 70;
+                }
+            }
+
+            let total_score = base_score + kind_bonus + frecency_bonus + alias_bonus;
+
+            if top.len() >= max_out && total_score <= min_score_in_top {
+                continue;
+            }
+
+            let positions = if used_swap {
+                pos_buf_b.clone()
+            } else {
+                pos_buf_a.clone()
+            };
+
+            // Insert sorted into tiny top-K buffer (K <= 10).
+            let insert_pos = top
+                .iter()
+                .position(|&(_, s, _)| total_score > s)
+                .unwrap_or(top.len());
+            if insert_pos < max_out {
+                top.insert(insert_pos, (idx, total_score, positions));
+                if top.len() > max_out {
+                    top.pop();
+                }
+                if top.len() == max_out {
+                    min_score_in_top = top[max_out - 1].1;
+                }
+            }
+        }
+
+        // Also match recent files that might not be in the primary index folders.
+        let mut results: Vec<SearchResult> = Vec::with_capacity(max_out);
+        let mut seen: HashSet<String> = HashSet::with_capacity(max_out * 2);
+
+        for (idx, score, positions) in top {
+            let e = &self.entries[idx];
+            let pk = e.reconstruct_path_key(&self.dirs);
+            if seen.insert(pk.clone()) {
+                results.push(SearchResult {
+                    path_key: pk,
+                    path_orig: e.reconstruct_orig_path(&self.dirs),
+                    name_orig: e.name_orig.to_string(),
+                    subtitle: e.display_subtitle(&self.dirs),
+                    kind: e.kind,
+                    section: ResultSection::None,
+                    match_positions: positions,
+                    score,
+                });
+            }
+        }
+
+        for rec in &self.recent_files {
+            if seen.contains(&rec.path_key) {
+                continue;
+            }
+            let rec_fold = fold_lower(&rec.name_orig);
+            name_chars_buf.clear();
+            name_chars_buf.extend(rec_fold.chars());
+            if name_chars_buf.len() < q_chars.len() {
+                continue;
+            }
+
+            let mut best_match: Option<(i32, bool)> = None;
+            pos_buf_a.clear();
+            if let Some(sc) =
+                fuzzy_score(&q_chars, &name_chars_buf, &rec.name_orig, &mut pos_buf_a)
+            {
+                best_match = Some((sc, false));
+            }
+            if let Some(ref sw_chars) = q_swapped_chars {
+                pos_buf_b.clear();
+                if let Some(sc_sw) =
+                    fuzzy_score(sw_chars, &name_chars_buf, &rec.name_orig, &mut pos_buf_b)
+                {
+                    let adjusted = sc_sw - 15;
+                    if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
+                        best_match = Some((adjusted, true));
+                    }
+                }
+            }
+
+            let Some((base_score, used_swap)) = best_match else {
+                continue;
+            };
+            // Mild recency boost so Windows Recent files outside indexed roots rank sensibly.
+            let total_score = base_score + 60;
+            if results.len() >= max_out
+                && results
+                    .last()
+                    .map(|last| total_score <= last.score)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+
+            if seen.insert(rec.path_key.clone()) {
+                let (parent, _) = split_parent_and_leaf(&rec.path_orig);
+                let subtitle = if parent.is_empty() {
+                    "Недавний файл".into()
+                } else {
+                    shorten_display_dir(parent)
+                };
+                let positions = if used_swap {
+                    pos_buf_b.clone()
+                } else {
+                    pos_buf_a.clone()
+                };
+                let insert_pos = results
+                    .iter()
+                    .position(|r| total_score > r.score)
+                    .unwrap_or(results.len());
+                if insert_pos < max_out {
+                    results.insert(
+                        insert_pos,
+                        SearchResult {
+                            path_key: rec.path_key.clone(),
+                            path_orig: rec.path_orig.clone(),
+                            name_orig: rec.name_orig.clone(),
+                            subtitle,
+                            kind: ItemKind::File,
+                            section: ResultSection::None,
+                            match_positions: positions,
+                            score: total_score,
+                        },
+                    );
+                    if results.len() > max_out {
+                        results.pop();
+                    }
+                }
+            }
+        }
+
+        results
+    }
+
+    pub fn estimated_heap_bytes(&self) -> u64 {
+        let dir_bytes: usize = self.dirs.capacity() * size_of::<DirNode>()
+            + self
+                .dirs
+                .iter()
+                .map(|d| d.orig.len() + d.fold.len())
+                .sum::<usize>();
+        let entry_bytes: usize = self.entries.capacity() * size_of::<IndexEntry>()
+            + self
+                .entries
+                .iter()
+                .map(|e| {
+                    e.name_orig.len()
+                        + e.name_fold.len()
+                        + e.raw_leaf.as_ref().map(|s| s.len()).unwrap_or(0)
+                })
+                .sum::<usize>();
+        let map_bytes: usize = self.hash_to_idx.capacity() * (size_of::<u64>() + size_of::<u32>() + 1)
+            + self.id_to_idx.capacity() * (size_of::<i64>() + size_of::<u32>() + 1)
+            + self.hash_overflow.capacity() * size_of::<(u64, u32)>();
+        let recent_bytes: usize = self.recent_files.capacity() * size_of::<RecentFileRecord>()
+            + self
+                .recent_files
+                .iter()
+                .map(|r| r.path_key.len() + r.path_orig.len() + r.name_orig.len())
+                .sum::<usize>();
+        (dir_bytes + entry_bytes + map_bytes + recent_bytes) as u64
+    }
+}
+
+/// Zero-allocation fuzzy subsequence scorer prioritizing:
+/// 1. Exact full-name match (+1200)
+/// 2. Prefix match (+900)
+/// 3. Substring match (+620)
+/// 4. Word-boundary & CamelCase initials (+120 per boundary hit)
+/// 5. Contiguous character runs (+45 per consecutive char)
+fn fuzzy_score(
+    query: &[char],
+    name_fold: &[char],
+    name_orig: &str,
+    out_positions: &mut Vec<u16>,
+) -> Option<i32> {
+    let q_len = query.len();
+    let n_len = name_fold.len();
+    if q_len == 0 || q_len > n_len {
+        return None;
+    }
+
+    // Fast path 1: exact match
+    if q_len == n_len && query == name_fold {
+        for i in 0..q_len {
+            out_positions.push(i as u16);
+        }
+        return Some(1200);
+    }
+
+    // Fast path 2: prefix match
+    if name_fold.starts_with(query) {
+        for i in 0..q_len {
+            out_positions.push(i as u16);
+        }
+        let len_penalty = ((n_len - q_len).min(40) as i32) * 3;
+        return Some(900 - len_penalty);
+    }
+
+    // Fast path 3: contiguous substring match (prefer earliest word-boundary occurrence)
+    if let Some(sub_pos) = find_best_substring(query, name_fold) {
+        for i in 0..q_len {
+            out_positions.push((sub_pos + i) as u16);
+        }
+        let boundary_bonus = if sub_pos == 0 || is_word_sep(name_fold[sub_pos - 1]) {
+            160
+        } else {
+            0
+        };
+        let pos_penalty = (sub_pos.min(32) as i32) * 4;
+        let len_penalty = ((n_len - q_len).min(40) as i32) * 2;
+        return Some(620 + boundary_bonus - pos_penalty - len_penalty);
+    }
+
+    // General fuzzy subsequence match with word-boundary & CamelCase awareness.
+    let mut qi = 0usize;
+    let mut score = 200i32;
+    let mut prev_match: Option<usize> = None;
+    let mut consecutive = 0i32;
+
+    // Pre-pass greedy match preferring word boundaries when a character occurs multiple times.
+    let mut orig_iter = name_orig.chars();
+    let mut orig_prev_lower = false;
+
+    for (ni, &nc) in name_fold.iter().enumerate() {
+        let orig_ch = orig_iter.next().unwrap_or(nc);
+        let is_camel = orig_prev_lower && orig_ch.is_uppercase();
+        orig_prev_lower = orig_ch.is_lowercase();
+
+        if qi < q_len && nc == query[qi] {
+            let is_boundary = ni == 0 || is_word_sep(name_fold[ni - 1]) || is_camel;
+            if is_boundary {
+                score += 110;
+            }
+            if let Some(pm) = prev_match {
+                if ni == pm + 1 {
+                    consecutive += 1;
+                    score += 35 + consecutive * 10;
+                } else {
+                    consecutive = 0;
+                    let gap = (ni - pm - 1).min(20) as i32;
+                    score -= gap * 5;
+                }
+            } else {
+                // Slight penalty for late first character match
+                score -= (ni.min(20) as i32) * 4;
+            }
+            out_positions.push(ni as u16);
+            prev_match = Some(ni);
+            qi += 1;
+            if qi == q_len {
+                break;
+            }
+        }
+    }
+
+    if qi != q_len {
+        out_positions.clear();
+        return None;
+    }
+
+    let len_penalty = ((n_len - q_len).min(50) as i32) * 2;
+    Some(score - len_penalty)
+}
+
+fn find_best_substring(query: &[char], haystack: &[char]) -> Option<usize> {
+    let q_len = query.len();
+    let h_len = haystack.len();
+    if q_len > h_len {
+        return None;
+    }
+    let first = query[0];
+    let mut first_hit: Option<usize> = None;
+    let limit = h_len - q_len;
+    for i in 0..=limit {
+        if haystack[i] == first && &haystack[i..i + q_len] == query {
+            if i == 0 || is_word_sep(haystack[i - 1]) {
+                return Some(i);
+            }
+            if first_hit.is_none() {
+                first_hit = Some(i);
+            }
+        }
+    }
+    first_hit
+}
+
+#[inline]
+fn is_word_sep(c: char) -> bool {
+    matches!(c, ' ' | '-' | '_' | '.' | '(' | ')' | '[' | ']' | '\\' | '/')
+}

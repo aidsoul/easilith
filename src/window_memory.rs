@@ -1,0 +1,1100 @@
+use crate::config::{query_window_exe_name, AppConfig};
+use crate::monitors::{
+    compute_monitor_topology, enumerate_monitors_with_ids, get_primary_monitor,
+    get_primary_workspace_offset, hmonitor_for_rect, hmonitor_for_window, MonitorDescriptor,
+};
+use crate::storage::{
+    clear_window_history_offline, now_unix_secs, StorageCommand, StorageWorker,
+    WindowStorageRecord, MAX_WINDOW_ENTRIES,
+};
+use crate::window_filter::{
+    is_candidate_main_window, matches_class_list, post_dispatcher_message, WinEventSubscription,
+    IGNORED_CLASSES, SUB_WINDOW_MEMORY,
+};
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
+};
+use windows::core::{Error, HRESULT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, SetWindowPlacement, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_MOVESIZEEND, OBJID_WINDOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    WINDOWPLACEMENT, WPF_ASYNCWINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+};
+
+const MAX_TRACKED_HWNDS: usize = 256;
+const MAX_COORD_ABS: i32 = 65_536;
+
+const WM_APP_WINMEM_CLEAR: u32 = 0x8201;
+const WM_APP_WINMEM_HYDRATE: u32 = 0x8202;
+const WM_APP_WINMEM_SYNC_EXCLUSIONS: u32 = 0x8203;
+
+static WINDOW_MEMORY_ENABLED: AtomicBool = AtomicBool::new(true);
+static WINDOW_MEMORY_RUNNING: AtomicBool = AtomicBool::new(false);
+static SAVED_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_MEMORY_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn sync_window_memory_config(cfg: &AppConfig) {
+    WINDOW_MEMORY_ENABLED.store(cfg.remember_window_positions, Ordering::SeqCst);
+    let _ = post_dispatcher_message(WM_APP_WINMEM_SYNC_EXCLUSIONS, WPARAM(0), LPARAM(0));
+}
+
+pub fn saved_entries_count() -> usize {
+    SAVED_ENTRY_COUNT.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn estimated_heap_bytes() -> u64 {
+    WINDOW_MEMORY_HEAP_BYTES.load(Ordering::Relaxed) as u64
+}
+
+/// Clears all persisted non-excluded window positions in memory and in SQLite (`windows.db`),
+/// returning the number of cleared records even when the controller is currently unloaded.
+pub fn clear_saved_history_and_count() -> usize {
+    if WINDOW_MEMORY_RUNNING.load(Ordering::Acquire)
+        && post_dispatcher_message(WM_APP_WINMEM_CLEAR, WPARAM(0), LPARAM(0))
+    {
+        SAVED_ENTRY_COUNT.swap(0, Ordering::SeqCst)
+    } else {
+        SAVED_ENTRY_COUNT.store(0, Ordering::SeqCst);
+        clear_window_history_offline()
+    }
+}
+
+/// Returns a sorted, deduplicated list of `.exe` names of currently visible top-level windows
+/// suitable for one-click exclusion in the Settings UI.
+pub fn list_running_window_exes() -> Vec<String> {
+    let mut exes: Vec<String> = Vec::new();
+    // SAFETY: EnumWindows invokes `running_exes_enum_proc` synchronously with a valid pointer.
+    unsafe {
+        let _ = EnumWindows(
+            Some(running_exes_enum_proc),
+            LPARAM(&mut exes as *mut Vec<String> as isize),
+        );
+    }
+    exes.sort_by_key(|s| s.to_ascii_lowercase());
+    exes.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    exes
+}
+
+unsafe extern "system" fn running_exes_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 == 0 || hwnd.0.is_null() {
+        return BOOL::from(true);
+    }
+    if !is_candidate_main_window(hwnd, false) {
+        return BOOL::from(true);
+    }
+    if let Some(exe) = query_window_exe_name(hwnd) {
+        if !exe.is_empty() {
+            let out = &mut *(lparam.0 as *mut Vec<String>);
+            out.push(exe);
+        }
+    }
+    BOOL::from(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavedRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl SavedRect {
+    fn from_xywh(x: i32, y: i32, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let right = x.checked_add(width)?;
+        let bottom = y.checked_add(height)?;
+        let rect = Self {
+            left: x,
+            top: y,
+            right,
+            bottom,
+        };
+        if rect.is_sane() {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    fn is_sane(self) -> bool {
+        self.left.abs() <= MAX_COORD_ABS
+            && self.top.abs() <= MAX_COORD_ABS
+            && self.right.abs() <= MAX_COORD_ABS
+            && self.bottom.abs() <= MAX_COORD_ABS
+            && self.right > self.left
+            && self.bottom > self.top
+    }
+}
+
+impl From<RECT> for SavedRect {
+    fn from(r: RECT) -> Self {
+        Self {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+}
+
+impl From<SavedRect> for RECT {
+    fn from(r: SavedRect) -> Self {
+        RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    app_key: String,
+    monitor_topology: String,
+}
+
+#[derive(Debug, Clone)]
+struct SavedWindowEntry {
+    app_key: String,
+    monitor_topology: String,
+    exe_name: String,
+    class_name: String,
+    /// Stable hardware monitor DeviceID (`DISPLAY_DEVICEW.DeviceID`), never an index or `\\.\DISPLAY1`.
+    monitor_id: String,
+    saved_work_area: Option<SavedRect>,
+    saved_dpi: u32,
+    /// Saved normal (restored) window rectangle in screen coordinates.
+    normal_screen_rect: SavedRect,
+    /// Whether the window was maximized (or minimized with `WPF_RESTORETOMAXIMIZED`).
+    is_maximized: bool,
+    is_excluded: bool,
+    last_used: u64,
+}
+
+impl SavedWindowEntry {
+    fn cache_key(&self) -> CacheKey {
+        CacheKey {
+            app_key: self.app_key.clone(),
+            monitor_topology: self.monitor_topology.clone(),
+        }
+    }
+
+    fn to_storage_record(&self) -> WindowStorageRecord {
+        let width = self
+            .normal_screen_rect
+            .right
+            .saturating_sub(self.normal_screen_rect.left);
+        let height = self
+            .normal_screen_rect
+            .bottom
+            .saturating_sub(self.normal_screen_rect.top);
+        let (work_left, work_top, work_right, work_bottom) = match self.saved_work_area {
+            Some(w) => (w.left, w.top, w.right, w.bottom),
+            None => (0, 0, 0, 0),
+        };
+        WindowStorageRecord {
+            app_key: self.app_key.clone(),
+            monitor_topology: self.monitor_topology.clone(),
+            monitor_id: self.monitor_id.clone(),
+            x: self.normal_screen_rect.left,
+            y: self.normal_screen_rect.top,
+            width,
+            height,
+            work_left,
+            work_top,
+            work_right,
+            work_bottom,
+            saved_dpi: self.saved_dpi.clamp(96, 480),
+            is_maximized: self.is_maximized,
+            is_excluded: self.is_excluded,
+            last_used: self.last_used,
+        }
+    }
+
+    fn from_storage_record(rec: WindowStorageRecord) -> Option<Self> {
+        let (exe_name_part, class_name_part) = split_app_key(&rec.app_key)?;
+        let normal_screen_rect = SavedRect::from_xywh(rec.x, rec.y, rec.width, rec.height)?;
+        let work_rect = SavedRect {
+            left: rec.work_left,
+            top: rec.work_top,
+            right: rec.work_right,
+            bottom: rec.work_bottom,
+        };
+        let saved_work_area = if work_rect.is_sane() {
+            Some(work_rect)
+        } else {
+            None
+        };
+        Some(Self {
+            exe_name: exe_name_part.to_string(),
+            class_name: class_name_part.to_string(),
+            app_key: rec.app_key,
+            monitor_topology: rec.monitor_topology,
+            monitor_id: rec.monitor_id,
+            saved_work_area,
+            saved_dpi: rec.saved_dpi.clamp(96, 480),
+            normal_screen_rect,
+            is_maximized: rec.is_maximized,
+            is_excluded: rec.is_excluded,
+            last_used: rec.last_used,
+        })
+    }
+}
+
+struct HydrationUpdate {
+    entries: HashMap<CacheKey, SavedWindowEntry>,
+    replace_older_than_unix: Option<u64>,
+}
+
+struct TrackedWindow {
+    pid: u32,
+    entry: SavedWindowEntry,
+}
+
+struct WindowMemoryState {
+    shared_cfg: Arc<RwLock<AppConfig>>,
+    last_config_exclusions: Vec<String>,
+    cache: HashMap<CacheKey, SavedWindowEntry>,
+    storage: Option<StorageWorker>,
+    hydration_slot: Arc<Mutex<Option<HydrationUpdate>>>,
+    /// Tracks already-restored HWNDs tagged with PID to prevent HWND ABA reuse
+    /// so each window instance is restored at most once during its lifetime.
+    restored_hwnds: HashMap<isize, u32>,
+    /// Bounded cache of the last known valid snapshot per HWND (tagged with PID to prevent
+    /// HWND ABA reuse) so `EVENT_OBJECT_DESTROY` can still persist after handle teardown.
+    tracked_hwnds: HashMap<isize, TrackedWindow>,
+    /// Set once `WindowMemoryController::drop` tears down the module so any in-flight WinEvents
+    /// queued on `easilith-winevent` cannot repopulate memory or non-zero RAM telemetry counters.
+    closed: bool,
+}
+
+impl WindowMemoryState {
+    fn new(
+        shared_cfg: Arc<RwLock<AppConfig>>,
+        storage: Option<StorageWorker>,
+        hydration_slot: Arc<Mutex<Option<HydrationUpdate>>>,
+    ) -> Self {
+        let mut restored_hwnds: HashMap<isize, u32> = HashMap::new();
+        // Seed currently open windows so existing windows are not moved on Easilith startup.
+        // SAFETY: EnumWindows invokes `seed_existing_windows_proc` synchronously.
+        unsafe {
+            let _ = EnumWindows(
+                Some(seed_existing_windows_proc),
+                LPARAM(&mut restored_hwnds as *mut HashMap<isize, u32> as isize),
+            );
+        }
+
+        let last_config_exclusions = collect_config_exclusions(&shared_cfg);
+        let state = Self {
+            shared_cfg,
+            last_config_exclusions,
+            cache: HashMap::new(),
+            storage,
+            hydration_slot,
+            restored_hwnds,
+            tracked_hwnds: HashMap::new(),
+            closed: false,
+        };
+        state.refresh_saved_count();
+        state
+    }
+
+    fn send_storage(&self, cmd: StorageCommand) {
+        if let Some(storage) = self.storage.as_ref() {
+            storage.try_send(cmd);
+        }
+    }
+
+    fn shutdown_storage(&mut self) {
+        self.closed = true;
+        if let Some(storage) = self.storage.take() {
+            storage.shutdown();
+        }
+        if let Ok(mut slot) = self.hydration_slot.lock() {
+            *slot = None;
+        }
+        self.cache.clear();
+        self.cache.shrink_to_fit();
+        self.tracked_hwnds.clear();
+        self.tracked_hwnds.shrink_to_fit();
+        self.restored_hwnds.clear();
+        self.restored_hwnds.shrink_to_fit();
+        self.last_config_exclusions.clear();
+        self.last_config_exclusions.shrink_to_fit();
+        SAVED_ENTRY_COUNT.store(0, Ordering::Relaxed);
+        WINDOW_MEMORY_HEAP_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    fn active_entry_count(&self) -> usize {
+        self.cache.values().filter(|e| !e.is_excluded).count()
+    }
+
+    fn compute_heap_bytes(&self) -> usize {
+        let cache_buckets = self.cache.capacity()
+            * (size_of::<CacheKey>() + size_of::<SavedWindowEntry>() + 1);
+        let cache_strings: usize = self
+            .cache
+            .iter()
+            .map(|(k, v)| {
+                k.app_key.capacity()
+                    + k.monitor_topology.capacity()
+                    + v.app_key.capacity()
+                    + v.monitor_topology.capacity()
+                    + v.exe_name.capacity()
+                    + v.class_name.capacity()
+                    + v.monitor_id.capacity()
+            })
+            .sum();
+
+        let tracked_buckets = self.tracked_hwnds.capacity()
+            * (size_of::<isize>() + size_of::<TrackedWindow>() + 1);
+        let tracked_strings: usize = self
+            .tracked_hwnds
+            .values()
+            .map(|t| {
+                t.entry.app_key.capacity()
+                    + t.entry.monitor_topology.capacity()
+                    + t.entry.exe_name.capacity()
+                    + t.entry.class_name.capacity()
+                    + t.entry.monitor_id.capacity()
+            })
+            .sum();
+
+        let restored_buckets =
+            self.restored_hwnds.capacity() * (size_of::<isize>() + size_of::<u32>() + 1);
+        let exclusions_bytes = self.last_config_exclusions.capacity() * size_of::<String>()
+            + self
+                .last_config_exclusions
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+
+        size_of::<Self>()
+            + cache_buckets
+            + cache_strings
+            + tracked_buckets
+            + tracked_strings
+            + restored_buckets
+            + exclusions_bytes
+    }
+
+    fn refresh_saved_count(&self) {
+        SAVED_ENTRY_COUNT.store(self.active_entry_count(), Ordering::Relaxed);
+        WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+    }
+
+    fn apply_hydration(&mut self) {
+        let update = self
+            .hydration_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(update) = update else {
+            return;
+        };
+
+        if let Some(cutoff_ts) = update.replace_older_than_unix {
+            self.cache
+                .retain(|k, v| v.last_used > cutoff_ts || update.entries.contains_key(k));
+        }
+
+        for (key, db_entry) in update.entries {
+            match self.cache.get(&key) {
+                Some(live) if live.last_used > db_entry.last_used => {
+                    if db_entry.is_excluded && !live.is_excluded {
+                        if let Some(entry_mut) = self.cache.get_mut(&key) {
+                            entry_mut.is_excluded = true;
+                        }
+                    }
+                }
+                _ => {
+                    self.cache.insert(key, db_entry);
+                }
+            }
+        }
+
+        self.refresh_saved_count();
+    }
+
+    fn sync_exclusions_from_config(&mut self) {
+        let current = collect_config_exclusions(&self.shared_cfg);
+        let removed: Vec<String> = self
+            .last_config_exclusions
+            .iter()
+            .filter(|prev| !current.iter().any(|cur| cur.eq_ignore_ascii_case(prev)))
+            .cloned()
+            .collect();
+        self.last_config_exclusions = current.clone();
+
+        for entry in self.cache.values_mut() {
+            entry.is_excluded =
+                matches_exclusion_list(&current, &entry.exe_name, &entry.class_name);
+        }
+        self.refresh_saved_count();
+        self.send_storage(StorageCommand::SyncWindowExclusions {
+            added_or_current: current,
+            removed,
+        });
+    }
+
+    fn clear_all(&mut self) {
+        self.cache.retain(|_, entry| entry.is_excluded);
+        self.cache.shrink_to_fit();
+        self.tracked_hwnds.clear();
+        self.tracked_hwnds.shrink_to_fit();
+        self.refresh_saved_count();
+        self.send_storage(StorageCommand::ClearWindowHistory);
+    }
+
+    fn is_excluded(&self, exe_name: &str, class_name: &str, app_key: &str) -> bool {
+        let excluded_in_cfg = self
+            .shared_cfg
+            .read()
+            .map(|c| c.is_window_memory_excluded(exe_name, class_name))
+            .unwrap_or(false);
+        if excluded_in_cfg {
+            return true;
+        }
+        self.cache
+            .values()
+            .any(|e| e.is_excluded && e.app_key.eq_ignore_ascii_case(app_key))
+    }
+
+    fn upsert_cache_and_persist(&mut self, entry: SavedWindowEntry) {
+        let key = entry.cache_key();
+        if let Some(existing) = self.cache.get(&key) {
+            if existing.is_excluded {
+                return;
+            }
+        }
+        let record = entry.to_storage_record();
+        self.cache.insert(key, entry);
+
+        if self.active_entry_count() > MAX_WINDOW_ENTRIES {
+            if let Some(oldest_key) = self
+                .cache
+                .iter()
+                .filter(|(_, v)| !v.is_excluded)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.cache.remove(&oldest_key);
+            }
+        }
+
+        self.refresh_saved_count();
+        self.send_storage(StorageCommand::UpsertWindow(record));
+    }
+
+    fn track_window(&mut self, raw_hwnd: isize, pid: u32, entry: SavedWindowEntry) {
+        if self.tracked_hwnds.len() >= MAX_TRACKED_HWNDS {
+            // Prune destroyed or PID-reused HWNDs so crashed/killed apps never leak memory.
+            // SAFETY: Read-only handle & PID validation.
+            unsafe {
+                self.tracked_hwnds.retain(|&h, tracked| {
+                    let hwnd = HWND(h as *mut _);
+                    if !IsWindow(hwnd).as_bool() {
+                        return false;
+                    }
+                    let mut cur_pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut cur_pid));
+                    cur_pid != 0 && cur_pid == tracked.pid
+                });
+            }
+        }
+        self.tracked_hwnds
+            .insert(raw_hwnd, TrackedWindow { pid, entry });
+        WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+    }
+
+    fn handle_move_size_end(&mut self, hwnd: HWND) {
+        if !WINDOW_MEMORY_ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: Reads placement, executable name, class name, and monitor hardware IDs.
+        unsafe {
+            if !is_candidate_main_window(hwnd, true) {
+                return;
+            }
+            let Some((exe_name, class_name)) = identify_window(hwnd) else {
+                return;
+            };
+            let app_key = build_app_key(&exe_name, &class_name);
+            if self.is_excluded(&exe_name, &class_name, &app_key) {
+                return;
+            }
+            let monitors = enumerate_monitors_with_ids();
+            let topology = compute_monitor_topology(&monitors);
+            if let Some(entry) =
+                capture_window_entry_with_info(hwnd, exe_name, class_name, &monitors, topology)
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                self.track_window(hwnd.0 as isize, pid, entry.clone());
+                self.upsert_cache_and_persist(entry);
+            }
+        }
+    }
+
+    fn handle_window_destroy(&mut self, hwnd: HWND) {
+        let raw = hwnd.0 as isize;
+        self.restored_hwnds.remove(&raw);
+
+        if !WINDOW_MEMORY_ENABLED.load(Ordering::Relaxed) {
+            self.tracked_hwnds.remove(&raw);
+            WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            return;
+        }
+
+        let cached = self.tracked_hwnds.remove(&raw);
+
+        let live_entry = unsafe {
+            if is_candidate_main_window(hwnd, true) {
+                identify_window(hwnd).and_then(|(exe_name, class_name)| {
+                    let app_key = build_app_key(&exe_name, &class_name);
+                    if self.is_excluded(&exe_name, &class_name, &app_key) {
+                        return None;
+                    }
+                    let monitors = enumerate_monitors_with_ids();
+                    let topology = compute_monitor_topology(&monitors);
+                    capture_window_entry_with_info(hwnd, exe_name, class_name, &monitors, topology)
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut entry) = live_entry.or_else(|| cached.map(|t| t.entry)) {
+            if !self.is_excluded(&entry.exe_name, &entry.class_name, &entry.app_key) {
+                entry.last_used = now_unix_secs();
+                self.upsert_cache_and_persist(entry);
+                return;
+            }
+        }
+        WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+    }
+
+    fn handle_window_show(&mut self, hwnd: HWND) {
+        if !WINDOW_MEMORY_ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let raw = hwnd.0 as isize;
+        // SAFETY: Validates candidate top-level app window once before restoring placement.
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if self.restored_hwnds.get(&raw) == Some(&pid) {
+                return;
+            }
+
+            if !is_candidate_main_window(hwnd, false) {
+                return;
+            }
+
+            let Some((exe_name, class_name)) = identify_window(hwnd) else {
+                return;
+            };
+            let app_key = build_app_key(&exe_name, &class_name);
+            if self.is_excluded(&exe_name, &class_name, &app_key) {
+                return;
+            }
+
+            if self.restored_hwnds.len() > 1024 {
+                self.restored_hwnds.retain(|&h, &mut stored_pid| {
+                    let h_win = HWND(h as *mut _);
+                    if !IsWindow(h_win).as_bool() {
+                        return false;
+                    }
+                    let mut cur_pid = 0u32;
+                    GetWindowThreadProcessId(h_win, Some(&mut cur_pid));
+                    cur_pid == stored_pid
+                });
+            }
+            self.restored_hwnds.insert(raw, pid);
+
+            let monitors = enumerate_monitors_with_ids();
+            let topology = compute_monitor_topology(&monitors);
+            let lookup_key = CacheKey {
+                app_key: app_key.clone(),
+                monitor_topology: topology.clone(),
+            };
+
+            let mut restored_entry: Option<SavedWindowEntry> = None;
+            if let Some(mut saved) = self.cache.get(&lookup_key).cloned() {
+                if !saved.is_excluded {
+                    apply_saved_window_entry(hwnd, &saved, &monitors);
+                    let touched_at = now_unix_secs();
+                    saved.last_used = touched_at;
+                    if let Some(entry_mut) = self.cache.get_mut(&lookup_key) {
+                        entry_mut.last_used = touched_at;
+                    }
+                    self.send_storage(StorageCommand::TouchWindowLastUsed {
+                        app_key,
+                        monitor_topology: topology.clone(),
+                        last_used: touched_at,
+                    });
+                    restored_entry = Some(saved);
+                }
+            }
+
+            if let Some(entry) = restored_entry.or_else(|| {
+                capture_window_entry_with_info(hwnd, exe_name, class_name, &monitors, topology)
+            }) {
+                self.track_window(raw, pid, entry);
+            } else {
+                WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn collect_config_exclusions(shared_cfg: &Arc<RwLock<AppConfig>>) -> Vec<String> {
+    shared_cfg
+        .read()
+        .map(|c| {
+            c.window_memory_exclusions
+                .iter()
+                .chain(c.excluded_classes.iter())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn matches_exclusion_list(exclusions: &[String], exe_name: &str, class_name: &str) -> bool {
+    exclusions.iter().any(|item| {
+        item.eq_ignore_ascii_case(exe_name) || item.eq_ignore_ascii_case(class_name)
+    })
+}
+
+fn split_app_key(app_key: &str) -> Option<(&str, &str)> {
+    let (exe, class) = app_key.split_once("::")?;
+    if exe.is_empty() || class.is_empty() {
+        return None;
+    }
+    Some((exe, class))
+}
+
+fn publish_hydration(
+    hydration_slot: &Arc<Mutex<Option<HydrationUpdate>>>,
+    records: Vec<WindowStorageRecord>,
+    replace_older_than_unix: Option<u64>,
+) {
+    let mut entries = HashMap::with_capacity(records.len());
+    for rec in records {
+        if let Some(entry) = SavedWindowEntry::from_storage_record(rec) {
+            entries.insert(entry.cache_key(), entry);
+        }
+    }
+
+    let active_count = entries.values().filter(|e| !e.is_excluded).count();
+    SAVED_ENTRY_COUNT.store(active_count, Ordering::Relaxed);
+
+    if let Ok(mut slot) = hydration_slot.lock() {
+        *slot = Some(HydrationUpdate {
+            entries,
+            replace_older_than_unix,
+        });
+    }
+
+    let _ = post_dispatcher_message(WM_APP_WINMEM_HYDRATE, WPARAM(0), LPARAM(0));
+}
+
+unsafe extern "system" fn seed_existing_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam.0 != 0 && !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let map = &mut *(lparam.0 as *mut HashMap<isize, u32>);
+        map.insert(hwnd.0 as isize, pid);
+    }
+    BOOL::from(true)
+}
+
+/// Manages the Window Memory subscription on the unified `WinEventDispatcher` thread
+/// and its lazily-owned `StorageWorker`.
+pub struct WindowMemoryController {
+    state: Arc<Mutex<WindowMemoryState>>,
+    _sub: Option<WinEventSubscription>,
+}
+
+impl WindowMemoryController {
+    pub fn start(shared_cfg: Arc<RwLock<AppConfig>>) -> windows::core::Result<Self> {
+        if let Ok(cfg) = shared_cfg.read() {
+            WINDOW_MEMORY_ENABLED.store(cfg.remember_window_positions, Ordering::SeqCst);
+        }
+
+        let hydration_slot = Arc::new(Mutex::new(None));
+        let worker_hydration = Arc::clone(&hydration_slot);
+        let initial_exclusions = collect_config_exclusions(&shared_cfg);
+
+        // Initialize state and subscribe to WinEventDispatcher BEFORE starting StorageWorker
+        // so `DISPATCHER_TID` is live and `SAVED_ENTRY_COUNT` cannot be overwritten back to 0
+        // by a startup race with `publish_hydration`.
+        let state = Arc::new(Mutex::new(WindowMemoryState::new(
+            shared_cfg,
+            None,
+            hydration_slot,
+        )));
+
+        let event_state = Arc::clone(&state);
+        let msg_state = Arc::clone(&state);
+
+        let sub = WinEventSubscription::subscribe(
+            SUB_WINDOW_MEMORY,
+            Arc::new(move |event, hwnd, id_object, id_child| {
+                if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+                    return;
+                }
+                if let Ok(mut guard) = event_state.lock() {
+                    if guard.closed {
+                        return;
+                    }
+                    guard.apply_hydration();
+                    match event {
+                        EVENT_SYSTEM_MOVESIZEEND => guard.handle_move_size_end(hwnd),
+                        EVENT_OBJECT_DESTROY => guard.handle_window_destroy(hwnd),
+                        EVENT_OBJECT_SHOW => guard.handle_window_show(hwnd),
+                        _ => {}
+                    }
+                }
+            }),
+            Some(Arc::new(move |message, _wparam, _lparam| {
+                match message {
+                    WM_APP_WINMEM_HYDRATE => {
+                        if let Ok(mut guard) = msg_state.lock() {
+                            if !guard.closed {
+                                guard.apply_hydration();
+                            }
+                        }
+                        true
+                    }
+                    WM_APP_WINMEM_CLEAR => {
+                        if let Ok(mut guard) = msg_state.lock() {
+                            if !guard.closed {
+                                guard.clear_all();
+                            }
+                        }
+                        true
+                    }
+                    WM_APP_WINMEM_SYNC_EXCLUSIONS => {
+                        if let Ok(mut guard) = msg_state.lock() {
+                            if !guard.closed {
+                                guard.sync_exclusions_from_config();
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            })),
+        )
+        .ok_or_else(|| {
+            Error::new(
+                HRESULT(0x8000_4005u32 as i32),
+                "Failed to subscribe Window Memory to WinEventDispatcher",
+            )
+        })?;
+
+        let storage = StorageWorker::start(
+            initial_exclusions,
+            Box::new(move |records, replace_older_than| {
+                publish_hydration(&worker_hydration, records, replace_older_than);
+            }),
+        );
+        if let Ok(mut guard) = state.lock() {
+            guard.storage = storage;
+        }
+        WINDOW_MEMORY_RUNNING.store(true, Ordering::Release);
+
+        Ok(Self {
+            state,
+            _sub: Some(sub),
+        })
+    }
+}
+
+impl Drop for WindowMemoryController {
+    fn drop(&mut self) {
+        WINDOW_MEMORY_RUNNING.store(false, Ordering::Release);
+        self._sub = None;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.shutdown_storage();
+        }
+    }
+}
+
+#[inline]
+fn build_app_key(exe_name: &str, class_name: &str) -> String {
+    format!("{}::{}", exe_name.to_ascii_lowercase(), class_name)
+}
+
+unsafe fn identify_window(hwnd: HWND) -> Option<(String, String)> {
+    let mut class_buf = [0u16; 256];
+    let class_len = GetClassNameW(hwnd, &mut class_buf) as usize;
+    if class_len == 0 {
+        return None;
+    }
+    let wide = &class_buf[..class_len];
+
+    // Zero-allocation pre-filter for standard Win32 dialogs, menus, shell chrome, and Easilith windows.
+    if matches_class_list(wide, IGNORED_CLASSES) {
+        return None;
+    }
+
+    let exe_name = query_window_exe_name(hwnd)?;
+    if exe_name.is_empty() {
+        return None;
+    }
+
+    let class_name = String::from_utf16_lossy(wide);
+    Some((exe_name, class_name))
+}
+
+unsafe fn capture_window_entry_with_info(
+    hwnd: HWND,
+    exe_name: String,
+    class_name: String,
+    monitors: &[MonitorDescriptor],
+    monitor_topology: String,
+) -> Option<SavedWindowEntry> {
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    GetWindowPlacement(hwnd, &mut wp).ok()?;
+
+    let normal_w = wp.rcNormalPosition.right.saturating_sub(wp.rcNormalPosition.left);
+    let normal_h = wp.rcNormalPosition.bottom.saturating_sub(wp.rcNormalPosition.top);
+    if normal_w < 100 || normal_h < 60 {
+        return None;
+    }
+
+    let (off_x, off_y) = get_primary_workspace_offset();
+    let normal_screen = RECT {
+        left: wp.rcNormalPosition.left.saturating_add(off_x),
+        top: wp.rcNormalPosition.top.saturating_add(off_y),
+        right: wp.rcNormalPosition.right.saturating_add(off_x),
+        bottom: wp.rcNormalPosition.bottom.saturating_add(off_y),
+    };
+    let normal_saved = SavedRect::from(normal_screen);
+    if !normal_saved.is_sane() {
+        return None;
+    }
+
+    let target_hmon = if IsIconic(hwnd).as_bool() {
+        hmonitor_for_rect(&normal_screen)
+    } else {
+        hmonitor_for_window(hwnd).or_else(|| hmonitor_for_rect(&normal_screen))
+    }?;
+    let mon = monitors.iter().find(|m| m.handle == target_hmon)?;
+
+    let is_maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32
+            && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+
+    let app_key = build_app_key(&exe_name, &class_name);
+    Some(SavedWindowEntry {
+        app_key,
+        monitor_topology,
+        exe_name,
+        class_name,
+        monitor_id: mon.device_id.clone(),
+        saved_work_area: Some(SavedRect::from(mon.rc_work)),
+        saved_dpi: mon.dpi.clamp(96, 480),
+        normal_screen_rect: normal_saved,
+        is_maximized,
+        is_excluded: false,
+        last_used: now_unix_secs(),
+    })
+}
+
+unsafe fn apply_saved_window_entry(
+    hwnd: HWND,
+    entry: &SavedWindowEntry,
+    monitors: &[MonitorDescriptor],
+) {
+    let target_screen_rect = if let Some(mon) = monitors
+        .iter()
+        .find(|m| m.device_id.eq_ignore_ascii_case(&entry.monitor_id))
+    {
+        compute_rect_on_connected_monitor(entry, mon)
+    } else if let Some(primary) = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .cloned()
+        .or_else(get_primary_monitor)
+    {
+        compute_centered_rect_on_monitor(entry, &primary)
+    } else {
+        return;
+    };
+
+    let (off_x, off_y) = get_primary_workspace_offset();
+    let workspace_rect = RECT {
+        left: target_screen_rect.left.saturating_sub(off_x),
+        top: target_screen_rect.top.saturating_sub(off_y),
+        right: target_screen_rect.right.saturating_sub(off_x),
+        bottom: target_screen_rect.bottom.saturating_sub(off_y),
+    };
+
+    let wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags: WPF_ASYNCWINDOWPLACEMENT,
+        showCmd: if entry.is_maximized {
+            SW_SHOWMAXIMIZED.0 as u32
+        } else {
+            SW_SHOWNORMAL.0 as u32
+        },
+        ptMinPosition: POINT { x: -1, y: -1 },
+        ptMaxPosition: POINT { x: -1, y: -1 },
+        rcNormalPosition: workspace_rect,
+        ..Default::default()
+    };
+
+    let _ = SetWindowPlacement(hwnd, &wp);
+}
+
+fn compute_rect_on_connected_monitor(entry: &SavedWindowEntry, mon: &MonitorDescriptor) -> RECT {
+    let cur_work = mon.rc_work;
+    let cur_w = cur_work.right.saturating_sub(cur_work.left).max(160);
+    let cur_h = cur_work.bottom.saturating_sub(cur_work.top).max(120);
+
+    let saved_work = entry
+        .saved_work_area
+        .unwrap_or_else(|| SavedRect::from(cur_work));
+    let saved_w = saved_work.right.saturating_sub(saved_work.left).max(1);
+    let saved_h = saved_work.bottom.saturating_sub(saved_work.top).max(1);
+
+    let orig_w = entry
+        .normal_screen_rect
+        .right
+        .saturating_sub(entry.normal_screen_rect.left)
+        .max(100);
+    let orig_h = entry
+        .normal_screen_rect
+        .bottom
+        .saturating_sub(entry.normal_screen_rect.top)
+        .max(60);
+
+    let saved_dpi = entry.saved_dpi.clamp(96, 480) as f64;
+    let cur_dpi = mon.dpi.clamp(96, 480) as f64;
+
+    if cur_work.left == saved_work.left
+        && cur_work.top == saved_work.top
+        && cur_work.right == saved_work.right
+        && cur_work.bottom == saved_work.bottom
+        && entry.saved_dpi == mon.dpi
+    {
+        return clamp_rect_to_work_area(RECT::from(entry.normal_screen_rect), cur_work);
+    }
+
+    let dpi_ratio = cur_dpi / saved_dpi;
+    let res_ratio_x = cur_w as f64 / saved_w as f64;
+    let res_ratio_y = cur_h as f64 / saved_h as f64;
+    let scale_x = if (dpi_ratio - 1.0).abs() > 0.01 {
+        dpi_ratio
+    } else {
+        res_ratio_x
+    };
+    let scale_y = if (dpi_ratio - 1.0).abs() > 0.01 {
+        dpi_ratio
+    } else {
+        res_ratio_y
+    };
+
+    let new_w = ((orig_w as f64 * scale_x).round() as i32).clamp(160, cur_w);
+    let new_h = ((orig_h as f64 * scale_y).round() as i32).clamp(100, cur_h);
+
+    let rel_x = (entry.normal_screen_rect.left.saturating_sub(saved_work.left)) as f64
+        / saved_w as f64;
+    let rel_y = (entry.normal_screen_rect.top.saturating_sub(saved_work.top)) as f64
+        / saved_h as f64;
+
+    let new_left = cur_work
+        .left
+        .saturating_add((rel_x * cur_w as f64).round() as i32)
+        .clamp(
+            cur_work.left,
+            cur_work.right.saturating_sub(new_w).max(cur_work.left),
+        );
+    let new_top = cur_work
+        .top
+        .saturating_add((rel_y * cur_h as f64).round() as i32)
+        .clamp(
+            cur_work.top,
+            cur_work.bottom.saturating_sub(new_h).max(cur_work.top),
+        );
+
+    RECT {
+        left: new_left,
+        top: new_top,
+        right: new_left.saturating_add(new_w),
+        bottom: new_top.saturating_add(new_h),
+    }
+}
+
+fn compute_centered_rect_on_monitor(entry: &SavedWindowEntry, mon: &MonitorDescriptor) -> RECT {
+    let work = mon.rc_work;
+    let work_w = work.right.saturating_sub(work.left).max(160);
+    let work_h = work.bottom.saturating_sub(work.top).max(120);
+
+    let saved_dpi = entry.saved_dpi.clamp(96, 480) as f64;
+    let cur_dpi = mon.dpi.clamp(96, 480) as f64;
+    let ratio = cur_dpi / saved_dpi;
+
+    let orig_w = entry
+        .normal_screen_rect
+        .right
+        .saturating_sub(entry.normal_screen_rect.left)
+        .max(200);
+    let orig_h = entry
+        .normal_screen_rect
+        .bottom
+        .saturating_sub(entry.normal_screen_rect.top)
+        .max(140);
+
+    let target_w = ((orig_w as f64 * ratio).round() as i32).clamp(200, work_w);
+    let target_h = ((orig_h as f64 * ratio).round() as i32).clamp(140, work_h);
+
+    let left = work.left.saturating_add((work_w - target_w) / 2);
+    let top = work.top.saturating_add((work_h - target_h) / 2);
+
+    RECT {
+        left,
+        top,
+        right: left.saturating_add(target_w),
+        bottom: top.saturating_add(target_h),
+    }
+}
+
+fn clamp_rect_to_work_area(rect: RECT, work: RECT) -> RECT {
+    let work_w = work.right.saturating_sub(work.left).max(160);
+    let work_h = work.bottom.saturating_sub(work.top).max(120);
+    let w = rect.right.saturating_sub(rect.left).clamp(160, work_w);
+    let h = rect.bottom.saturating_sub(rect.top).clamp(100, work_h);
+
+    let left = rect
+        .left
+        .clamp(work.left, work.right.saturating_sub(w).max(work.left));
+    let top = rect
+        .top
+        .clamp(work.top, work.bottom.saturating_sub(h).max(work.top));
+
+    RECT {
+        left,
+        top,
+        right: left.saturating_add(w),
+        bottom: top.saturating_add(h),
+    }
+}
