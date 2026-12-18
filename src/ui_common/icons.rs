@@ -273,3 +273,72 @@ pub fn draw_icon_error(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: C
     canvas.draw_segment(cx - d, cy - d, cx + d, cy + d, stroke, col);
     canvas.draw_segment(cx + d, cy - d, cx - d, cy + d, stroke, col);
 }
+
+/// Compact pushpin glyph used for Pin to Screen actions.
+pub fn draw_icon_pin(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let stroke = (1.25 * scale).max(1.1);
+    // Top cap
+    canvas.draw_segment(
+        cx - 3.0 * scale,
+        cy - 4.4 * scale,
+        cx + 3.0 * scale,
+        cy - 4.4 * scale,
+        stroke,
+        col,
+    );
+    // Body flanks flaring slightly to the collar
+    canvas.draw_segment(
+        cx - 2.2 * scale,
+        cy - 4.4 * scale,
+        cx - 3.4 * scale,
+        cy + 0.6 * scale,
+        stroke,
+        col,
+    );
+    canvas.draw_segment(
+        cx + 2.2 * scale,
+        cy - 4.4 * scale,
+        cx + 3.4 * scale,
+        cy + 0.6 * scale,
+        stroke,
+        col,
+    );
+    // Collar bar
+    canvas.draw_segment(
+        cx - 4.2 * scale,
+        cy + 0.6 * scale,
+        cx + 4.2 * scale,
+        cy + 0.6 * scale,
+        stroke,
+        col,
+    );
+    // Needle tip
+    canvas.draw_segment(cx, cy + 0.6 * scale, cx, cy + 5.2 * scale, stroke, col);
+}
+
+/// Compact text-scan frame glyph used for OCR actions.
+pub fn draw_icon_ocr(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let stroke = (1.2 * scale).max(1.05);
+    let r = 4.8 * scale;
+    let arm = 2.4 * scale;
+    // Four scan corner brackets
+    canvas.draw_segment(cx - r, cy - r, cx - r + arm, cy - r, stroke, col);
+    canvas.draw_segment(cx - r, cy - r, cx - r, cy - r + arm, stroke, col);
+    canvas.draw_segment(cx + r, cy - r, cx + r - arm, cy - r, stroke, col);
+    canvas.draw_segment(cx + r, cy - r, cx + r, cy - r + arm, stroke, col);
+    canvas.draw_segment(cx - r, cy + r, cx - r + arm, cy + r, stroke, col);
+    canvas.draw_segment(cx - r, cy + r, cx - r, cy + r - arm, stroke, col);
+    canvas.draw_segment(cx + r, cy + r, cx + r - arm, cy + r, stroke, col);
+    canvas.draw_segment(cx + r, cy + r, cx + r, cy + r - arm, stroke, col);
+    // Inner text lines ("T")
+    canvas.draw_segment(
+        cx - 2.5 * scale,
+        cy - 1.7 * scale,
+        cx + 2.5 * scale,
+        cy - 1.7 * scale,
+        stroke,
+        col,
+    );
+    canvas.draw_segment(cx, cy - 1.7 * scale, cx, cy + 2.4 * scale, stroke, col);
+}
+

@@ -1,8 +1,11 @@
 mod capture;
+mod countdown;
 pub(crate) mod editor;
 pub mod history;
 pub(crate) mod io;
+mod ocr;
 mod overlay;
+mod pin;
 mod preview;
 mod window_map;
 
@@ -44,6 +47,9 @@ pub enum ShotCommand {
     CaptureRegion,
     CaptureScreen,
     CaptureActiveWindow { fg_hwnd: isize },
+    CapturePin,
+    PinFile { path: PathBuf },
+    CaptureOcr,
     OpenEditor { path: Option<PathBuf>, force_open: bool },
 }
 
@@ -105,9 +111,9 @@ pub(crate) fn set_active_overlay_hwnd(raw: isize) {
 }
 
 pub(crate) fn close_windows_by_class(class_name: PCWSTR) -> bool {
-    let mut found_any = false;
+    let mut targets = Vec::new();
     let mut after = HWND::default();
-    for _ in 0..16 {
+    for _ in 0..128 {
         let Ok(hwnd) = (unsafe {
             FindWindowExW(HWND::default(), after, class_name, PCWSTR::null())
         }) else {
@@ -116,11 +122,14 @@ pub(crate) fn close_windows_by_class(class_name: PCWSTR) -> bool {
         if hwnd.0.is_null() || hwnd == after {
             break;
         }
-        found_any = true;
+        targets.push(hwnd);
+        after = hwnd;
+    }
+    let found_any = !targets.is_empty();
+    for hwnd in targets {
         unsafe {
             let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        after = hwnd;
     }
     found_any
 }
@@ -136,6 +145,8 @@ pub fn close_active_windows_async() {
     }
     let _ = close_windows_by_class(w!("EasilithRegionOverlay"));
     let _ = close_windows_by_class(w!("EasilithScreenshotPreview"));
+    let _ = close_windows_by_class(countdown::COUNTDOWN_WINDOW_CLASS);
+    let _ = close_windows_by_class(pin::PIN_WINDOW_CLASS);
 }
 
 /// Returns `true` if an `EasilithAnnotationEditor` window is currently open.
@@ -228,6 +239,12 @@ pub fn spawn_editor_standalone(cfg: &AppConfig) {
     spawn_shot_child(&[OsStr::new("--editor")]);
 }
 
+/// Spawns an isolated ephemeral pinned screenshot window (`--shot-pin <path>`) so any number of
+/// screenshots can be pinned on screen concurrently and release 100% RAM individually on close.
+pub fn spawn_pin_for_file(path: PathBuf) {
+    spawn_shot_child(&[OsStr::new("--shot-pin"), path.as_os_str()]);
+}
+
 /// Raw tightly-packed top-down 32-bit BGRA frame stored exclusively in CPU RAM.
 /// All GPU / Direct3D11 / DXGI / WGC COM objects are guaranteed to be dropped before
 /// a `CapturedFrame` is returned to the caller.
@@ -318,6 +335,12 @@ pub fn spawn_one_shot_capture(action: CommandAction, cfg: AppConfig) {
             let hwnd_arg = fg_hwnd_raw.to_string();
             spawn_shot_child(&[OsStr::new("--shot-window"), OsStr::new(&hwnd_arg)]);
         }
+        CommandAction::CapturePin => {
+            spawn_shot_child(&[OsStr::new("--shot-pin")]);
+        }
+        CommandAction::CaptureOcr => {
+            spawn_shot_child(&[OsStr::new("--shot-ocr")]);
+        }
         _ => {}
     }
 }
@@ -395,6 +418,103 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
             }
             Ok(())
         }
+        ShotCommand::CapturePin => {
+            if !cfg.enable_screenshots_module {
+                return Ok(());
+            }
+            let Some(capture_guard) = ipc::SecuredMutexGuard::acquire(SHOT_CAPTURE_MUTEX) else {
+                return Ok(());
+            };
+            if close_windows_by_class(w!("EasilithScreenshotPreview")) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !countdown::run_capture_delay_countdown(cfg.screenshots_delay_sec) {
+                return Ok(());
+            }
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let Some(frozen_frame) = capture::capture_virtual_desktop_one_shot() else {
+                return Ok(());
+            };
+            let windows = window_map::collect_visible_windows(frozen_frame.bounds);
+            let fallback_fg_stem = window_map::resolve_non_easilith_fg_stem(fg_hwnd);
+            let selection = overlay::run_selection_overlay(frozen_frame, windows, fallback_fg_stem);
+            drop(capture_guard);
+            ipc::trim_process_working_set();
+
+            if let overlay::OverlayResult::Captured { frame, .. } = selection {
+                pin::run_pin_from_frame(frame);
+            }
+            Ok(())
+        }
+        ShotCommand::PinFile { path } => {
+            if !cfg.enable_screenshots_module {
+                return Ok(());
+            }
+            pin::run_pin_from_path(path);
+            Ok(())
+        }
+        ShotCommand::CaptureOcr => {
+            if !cfg.enable_screenshots_module {
+                return Ok(());
+            }
+            let Some(capture_guard) = ipc::SecuredMutexGuard::acquire(SHOT_CAPTURE_MUTEX) else {
+                return Ok(());
+            };
+            if close_windows_by_class(w!("EasilithScreenshotPreview")) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !countdown::run_capture_delay_countdown(cfg.screenshots_delay_sec) {
+                return Ok(());
+            }
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let Some(frozen_frame) = capture::capture_virtual_desktop_one_shot() else {
+                return Ok(());
+            };
+            let windows = window_map::collect_visible_windows(frozen_frame.bounds);
+            let fallback_fg_stem = window_map::resolve_non_easilith_fg_stem(fg_hwnd);
+            let selection = overlay::run_selection_overlay(frozen_frame, windows, fallback_fg_stem);
+
+            let ocr_result = match selection {
+                overlay::OverlayResult::Captured { frame, .. } => {
+                    let res = ocr::recognize_frame_to_clipboard(&frame);
+                    drop(frame);
+                    Some(res)
+                }
+                overlay::OverlayResult::Cancelled => None,
+            };
+            drop(capture_guard);
+            ipc::trim_process_working_set();
+
+            if let Some(res) = ocr_result {
+                match res {
+                    Ok(0) => {
+                        crate::ui_common::toast::run_toast_blocking(
+                            crate::ui_common::toast::toast_warning(
+                                "OCR: текст не найден",
+                                "В выбранной области не удалось обнаружить читаемый текст.",
+                            ),
+                        );
+                    }
+                    Ok(chars) => {
+                        crate::ui_common::toast::run_toast_blocking(
+                            crate::ui_common::toast::toast_info(
+                                "Текст распознан (OCR)",
+                                format!("Скопировано в буфер обмена ({} симв.).", chars),
+                            ),
+                        );
+                    }
+                    Err(err_msg) => {
+                        crate::ui_common::toast::run_toast_blocking(
+                            crate::ui_common::toast::toast_error(
+                                "Ошибка распознавания текста",
+                                err_msg,
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         ShotCommand::OpenEditor { path, force_open } => {
             if !force_open && !cfg.enable_image_editor_module {
                 return Ok(());
@@ -406,6 +526,10 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
 }
 
 fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
+    if !countdown::run_capture_delay_countdown(cfg.screenshots_delay_sec) {
+        return CaptureOutcome::Aborted;
+    }
+
     match cmd {
         ShotCommand::CaptureScreen => {
             let fg_hwnd = unsafe { GetForegroundWindow() };
@@ -429,7 +553,14 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
             commit_captured_frame(frame, &process_stem, cfg, mon.rc_work, mon.dpi as i32)
         }
         ShotCommand::CaptureActiveWindow { fg_hwnd } => {
-            let hwnd = if fg_hwnd != 0 {
+            let hwnd = if cfg.screenshots_delay_sec > 0 {
+                let live_fg = unsafe { GetForegroundWindow() };
+                if !live_fg.0.is_null() {
+                    live_fg
+                } else {
+                    HWND(fg_hwnd as *mut _)
+                }
+            } else if fg_hwnd != 0 {
                 HWND(fg_hwnd as *mut _)
             } else {
                 unsafe { GetForegroundWindow() }
@@ -477,7 +608,10 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
                 overlay::OverlayResult::Cancelled => CaptureOutcome::Aborted,
             }
         }
-        ShotCommand::OpenEditor { .. } => CaptureOutcome::Aborted,
+        ShotCommand::CapturePin
+        | ShotCommand::PinFile { .. }
+        | ShotCommand::CaptureOcr
+        | ShotCommand::OpenEditor { .. } => CaptureOutcome::Aborted,
     }
 }
 

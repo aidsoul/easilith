@@ -182,6 +182,7 @@ const RUSSIAN_MONTHS: [&str; 12] = [
 
 const CF_BITMAP_FORMAT: u32 = 2;
 const CF_DIB_FORMAT: u32 = 8;
+const CF_UNICODETEXT_FORMAT: u32 = 13;
 const CF_HDROP_FORMAT: u32 = 15;
 const CF_DIBV5_FORMAT: u32 = 17;
 const CLIPBOARD_OPEN_RETRIES: u32 = 10;
@@ -550,6 +551,165 @@ impl PixelSurface {
         }
     }
 
+    pub(crate) fn flip_horizontal_in_place(&mut self) {
+        if !self.is_valid() || self.width < 2 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let bpp = match self.pixels {
+            PixelBuffer::Bgr24(_) => 3,
+            PixelBuffer::Bgra32(_) => 4,
+        };
+        let row_bytes = w * bpp;
+        let data = match &mut self.pixels {
+            PixelBuffer::Bgr24(v) | PixelBuffer::Bgra32(v) => v,
+        };
+        if data.len() < row_bytes * h {
+            return;
+        }
+        for y in 0..h {
+            let row = &mut data[y * row_bytes..(y + 1) * row_bytes];
+            let mut lo = 0usize;
+            let mut hi = w - 1;
+            while lo < hi {
+                let a = lo * bpp;
+                let b = hi * bpp;
+                for c in 0..bpp {
+                    row.swap(a + c, b + c);
+                }
+                lo += 1;
+                hi -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn flip_vertical_in_place(&mut self) {
+        if !self.is_valid() || self.height < 2 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let bpp = match self.pixels {
+            PixelBuffer::Bgr24(_) => 3,
+            PixelBuffer::Bgra32(_) => 4,
+        };
+        let row_bytes = w * bpp;
+        let data = match &mut self.pixels {
+            PixelBuffer::Bgr24(v) | PixelBuffer::Bgra32(v) => v,
+        };
+        if data.len() < row_bytes * h {
+            return;
+        }
+        let half = h / 2;
+        for y in 0..half {
+            let top_start = y * row_bytes;
+            let bot_start = (h - 1 - y) * row_bytes;
+            let (first, second) = data.split_at_mut(bot_start);
+            first[top_start..top_start + row_bytes].swap_with_slice(&mut second[..row_bytes]);
+        }
+    }
+
+    /// Resizes the surface to `(new_w, new_h)` using bilinear interpolation.
+    pub(crate) fn resize_bilinear(&self, new_w: u32, new_h: u32) -> Option<Self> {
+        if !self.is_valid()
+            || new_w == 0
+            || new_h == 0
+            || new_w > MAX_DECODE_DIMENSION
+            || new_h > MAX_DECODE_DIMENSION
+        {
+            return None;
+        }
+        let px_count = (new_w as usize).checked_mul(new_h as usize)?;
+        if px_count > MAX_DECODE_PIXELS {
+            return None;
+        }
+        let bpp = self.bytes_per_pixel();
+        let total_bytes = px_count.checked_mul(bpp)?;
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let dst_w = new_w as usize;
+        let dst_h = new_h as usize;
+
+        if src_w == dst_w && src_h == dst_h {
+            let cloned = self.as_bytes()[..total_bytes].to_vec();
+            let pixels = match self.pixels {
+                PixelBuffer::Bgr24(_) => PixelBuffer::Bgr24(cloned),
+                PixelBuffer::Bgra32(_) => PixelBuffer::Bgra32(cloned),
+            };
+            return Some(Self {
+                width: new_w,
+                height: new_h,
+                pixels,
+            });
+        }
+
+        let src = self.as_bytes();
+        let mut out = vec![0u8; total_bytes];
+        let src_stride = src_w * bpp;
+        let dst_stride = dst_w * bpp;
+        let scale_x = src_w as f32 / dst_w as f32;
+        let scale_y = src_h as f32 / dst_h as f32;
+        let max_sx = (src_w - 1) as f32;
+        let max_sy = (src_h - 1) as f32;
+
+        // Precompute horizontal sampling taps once per output column.
+        let mut x0s = Vec::with_capacity(dst_w);
+        let mut x1s = Vec::with_capacity(dst_w);
+        let mut fx_w = Vec::with_capacity(dst_w);
+        for dx in 0..dst_w {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            x0s.push(x0 * bpp);
+            x1s.push(x1 * bpp);
+            fx_w.push(sx - x0 as f32);
+        }
+
+        for dy in 0..dst_h {
+            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_sy);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = sy - y0 as f32;
+            let inv_fy = 1.0 - fy;
+            let row0 = y0 * src_stride;
+            let row1 = y1 * src_stride;
+            let dst_row = dy * dst_stride;
+
+            for dx in 0..dst_w {
+                let fx = fx_w[dx];
+                let inv_fx = 1.0 - fx;
+                let w00 = inv_fx * inv_fy;
+                let w10 = fx * inv_fy;
+                let w01 = inv_fx * fy;
+                let w11 = fx * fy;
+
+                let o00 = row0 + x0s[dx];
+                let o10 = row0 + x1s[dx];
+                let o01 = row1 + x0s[dx];
+                let o11 = row1 + x1s[dx];
+                let d = dst_row + dx * bpp;
+
+                for c in 0..bpp {
+                    let v = src[o00 + c] as f32 * w00
+                        + src[o10 + c] as f32 * w10
+                        + src[o01 + c] as f32 * w01
+                        + src[o11 + c] as f32 * w11;
+                    out[d + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        let pixels = match self.pixels {
+            PixelBuffer::Bgr24(_) => PixelBuffer::Bgr24(out),
+            PixelBuffer::Bgra32(_) => PixelBuffer::Bgra32(out),
+        };
+        Some(Self {
+            width: new_w,
+            height: new_h,
+            pixels,
+        })
+    }
 }
 
 /// Image loaded for interactive display in Image Viewer: carries true source dimensions
@@ -2168,6 +2328,77 @@ pub(crate) fn copy_frame_to_clipboard(
     }
 }
 
+/// Copies UTF-8 `text` as `CF_UNICODETEXT` to the Windows clipboard with retry handling.
+pub(crate) fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide = to_wide(text);
+    let byte_len = wide.len().saturating_mul(size_of::<u16>());
+    if byte_len == 0 {
+        return false;
+    }
+
+    unsafe {
+        let Ok(hglobal) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            free_hglobal(hglobal);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hglobal);
+
+        let clip_owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_default();
+
+        let mut opened = false;
+        for _ in 0..CLIPBOARD_OPEN_RETRIES {
+            if OpenClipboard(clip_owner).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(CLIPBOARD_RETRY_DELAY_MS));
+        }
+        if !opened {
+            if !clip_owner.0.is_null() {
+                let _ = DestroyWindow(clip_owner);
+            }
+            free_hglobal(hglobal);
+            return false;
+        }
+
+        let mut ok = false;
+        if EmptyClipboard().is_ok() {
+            if SetClipboardData(CF_UNICODETEXT_FORMAT, HANDLE(hglobal.0)).is_ok() {
+                ok = true;
+            } else {
+                free_hglobal(hglobal);
+            }
+        } else {
+            free_hglobal(hglobal);
+        }
+
+        let _ = CloseClipboard();
+        if !clip_owner.0.is_null() {
+            let _ = DestroyWindow(clip_owner);
+        }
+        ok
+    }
+}
+
 unsafe fn read_clipboard_handle_bytes(format_id: u32, max_bytes: usize) -> Option<Vec<u8>> {
     if IsClipboardFormatAvailable(format_id).is_err() {
         return None;
@@ -2713,8 +2944,8 @@ unsafe fn alloc_hglobal_copy(bytes: &[u8]) -> Option<HGLOBAL> {
 }
 
 /// Atomically writes screenshot bytes into either:
-/// - `ByProcessAndMonth`: `<root_dir>\<ИмяПроцесса>\<ГГГГ-ММ>\<ММ-ДД-ГГГГ_ЧЧ-ММ-СС>_<ИмяПроцесса>.<ext>`
-/// - `ByMonth`: `<root_dir>\<Месяц.Год>\<ММ-ДД-ГГГГ_ЧЧ-ММ-СС>_<ИмяПроцесса>.<ext>`
+/// - `ByProcessAndMonth`: `<root_dir>\<ИмяПроцесса>\<ГГГГ-ММ>\<ГГГГ-ММ-ДД_ЧЧ-ММ-СС>_<ИмяПроцесса>.<ext>`
+/// - `ByMonth`: `<root_dir>\<Месяц.Год>\<ГГГГ-ММ-ДД_ЧЧ-ММ-СС>_<ИмяПроцесса>.<ext>`
 /// with full symlink / reparse-point & TOCTOU protection on every directory level.
 pub(crate) fn save_screenshot_organized_atomic(
     root_dir: &Path,
@@ -2748,8 +2979,8 @@ pub(crate) fn save_screenshot_organized_atomic(
     };
 
     let stem = format!(
-        "{:02}-{:02}-{:04}_{:02}-{:02}-{:02}_{}",
-        st.wMonth, st.wDay, st.wYear, st.wHour, st.wMinute, st.wSecond, clean_proc
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{}",
+        st.wYear, month_clamped, st.wDay, st.wHour, st.wMinute, st.wSecond, clean_proc
     );
 
     let tmp_path = stage_temp_file(&target_dir, ".easilith_shot_", bytes)?;
@@ -3186,6 +3417,37 @@ mod tests {
         let mut direct_180 = sample_bgr24_2x3();
         direct_180.rotate_180_in_place();
         assert_eq!(q2.as_bytes(), direct_180.as_bytes());
+    }
+
+    #[test]
+    fn pixel_surface_flip_h_v_and_resize_bilinear() {
+        let mut h = sample_bgr24_2x3();
+        h.flip_horizontal_in_place();
+        assert_eq!(px_at(&h, 0, 0), &[1, 0, 99]);
+        assert_eq!(px_at(&h, 1, 0), &[0, 0, 99]);
+        assert_eq!(px_at(&h, 0, 2), &[1, 2, 99]);
+        h.flip_horizontal_in_place();
+        assert_eq!(h.as_bytes(), sample_bgr24_2x3().as_bytes());
+
+        let mut v = sample_bgr24_2x3();
+        v.flip_vertical_in_place();
+        assert_eq!(px_at(&v, 0, 0), &[0, 2, 99]);
+        assert_eq!(px_at(&v, 1, 2), &[1, 0, 99]);
+        v.flip_vertical_in_place();
+        assert_eq!(v.as_bytes(), sample_bgr24_2x3().as_bytes());
+
+        // Uniform color surface resizes identically
+        let solid = PixelSurface {
+            width: 4,
+            height: 2,
+            pixels: PixelBuffer::Bgra32(vec![10, 80, 200, 255].repeat(8)),
+        };
+        let resized = solid.resize_bilinear(8, 5).expect("resize bilinear");
+        assert_eq!(resized.width, 8);
+        assert_eq!(resized.height, 5);
+        assert_eq!(px_at(&resized, 0, 0), &[10, 80, 200, 255]);
+        assert_eq!(px_at(&resized, 7, 4), &[10, 80, 200, 255]);
+        assert!(solid.resize_bilinear(0, 5).is_none());
     }
 }
 

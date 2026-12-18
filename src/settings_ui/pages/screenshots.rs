@@ -1,7 +1,7 @@
 use super::super::layout::{
     shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    HOTKEYS_GROUP_SCREENSHOTS, SCREENSHOT_FOLDER_MODE_PRESETS, SCREENSHOT_FORMAT_PRESETS,
-    SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
+    HOTKEYS_GROUP_SCREENSHOTS, SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS,
+    SCREENSHOT_FORMAT_PRESETS, SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
@@ -30,6 +30,11 @@ pub(in crate::settings_ui) fn hit_test(
     for (idx, r) in lay.btn_shots_previews.iter().enumerate() {
         if pt_in_rect(*r, x, y) {
             return Some(ModuleHitTarget::SelectScreenshotPreview(idx));
+        }
+    }
+    for (idx, r) in lay.btn_shots_delays.iter().enumerate() {
+        if pt_in_rect(*r, x, y) {
+            return Some(ModuleHitTarget::SelectScreenshotDelay(idx));
         }
     }
     for (idx, r) in lay.btn_shots_formats.iter().enumerate() {
@@ -84,8 +89,14 @@ pub(in crate::settings_ui) fn tooltip_at(
     }
     if pt_in_rect(lay.row_shots_preview, x, y) {
         return out(
-            "Всплывающая миниатюра в правом нижнем углу без перехвата фокуса с быстрыми кнопками копирования, редактора и истории.",
+            "Всплывающая миниатюра в правом нижнем углу без перехвата фокуса с быстрыми кнопками копирования, редактора, Pin, OCR и истории.",
             lay.row_shots_preview,
+        );
+    }
+    if pt_in_rect(lay.row_shots_delay, x, y) {
+        return out(
+            "Обратный отсчёт перед захватом без перехвата фокуса: позволяет открыть контекстные меню и подсказки. Отмена — Esc.",
+            lay.row_shots_delay,
         );
     }
     if pt_in_rect(lay.btn_open_history, x, y) {
@@ -112,6 +123,15 @@ pub(in crate::settings_ui) fn handle_click(
             if let Some(&sec) = SCREENSHOT_PREVIEW_PRESETS.get(idx) {
                 if core.draft_cfg.screenshots_preview_duration_sec != sec {
                     core.draft_cfg.screenshots_preview_duration_sec = sec;
+                    core.apply_config_immediately("Сохранение...", None);
+                }
+            }
+            true
+        }
+        ModuleHitTarget::SelectScreenshotDelay(idx) => {
+            if let Some(&sec) = SCREENSHOT_DELAY_PRESETS.get(idx) {
+                if core.draft_cfg.screenshots_delay_sec != sec {
+                    core.draft_cfg.screenshots_delay_sec = sec;
                     core.apply_config_immediately("Сохранение...", None);
                 }
             }
@@ -213,6 +233,38 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(242), COL_DIVIDER);
 
+    // Delayed capture timer segmented well
+    canvas.draw_rounded_box(
+        sr(lay.shots_delay_well),
+        sf(5.0),
+        COL_SEGMENT_WELL,
+        Some((COL_CARD_BORDER, border_w)),
+    );
+    for (idx, &sec) in SCREENSHOT_DELAY_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_delay_sec == sec;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotDelay(idx));
+        let pressed = view.pressed == Some(ModuleHitTarget::SelectScreenshotDelay(idx));
+        let btn = sr(lay.btn_shots_delays[idx]);
+        if selected {
+            canvas.draw_rounded_box(
+                btn,
+                sf(4.0),
+                if shots_on {
+                    COL_SEGMENT_ACTIVE
+                } else {
+                    COL_CARD
+                },
+                None,
+            );
+        } else if pressed {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_BTN_PRESS, None);
+        } else if hovered {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_CARD, None);
+        }
+    }
+
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(280), COL_DIVIDER);
+
     // Format segmented well
     canvas.draw_rounded_box(
         sr(lay.shots_format_well),
@@ -275,7 +327,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(280), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(318), COL_DIVIDER);
 
     // Folder organization segmented well
     canvas.draw_rounded_box(
@@ -307,7 +359,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(318), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(356), COL_DIVIDER);
 
     // Save directory path well + Browse button
     canvas.draw_rounded_box(
@@ -325,7 +377,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         view.pressed == Some(ModuleHitTarget::BrowseScreenshotsDir),
     );
 
-    // Interactive hotkey bindings card for all 4 screenshot actions
+    // Interactive hotkey bindings card for all 6 screenshot actions
     draw_hotkey_rows_shapes(
         canvas,
         view,
@@ -423,6 +475,50 @@ pub(in crate::settings_ui) unsafe fn draw_text(
                 COL_TEXT_MUTED
             },
             sr(lay.btn_shots_previews[idx]),
+            &label,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
+    let row_delay = sr(lay.row_shots_delay);
+    let well_delay = sr(lay.shots_delay_well);
+    draw_text_line(
+        mem_dc,
+        fonts.body,
+        if shots_on {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_delay.top,
+            right: well_delay.left - s(8),
+            bottom: row_delay.bottom,
+        },
+        "Задержка захвата (таймер)",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    for (idx, &sec) in SCREENSHOT_DELAY_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_delay_sec == sec;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotDelay(idx));
+        let label = if sec == 0 {
+            "Выкл".to_string()
+        } else {
+            format!("{} с", sec)
+        };
+        draw_text_line(
+            mem_dc,
+            if selected { fonts.keycap } else { fonts.small },
+            if !shots_on {
+                COL_TEXT_DIM
+            } else if selected || hovered {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
+            sr(lay.btn_shots_delays[idx]),
             &label,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
@@ -604,9 +700,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_SECONDARY,
         RECT {
             left: s(CONTENT_LEFT),
-            top: sy(368),
+            top: sy(406),
             right: s(480),
-            bottom: sy(386),
+            bottom: sy(424),
         },
         "Горячие клавиши",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -617,9 +713,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_MUTED,
         RECT {
             left: s(480),
-            top: sy(368),
+            top: sy(406),
             right: s(CONTENT_RIGHT),
-            bottom: sy(386),
+            bottom: sy(424),
         },
         if shots_on {
             "Нажмите на комбинацию для смены"

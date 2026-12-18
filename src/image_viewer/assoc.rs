@@ -1,3 +1,4 @@
+use crate::icon::AppIconKind;
 use crate::screenshots::io;
 use crate::ui_common::to_wide;
 use std::ffi::c_void;
@@ -174,7 +175,8 @@ fn expected_viewer_command() -> std::io::Result<(String, String, String)> {
         ));
     }
     let open_cmd = format!("\"{}\" --viewer \"%1\"", exe_str);
-    let icon_val = format!("\"{}\",0", exe_str);
+    // Negative value instructs Windows Shell to load the icon by explicit Win32 resource ID (ID 3 = Viewer).
+    let icon_val = format!("\"{}\",-{}", exe_str, AppIconKind::Viewer.resource_id());
     let app_subkey = app_classes_subkey_for_exe(&exe);
     Ok((open_cmd, icon_val, app_subkey))
 }
@@ -344,14 +346,16 @@ pub fn query_windows_association_status() -> AssociationStatus {
             return AssociationStatus::NotRegistered;
         }
         match expected_viewer_command() {
-            Ok((expected_cmd, _, app_subkey)) => {
+            Ok((expected_cmd, expected_icon, app_subkey)) => {
                 let file_assoc_key = format!(r"{}\FileAssociations", CAPABILITIES_SUBKEY);
                 let has_png_assoc = reg_query_sz(&file_assoc_key, Some(".png"))
                     .is_some_and(|v| v.eq_ignore_ascii_case(PROG_ID));
                 let app_cmd = reg_query_sz(&format!(r"{}\shell\open\command", app_subkey), None);
+                let prog_icon = reg_query_sz(&format!(r"{}\DefaultIcon", PROGID_SUBKEY), None);
                 if registered_cmd.eq_ignore_ascii_case(&expected_cmd)
                     && has_png_assoc
                     && app_cmd.is_some_and(|c| c.eq_ignore_ascii_case(&expected_cmd))
+                    && prog_icon.is_some_and(|i| i.eq_ignore_ascii_case(&expected_icon))
                 {
                     AssociationStatus::Registered
                 } else {

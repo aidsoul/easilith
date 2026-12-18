@@ -1,6 +1,6 @@
 use crate::config::utf16_eq_ascii;
 use crossbeam_channel::bounded;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -52,6 +52,8 @@ pub const IGNORED_CLASSES: &[&str] = &[
     "EasilithSecondaryTaskbarCtrl",
     "EasilithSnapActionMenu",
     "EasilithLauncherOverlay",
+    "EasilithPinnedScreenshot",
+    "EasilithCaptureCountdown",
 ];
 
 /// Classes belonging to Windows 10/11 system Alt+Tab switcher overlays.
@@ -82,6 +84,8 @@ pub const IGNORED_SWITCHER_CLASSES: &[&str] = &[
     "EasilithSecondaryTaskbarCtrl",
     "EasilithSnapActionMenu",
     "EasilithLauncherOverlay",
+    "EasilithPinnedScreenshot",
+    "EasilithCaptureCountdown",
 ];
 
 /// Zero-allocation check whether `wide` UTF-16 class name matches any entry in `list`.
@@ -262,10 +266,52 @@ pub fn post_dispatcher_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool
     unsafe { PostThreadMessageW(tid, msg, wparam, lparam).is_ok() }
 }
 
+thread_local! {
+    static SNAP_LOCATION_HOOK_RAW: Cell<isize> = const { Cell::new(0) };
+}
+
+unsafe fn arm_location_hook_on_current_thread(pid: u32, tid: u32) {
+    disarm_location_hook_on_current_thread();
+    if pid == 0 {
+        return;
+    }
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let hk = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        HMODULE::default(),
+        Some(unified_win_event_proc),
+        pid,
+        tid,
+        flags,
+    );
+    if !hk.is_invalid() {
+        SNAP_LOCATION_HOOK_RAW.with(|c| c.set(hk.0 as isize));
+    }
+}
+
+unsafe fn disarm_location_hook_on_current_thread() {
+    let raw = SNAP_LOCATION_HOOK_RAW.with(|c| c.replace(0));
+    if raw != 0 {
+        let hk = HWINEVENTHOOK(raw as *mut _);
+        if !hk.is_invalid() {
+            let _ = UnhookWinEvent(hk);
+        }
+    }
+}
+
 /// Dynamically arms a scoped `EVENT_OBJECT_LOCATIONCHANGE` hook for `(pid, tid)` during an active
 /// window move/resize session so idle systems incur zero `LOCATIONCHANGE` event traffic.
+/// Executes synchronously when already on the `easilith-winevent` thread (zero missed initial moves).
 pub fn arm_snap_location_hook(pid: u32, tid: u32) {
-    if pid != 0 {
+    if pid == 0 {
+        return;
+    }
+    let dispatcher_tid = DISPATCHER_TID.load(Ordering::Acquire);
+    // SAFETY: GetCurrentThreadId is always safe; synchronous hook installation runs strictly on dispatcher thread.
+    if dispatcher_tid != 0 && unsafe { GetCurrentThreadId() } == dispatcher_tid {
+        unsafe { arm_location_hook_on_current_thread(pid, tid) };
+    } else {
         let _ = post_dispatcher_message(
             WM_APP_SNAP_ARM_LOC,
             WPARAM(pid as usize),
@@ -275,8 +321,15 @@ pub fn arm_snap_location_hook(pid: u32, tid: u32) {
 }
 
 /// Disarms the temporary scoped `EVENT_OBJECT_LOCATIONCHANGE` hook once move/resize ends.
+/// Executes synchronously when already on the `easilith-winevent` thread.
 pub fn disarm_snap_location_hook() {
-    let _ = post_dispatcher_message(WM_APP_SNAP_DISARM_LOC, WPARAM(0), LPARAM(0));
+    let dispatcher_tid = DISPATCHER_TID.load(Ordering::Acquire);
+    // SAFETY: Synchronous unhook runs strictly on the thread that installed the WinEvent hook.
+    if dispatcher_tid != 0 && unsafe { GetCurrentThreadId() } == dispatcher_tid {
+        unsafe { disarm_location_hook_on_current_thread() };
+    } else {
+        let _ = post_dispatcher_message(WM_APP_SNAP_DISARM_LOC, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// RAII subscription token for `WinEventDispatcher`.
@@ -430,7 +483,6 @@ struct ThreadHooks {
     movesize_start_hook: HWINEVENTHOOK,
     move_hook: HWINEVENTHOOK,
     destroy_hook: HWINEVENTHOOK,
-    location_hook: HWINEVENTHOOK,
 }
 
 impl ThreadHooks {
@@ -441,32 +493,15 @@ impl ThreadHooks {
             movesize_start_hook: HWINEVENTHOOK::default(),
             move_hook: HWINEVENTHOOK::default(),
             destroy_hook: HWINEVENTHOOK::default(),
-            location_hook: HWINEVENTHOOK::default(),
         }
     }
 
     unsafe fn arm_location_hook(&mut self, pid: u32, tid: u32) {
-        self.disarm_location_hook();
-        if pid == 0 {
-            return;
-        }
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        self.location_hook = SetWinEventHook(
-            EVENT_OBJECT_LOCATIONCHANGE,
-            EVENT_OBJECT_LOCATIONCHANGE,
-            HMODULE::default(),
-            Some(unified_win_event_proc),
-            pid,
-            tid,
-            flags,
-        );
+        arm_location_hook_on_current_thread(pid, tid);
     }
 
     unsafe fn disarm_location_hook(&mut self) {
-        if !self.location_hook.is_invalid() {
-            let _ = UnhookWinEvent(self.location_hook);
-            self.location_hook = HWINEVENTHOOK::default();
-        }
+        disarm_location_hook_on_current_thread();
     }
 
     unsafe fn reconcile(&mut self, mask: u8) {

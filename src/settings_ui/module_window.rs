@@ -44,6 +44,7 @@ pub(super) enum ModuleHitTarget {
     RefreshRunningExes,
     ToggleScreenshotsClipboard,
     SelectScreenshotPreview(usize),
+    SelectScreenshotDelay(usize),
     SelectScreenshotFormat(usize),
     SelectScreenshotQuality(usize),
     SelectScreenshotFolderMode(usize),

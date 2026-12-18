@@ -16,6 +16,7 @@ pub enum ItemKind {
     Command = 6,
     Url = 7,
     OpenWindow = 8,
+    HelpPrefix = 9,
 }
 
 impl ItemKind {
@@ -50,6 +51,7 @@ impl ItemKind {
             ItemKind::Command => "Команда",
             ItemKind::Url => "Ссылка",
             ItemKind::OpenWindow => "Окно",
+            ItemKind::HelpPrefix => "Префикс",
         }
     }
 }
@@ -105,6 +107,7 @@ pub enum ResultSection {
     None,
     FrequentApps,
     RecentFiles,
+    HelpPrefixes,
 }
 
 #[derive(Debug, Clone)]
@@ -975,6 +978,7 @@ impl RamIndex {
     /// - automatic QWERTY <-> ЙЦУКЕН keyboard layout fallback
     /// - prefix / word-boundary / camelCase / contiguous subsequence scoring
     /// - app-over-file priority + exponential-decay Frecency boost.
+    #[cfg(test)]
     pub fn search(&self, raw_query: &str, max_results: usize, now_secs: u64) -> Vec<SearchResult> {
         let (filter, clean_query) = parse_search_filter(raw_query);
         self.search_filtered(clean_query, filter, max_results, now_secs)

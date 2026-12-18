@@ -1590,6 +1590,7 @@ unsafe fn show_history_context_menu(hwnd: HWND, path: PathBuf, client_x: i32, cl
     }
     let _ = AppendMenuW(hmenu, MF_STRING, 3, w!("Открыть внешним приложением"));
     let _ = AppendMenuW(hmenu, MF_STRING, 4, w!("Копировать в буфер обмена"));
+    let _ = AppendMenuW(hmenu, MF_STRING, 7, w!("Закрепить на экране"));
     let _ = AppendMenuW(hmenu, MF_STRING, 5, w!("Показать в Проводнике"));
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(hmenu, MF_STRING, 6, w!("Удалить в Корзину"));
@@ -1647,6 +1648,7 @@ unsafe fn show_history_context_menu(hwnd: HWND, path: PathBuf, client_x: i32, cl
             }
         }
         5 => reveal_in_explorer(&path),
+        7 => crate::screenshots::spawn_pin_for_file(path),
         _ => {}
     }
 }

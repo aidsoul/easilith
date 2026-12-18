@@ -990,18 +990,84 @@ pub fn get_accurate_window_rect(hwnd: HWND) -> windows::core::Result<RECT> {
     }
 }
 
+/// Computes DWM invisible shadow/resize border margins from a `(GetWindowRect, DWMWA_EXTENDED_FRAME_BOUNDS)`
+/// pair, returning `None` if DWM's last composed frame is out of sync with `GetWindowRect` (e.g. mid-drag
+/// or immediately after `ShowWindow(SW_RESTORE)` / `SetWindowPos`).
+pub fn compute_validated_shadow_margins(raw_rect: RECT, vis_rect: RECT, dpi: u32) -> Option<RECT> {
+    let raw_w = raw_rect.right - raw_rect.left;
+    let raw_h = raw_rect.bottom - raw_rect.top;
+    let vis_w = vis_rect.right - vis_rect.left;
+    let vis_h = vis_rect.bottom - vis_rect.top;
+    if raw_w < 16 || raw_h < 16 || vis_w < 16 || vis_h < 16 {
+        return None;
+    }
+
+    let max_margin = ((24 * dpi.max(96) as i32) / 96).max(24);
+    let ml = vis_rect.left - raw_rect.left;
+    let mt = vis_rect.top - raw_rect.top;
+    let mr = raw_rect.right - vis_rect.right;
+    let mb = raw_rect.bottom - vis_rect.bottom;
+
+    // Any large negative side, oversized margin, or strong left/right asymmetry indicates
+    // that DWMWA_EXTENDED_FRAME_BOUNDS is lagging behind GetWindowRect by 1+ frames.
+    if ml < -2
+        || mt < -2
+        || mr < -2
+        || mb < -2
+        || ml > max_margin
+        || mt > max_margin
+        || mr > max_margin
+        || mb > max_margin
+        || (ml - mr).abs() > 4
+    {
+        return None;
+    }
+
+    Some(RECT {
+        left: ml.max(0),
+        top: mt.max(0),
+        right: mr.max(0),
+        bottom: mb.max(0),
+    })
+}
+
+/// Queries DWM shadow border margins only when `GetWindowRect` and `DWMWA_EXTENDED_FRAME_BOUNDS`
+/// are mutually consistent. Returns `None` if DWM is lagging behind a moving/restoring window.
+pub fn try_get_synced_shadow_margins(hwnd: HWND, dpi: u32) -> Option<RECT> {
+    let mut raw_rect = RECT::default();
+    // SAFETY: `hwnd` is validated prior to invocation.
+    unsafe { GetWindowRect(hwnd, &mut raw_rect).ok()? };
+    let vis_rect = get_accurate_window_rect(hwnd).ok()?;
+    compute_validated_shadow_margins(raw_rect, vis_rect, dpi)
+}
+
 pub fn get_shadow_border_margins(hwnd: HWND) -> windows::core::Result<RECT> {
     let mut raw_rect = RECT::default();
     // SAFETY: `hwnd` is validated prior to invocation.
     unsafe { GetWindowRect(hwnd, &mut raw_rect)? };
     let vis_rect = get_accurate_window_rect(hwnd)?;
+    let dpi = get_window_dpi(hwnd).max(96);
 
-    Ok(RECT {
-        left: (vis_rect.left - raw_rect.left).max(0),
-        top: (vis_rect.top - raw_rect.top).max(0),
-        right: (raw_rect.right - vis_rect.right).max(0),
-        bottom: (raw_rect.bottom - vis_rect.bottom).max(0),
-    })
+    if let Some(validated) = compute_validated_shadow_margins(raw_rect, vis_rect, dpi) {
+        return Ok(validated);
+    }
+
+    // Position-lag fallback: during pure movement without resize, `raw_w - vis_w` and `raw_h - vis_h`
+    // remain invariant even when DWM's rect lags behind `GetWindowRect`.
+    let max_margin = ((24 * dpi as i32) / 96).max(24);
+    let dw = (raw_rect.right - raw_rect.left) - (vis_rect.right - vis_rect.left);
+    let dh = (raw_rect.bottom - raw_rect.top) - (vis_rect.bottom - vis_rect.top);
+    if dw >= 0 && dw <= max_margin * 2 && dh >= 0 && dh <= max_margin * 2 {
+        let side = dw / 2;
+        Ok(RECT {
+            left: side,
+            top: 0,
+            right: dw - side,
+            bottom: dh.min(max_margin),
+        })
+    } else {
+        Ok(RECT::default())
+    }
 }
 
 pub fn move_window_to_adjacent_monitor(hwnd: HWND, direction: isize) -> windows::core::Result<()> {

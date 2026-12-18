@@ -1,14 +1,19 @@
 use crate::config::windows_directory;
-use crate::icon::build_dib_icon_payload;
+use crate::icon::{build_dib_icon_payload_for, AppIconKind};
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, RECT};
+use windows::core::{w, GUID, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
     DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, HFONT};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
 };
@@ -94,11 +99,79 @@ pub fn ui_display_font_face() -> PCWSTR {
     }
 }
 
+struct UxThemeProcs {
+    allow_dark_for_window: Option<unsafe extern "system" fn(*mut c_void, i32) -> i32>,
+}
+
+fn uxtheme_procs() -> &'static UxThemeProcs {
+    static UXTHEME: OnceLock<UxThemeProcs> = OnceLock::new();
+    UXTHEME.get_or_init(|| unsafe {
+        // Keep `uxtheme.dll` resident for the lifetime of this UI process (no `FreeLibrary`),
+        // otherwise unloading it before window creation resets `g_preferredAppMode` back to 0.
+        let Ok(hmod) = LoadLibraryExW(
+            w!("uxtheme.dll"),
+            HANDLE::default(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        ) else {
+            return UxThemeProcs {
+                allow_dark_for_window: None,
+            };
+        };
+        // Ordinal 135: SetPreferredAppMode(ForceDark = 2) on Win10 1903+/Win11
+        // (and AllowDarkModeForApp(TRUE) on Win10 1809; 2 is non-zero truthy on both).
+        if let Some(proc_135) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                std::mem::transmute(proc_135);
+            let _ = set_preferred_app_mode(2);
+        }
+        // Ordinal 104: RefreshImmersiveColorPolicyState()
+        if let Some(proc_104) = GetProcAddress(hmod, PCSTR(104usize as *const u8)) {
+            let refresh_policy: unsafe extern "system" fn() = std::mem::transmute(proc_104);
+            refresh_policy();
+        }
+        // Ordinal 136: FlushMenuThemes()
+        if let Some(proc_136) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+            let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(proc_136);
+            flush_menu_themes();
+        }
+        // Ordinal 133: AllowDarkModeForWindow(HWND, BOOL)
+        let allow_dark_for_window = GetProcAddress(hmod, PCSTR(133usize as *const u8)).map(
+            |proc_133| {
+                std::mem::transmute::<_, unsafe extern "system" fn(*mut c_void, i32) -> i32>(
+                    proc_133,
+                )
+            },
+        );
+        UxThemeProcs {
+            allow_dark_for_window,
+        }
+    })
+}
+
+/// Enables native Windows 10/11 dark mode for Win32 `TrackPopupMenu` context menus and
+/// titlebar system menus (`uxtheme.dll` ordinals 135 `SetPreferredAppMode(ForceDark)` and
+/// 136 `FlushMenuThemes`). Must be called early before creating UI windows.
+pub fn enable_dark_menus_for_process() {
+    let _ = uxtheme_procs();
+}
+
+unsafe fn allow_dark_mode_for_window(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if let Some(allow_fn) = uxtheme_procs().allow_dark_for_window {
+        let _ = allow_fn(hwnd.0, 1);
+    }
+}
+
 pub unsafe fn apply_dark_dwm_frame_colors(
     hwnd: HWND,
     caption_color: COLORREF,
     border_color: COLORREF,
 ) {
+    enable_dark_menus_for_process();
+    allow_dark_mode_for_window(hwnd);
+
     let dark_mode: u32 = 1;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -186,12 +259,17 @@ pub fn unpack_lparam_coords(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-/// Loads the shared Win32 `.exe` icon resource (ID = 1) at `size x size`.
-/// Returned handle is shared (`LR_SHARED`) and must NOT be destroyed via `DestroyIcon`.
-pub unsafe fn load_shared_app_hicon(hinstance: HINSTANCE, size: i32) -> HICON {
+/// Loads the shared Win32 `.exe` icon resource for `kind` (`1` = Main, `2` = Editor, `3` = Viewer)
+/// at `size x size`. Returned handle is shared (`LR_SHARED`) and must NOT be destroyed via `DestroyIcon`.
+pub unsafe fn load_shared_module_hicon(
+    hinstance: HINSTANCE,
+    kind: AppIconKind,
+    size: i32,
+) -> HICON {
+    let res_id = kind.resource_id() as usize;
     if let Ok(handle) = LoadImageW(
         hinstance,
-        PCWSTR(1 as *const u16),
+        PCWSTR(res_id as *const u16),
         IMAGE_ICON,
         size,
         size,
@@ -204,19 +282,155 @@ pub unsafe fn load_shared_app_hicon(hinstance: HINSTANCE, size: i32) -> HICON {
     HICON::default()
 }
 
-/// Loads the embedded Win32 `.exe` icon resource (ID = 1) at `size x size`,
+/// Loads the embedded Win32 `.exe` icon resource for `kind` at `size x size`,
 /// falling back to runtime DIB icon creation if the resource is unavailable.
 /// Returns `(hicon, is_owned)` where `is_owned == true` must be freed via `DestroyIcon`.
-pub unsafe fn load_app_hicon(hinstance: HINSTANCE, size: i32) -> (HICON, bool) {
-    let shared = load_shared_app_hicon(hinstance, size);
+pub unsafe fn load_module_hicon(
+    hinstance: HINSTANCE,
+    kind: AppIconKind,
+    size: i32,
+) -> (HICON, bool) {
+    let shared = load_shared_module_hicon(hinstance, kind, size);
     if !shared.0.is_null() {
         return (shared, false);
     }
 
-    let payload = build_dib_icon_payload(size.clamp(16, 128) as u32);
+    let payload = build_dib_icon_payload_for(kind, size.clamp(16, 128) as u32);
     match CreateIconFromResourceEx(&payload, true, 0x0003_0000, size, size, LR_DEFAULTCOLOR) {
         Ok(hicon) => (hicon, true),
         Err(_) => (HICON::default(), false),
+    }
+}
+
+/// Loads the shared Win32 `.exe` primary icon resource (ID = 1) at `size x size`.
+/// Returned handle is shared (`LR_SHARED`) and must NOT be destroyed via `DestroyIcon`.
+pub unsafe fn load_shared_app_hicon(hinstance: HINSTANCE, size: i32) -> HICON {
+    load_shared_module_hicon(hinstance, AppIconKind::Main, size)
+}
+
+/// Loads the embedded Win32 `.exe` primary icon resource (ID = 1) at `size x size`,
+/// falling back to runtime DIB icon creation if the resource is unavailable.
+/// Returns `(hicon, is_owned)` where `is_owned == true` must be freed via `DestroyIcon`.
+pub unsafe fn load_app_hicon(hinstance: HINSTANCE, size: i32) -> (HICON, bool) {
+    load_module_hicon(hinstance, AppIconKind::Main, size)
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetPropertyStoreForWindow(
+        hwnd: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+const IID_IPROPERTY_STORE: GUID = GUID::from_u128(0x886D_8EEB_8CF2_4446_8D02_CDBA_1DBD_CF99);
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C_2855_9F79_4B39_A8D0_E1D4_2DE1_D5F3),
+    pid: 5,
+};
+const VT_EMPTY_RAW: u16 = 0;
+const VT_LPWSTR_RAW: u16 = 31;
+
+#[allow(dead_code)]
+#[repr(C)]
+struct RawPropVariant {
+    vt: u16,
+    w_reserved1: u16,
+    w_reserved2: u16,
+    w_reserved3: u16,
+    pwsz_val: *const u16,
+    _pad: usize,
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct IPropertyStoreVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+    get_at: unsafe extern "system" fn(*mut c_void, u32, *mut PROPERTYKEY) -> i32,
+    get_value:
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut RawPropVariant) -> i32,
+    set_value:
+        unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *const RawPropVariant) -> i32,
+    commit: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+struct PropertyStoreGuard(*mut c_void);
+
+impl Drop for PropertyStoreGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Releases the COM `IPropertyStore` interface obtained from `SHGetPropertyStoreForWindow`.
+            unsafe {
+                let vtbl = &**(self.0 as *const *const IPropertyStoreVtbl);
+                let _ = (vtbl.release)(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Assigns a distinct per-window `AppUserModelID` (`PKEY_AppUserModel_ID`) via
+/// `SHGetPropertyStoreForWindow` so Windows taskbar separates the window and displays its own icon.
+/// Must be called after `CreateWindowExW` and BEFORE the first `ShowWindow`.
+pub unsafe fn set_window_app_user_model_id(hwnd: HWND, app_id: &str) {
+    if hwnd.0.is_null() || app_id.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut raw_store: *mut c_void = std::ptr::null_mut();
+        let hr = SHGetPropertyStoreForWindow(hwnd.0, &IID_IPROPERTY_STORE, &mut raw_store);
+        if hr < 0 || raw_store.is_null() {
+            return;
+        }
+        let store = PropertyStoreGuard(raw_store);
+        let wide = to_wide(app_id);
+        let propvar = RawPropVariant {
+            vt: VT_LPWSTR_RAW,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            pwsz_val: wide.as_ptr(),
+            _pad: 0,
+        };
+        let vtbl = &**(store.0 as *const *const IPropertyStoreVtbl);
+        if (vtbl.set_value)(store.0, &PKEY_APP_USER_MODEL_ID, &propvar) >= 0 {
+            let _ = (vtbl.commit)(store.0);
+        }
+    }
+}
+
+/// Clears `PKEY_AppUserModel_ID` (`VT_EMPTY`) before window destruction (`WM_DESTROY`),
+/// as required by MSDN for `SHGetPropertyStoreForWindow` to release Shell property memory.
+pub unsafe fn clear_window_app_user_model_id(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut raw_store: *mut c_void = std::ptr::null_mut();
+        let hr = SHGetPropertyStoreForWindow(hwnd.0, &IID_IPROPERTY_STORE, &mut raw_store);
+        if hr < 0 || raw_store.is_null() {
+            return;
+        }
+        let store = PropertyStoreGuard(raw_store);
+        let propvar = RawPropVariant {
+            vt: VT_EMPTY_RAW,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            pwsz_val: std::ptr::null(),
+            _pad: 0,
+        };
+        let vtbl = &**(store.0 as *const *const IPropertyStoreVtbl);
+        if (vtbl.set_value)(store.0, &PKEY_APP_USER_MODEL_ID, &propvar) >= 0 {
+            let _ = (vtbl.commit)(store.0);
+        }
     }
 }
 

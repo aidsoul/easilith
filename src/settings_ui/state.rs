@@ -184,7 +184,7 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         category: ModuleCategory::Graphics,
         name: "Скриншоты",
         subtitle: "Снимки экрана, окон и области без нагрузки в простое",
-        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture",
+        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка",
         actions: &HOTKEYS_GROUP_SCREENSHOTS,
         on_demand: true,
     },
@@ -202,7 +202,7 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         category: ModuleCategory::Graphics,
         name: "Редактор изображений",
         subtitle: "Обрезка, вырезание и перемещение фрагментов, аннотации и зум/пан",
-        keywords: "редактор изображений аннотации обрезка вырезание кисть рисование зум ярлык editor paint crop draw",
+        keywords: "редактор изображений аннотации обрезка вырезание кисть рисование зум ярлык поворот отразить размер editor paint crop draw rotate flip resize",
         actions: &HOTKEYS_GROUP_EDITOR,
         on_demand: true,
     },
@@ -1006,6 +1006,7 @@ impl SharedSettingsCore {
                 self.draft_cfg.screenshots_folder_mode = def.screenshots_folder_mode;
                 self.draft_cfg.screenshots_preview_duration_sec =
                     def.screenshots_preview_duration_sec;
+                self.draft_cfg.screenshots_delay_sec = def.screenshots_delay_sec;
                 self.draft_cfg
                     .reset_hotkeys_for_actions(&HOTKEYS_GROUP_SCREENSHOTS);
             }
@@ -1240,7 +1241,14 @@ impl SharedSettingsCore {
                 } else {
                     "Файл"
                 };
-                format!("{} · {}", fmt, clip)
+                if self.draft_cfg.screenshots_delay_sec > 0 {
+                    format!(
+                        "{} · {} · {} с",
+                        fmt, clip, self.draft_cfg.screenshots_delay_sec
+                    )
+                } else {
+                    format!("{} · {}", fmt, clip)
+                }
             }
             ModuleId::SecondaryTaskbar => {
                 let pct = taskbar_alpha_to_percent(self.draft_cfg.secondary_taskbar_idle_alpha);

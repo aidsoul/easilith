@@ -1,16 +1,17 @@
 use super::history;
 use crate::config::AppConfig;
 use crate::ui_common::{
-    color, create_ui_font, draw_close_x, draw_icon_copy, draw_icon_history, draw_icon_pencil,
-    draw_text_line, pt_in_rect, ui_font_face, unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG,
-    COL_BTN_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER,
-    COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    color, create_ui_font, draw_close_x, draw_icon_copy, draw_icon_history, draw_icon_ocr,
+    draw_icon_pencil, draw_icon_pin, draw_text_line, pt_in_rect, ui_font_face,
+    unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG, COL_BTN_BG, COL_BTN_BORDER,
+    COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER, COL_SUCCESS_TEXT,
+    COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
 };
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
@@ -95,6 +96,8 @@ enum PreviewHover {
     None,
     Close,
     Copy,
+    Pin,
+    Ocr,
     Edit,
     History,
 }
@@ -104,6 +107,7 @@ enum PreviewCloseAction {
     None,
     OpenEditor,
     OpenHistory,
+    PinToScreen,
 }
 
 struct PreviewState {
@@ -115,7 +119,7 @@ struct PreviewState {
     thumb_pixels: Vec<u32>,
     title_label: String,
     subtitle_label: String,
-    copied_feedback: bool,
+    status_feedback: Option<(String, COLORREF)>,
     file_path: PathBuf,
     cfg: AppConfig,
     duration_ms: u32,
@@ -126,6 +130,8 @@ struct PreviewState {
     pressed_target: Option<PreviewHover>,
     close_rect: RECT,
     copy_rect: RECT,
+    pin_rect: RECT,
+    ocr_rect: RECT,
     edit_rect: RECT,
     history_rect: RECT,
     close_action: PreviewCloseAction,
@@ -168,44 +174,35 @@ impl PreviewState {
             bottom: s(5, dpi) + close_sz,
         };
 
-        // Compact action buttons on the bottom bar right side: [Copy] [Edit] [History]
+        // Compact action buttons on the bottom bar right side: [Copy] [Pin] [OCR] [Edit] [History]
         let btn_sz = s(24, dpi);
         let btn_gap = s(4, dpi);
         let bar_h = s(3, dpi).max(2);
         let bottom_bar_h = s(38, dpi);
         let well_bottom = (height - bottom_bar_h).max(s(30, dpi) + 32);
         let btn_top = well_bottom + ((height - bar_h - 1 - well_bottom - btn_sz) / 2).max(s(3, dpi));
-        let right_edge = width - s(10, dpi);
+        let mut right_edge = width - s(10, dpi);
 
-        let history_rect = RECT {
-            left: right_edge - btn_sz,
-            top: btn_top,
-            right: right_edge,
-            bottom: btn_top + btn_sz,
+        let mut push_btn = || {
+            let r = RECT {
+                left: right_edge - btn_sz,
+                top: btn_top,
+                right: right_edge,
+                bottom: btn_top + btn_sz,
+            };
+            right_edge = r.left - btn_gap;
+            r
         };
-        let (edit_rect, copy_rect) = if cfg.enable_image_editor_module {
-            let edit_r = RECT {
-                left: history_rect.left - btn_gap - btn_sz,
-                top: btn_top,
-                right: history_rect.left - btn_gap,
-                bottom: btn_top + btn_sz,
-            };
-            let copy_r = RECT {
-                left: edit_r.left - btn_gap - btn_sz,
-                top: btn_top,
-                right: edit_r.left - btn_gap,
-                bottom: btn_top + btn_sz,
-            };
-            (edit_r, copy_r)
+
+        let history_rect = push_btn();
+        let edit_rect = if cfg.enable_image_editor_module {
+            push_btn()
         } else {
-            let copy_r = RECT {
-                left: history_rect.left - btn_gap - btn_sz,
-                top: btn_top,
-                right: history_rect.left - btn_gap,
-                bottom: btn_top + btn_sz,
-            };
-            (RECT::default(), copy_r)
+            RECT::default()
         };
+        let ocr_rect = push_btn();
+        let pin_rect = push_btn();
+        let copy_rect = push_btn();
 
         let face = ui_font_face();
 
@@ -218,7 +215,7 @@ impl PreviewState {
             thumb_pixels,
             title_label: file_name,
             subtitle_label,
-            copied_feedback: false,
+            status_feedback: None,
             file_path,
             cfg,
             duration_ms,
@@ -229,6 +226,8 @@ impl PreviewState {
             pressed_target: None,
             close_rect,
             copy_rect,
+            pin_rect,
+            ocr_rect,
             edit_rect,
             history_rect,
             close_action: PreviewCloseAction::None,
@@ -243,6 +242,10 @@ impl PreviewState {
             PreviewHover::Close
         } else if pt_in_rect(self.copy_rect, mx, my) {
             PreviewHover::Copy
+        } else if pt_in_rect(self.pin_rect, mx, my) {
+            PreviewHover::Pin
+        } else if pt_in_rect(self.ocr_rect, mx, my) {
+            PreviewHover::Ocr
         } else if self.cfg.enable_image_editor_module && pt_in_rect(self.edit_rect, mx, my) {
             PreviewHover::Edit
         } else if pt_in_rect(self.history_rect, mx, my) {
@@ -344,9 +347,11 @@ impl PreviewState {
             draw_h,
         );
 
-        // Compact action buttons on bottom bar: Copy, (Edit), History
+        // Compact action buttons on bottom bar: Copy, Pin, OCR, (Edit), History
         let action_buttons = [
             (self.copy_rect, PreviewHover::Copy, true),
+            (self.pin_rect, PreviewHover::Pin, true),
+            (self.ocr_rect, PreviewHover::Ocr, true),
             (
                 self.edit_rect,
                 PreviewHover::Edit,
@@ -374,6 +379,8 @@ impl PreviewState {
             let bcy = (btn_rect.top + btn_rect.bottom) as f32 * 0.5;
             match kind {
                 PreviewHover::Copy => draw_icon_copy(&mut self.canvas, bcx, bcy, scale * 0.92, icol),
+                PreviewHover::Pin => draw_icon_pin(&mut self.canvas, bcx, bcy, scale * 0.92, icol),
+                PreviewHover::Ocr => draw_icon_ocr(&mut self.canvas, bcx, bcy, scale * 0.92, icol),
                 PreviewHover::Edit => {
                     draw_icon_pencil(&mut self.canvas, bcx, bcy, scale * 0.92, icol);
                 }
@@ -451,16 +458,20 @@ impl PreviewState {
                     &self.title_label,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-                let (sub_text, sub_col): (&str, windows::Win32::Foundation::COLORREF) =
-                    match (self.hover_target, self.copied_feedback) {
-                        (PreviewHover::Copy | PreviewHover::None, true) => {
-                            ("Скопировано в буфер", COL_SUCCESS_TEXT)
+                let (sub_text, sub_col): (&str, COLORREF) = match self.hover_target {
+                    PreviewHover::Copy => ("Копировать в буфер", COL_TEXT_SECONDARY),
+                    PreviewHover::Pin => ("Закрепить поверх окон", COL_TEXT_SECONDARY),
+                    PreviewHover::Ocr => ("Распознать текст (OCR)", COL_TEXT_SECONDARY),
+                    PreviewHover::Edit => ("Редактировать", COL_TEXT_SECONDARY),
+                    PreviewHover::History => ("История скриншотов", COL_TEXT_SECONDARY),
+                    _ => {
+                        if let Some((ref msg, col)) = self.status_feedback {
+                            (msg.as_str(), col)
+                        } else {
+                            (&self.subtitle_label, COL_TEXT_MUTED)
                         }
-                        (PreviewHover::Copy, false) => ("Копировать в буфер", COL_TEXT_SECONDARY),
-                        (PreviewHover::Edit, _) => ("Редактировать", COL_TEXT_SECONDARY),
-                        (PreviewHover::History, _) => ("История скриншотов", COL_TEXT_SECONDARY),
-                        _ => (&self.subtitle_label, COL_TEXT_MUTED),
-                    };
+                    }
+                };
                 draw_text_line(
                     mem_dc,
                     self.font_sub.0,
@@ -498,8 +509,8 @@ fn run_preview_window(
     monitor_work_rect: RECT,
     dpi: i32,
 ) {
-    let win_w = s(296, dpi);
-    let win_h = s(224, dpi);
+    let win_w = s(336, dpi);
+    let win_h = s(228, dpi);
     let margin = s(16, dpi);
 
     let x = (monitor_work_rect.right - win_w - margin).max(monitor_work_rect.left + margin);
@@ -592,6 +603,12 @@ fn run_preview_window(
         PreviewCloseAction::OpenHistory => {
             drop(boxed);
             super::open_or_spawn_history();
+        }
+        PreviewCloseAction::PinToScreen => {
+            let path = boxed.file_path.clone();
+            drop(boxed);
+            crate::ipc::trim_process_working_set();
+            super::pin::run_pin_from_path(path);
         }
         PreviewCloseAction::None => {}
     }
@@ -694,9 +711,38 @@ unsafe extern "system" fn preview_wnd_proc(
                             PreviewHover::Copy => {
                                 let ok = history::copy_screenshot_file_to_clipboard(&state.file_path);
                                 if ok {
-                                    state.copied_feedback = true;
+                                    state.status_feedback =
+                                        Some(("Скопировано в буфер".into(), COL_SUCCESS_TEXT));
+                                    state.hover_target = PreviewHover::None;
                                     state.elapsed_ms = 0;
                                 }
+                                let _ = InvalidateRect(hwnd, None, false);
+                                false
+                            }
+                            PreviewHover::Pin => {
+                                state.close_action = PreviewCloseAction::PinToScreen;
+                                true
+                            }
+                            PreviewHover::Ocr => {
+                                match super::ocr::recognize_file_to_clipboard(&state.file_path) {
+                                    Ok(0) => {
+                                        state.status_feedback =
+                                            Some(("Текст не найден".into(), COL_WARNING_TEXT));
+                                    }
+                                    Ok(chars) => {
+                                        state.status_feedback = Some((
+                                            format!("Текст скопирован ({})", chars),
+                                            COL_SUCCESS_TEXT,
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        state.status_feedback =
+                                            Some(("OCR недоступен".into(), COL_WARNING_TEXT));
+                                    }
+                                }
+                                crate::ipc::trim_process_working_set();
+                                state.hover_target = PreviewHover::None;
+                                state.elapsed_ms = 0;
                                 let _ = InvalidateRect(hwnd, None, false);
                                 false
                             }

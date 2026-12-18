@@ -14,16 +14,19 @@ use crate::window_filter::{
 };
 use crate::window_ops::{
     find_topmost_valid_window, get_accurate_window_rect, get_shadow_border_margins,
-    is_window_responsive,
+    is_window_responsive, try_get_synced_shadow_margins,
 };
 use crossbeam_channel::Sender;
 use std::cell::RefCell;
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, Ordering},
     Arc, RwLock,
 };
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -44,18 +47,70 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    EnumWindows, GetAncestor, GetClientRect, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SendMessageTimeoutW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, ASFW_ANY,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, OBJID_WINDOW,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    EnumWindows, GetAncestor, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SendMessageTimeoutW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint,
+    ASFW_ANY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART,
+    GA_ROOT, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, OBJID_WINDOW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_SETCURSOR,
+    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
+
+const WS_EX_NOREDIRECTIONBITMAP_FLAG: isize = 0x0020_0000;
+
+#[cfg(windows)]
+#[repr(C)]
+struct RawGuiThreadInfo {
+    cb_size: u32,
+    flags: u32,
+    hwnd_active: *mut c_void,
+    hwnd_focus: *mut c_void,
+    hwnd_capture: *mut c_void,
+    hwnd_menu_owner: *mut c_void,
+    hwnd_move_size: *mut c_void,
+    hwnd_caret: *mut c_void,
+    rc_caret: RECT,
+}
+
+#[cfg(windows)]
+const GUI_INMOVESIZE_FLAG: u32 = 0x0000_0002;
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn GetGUIThreadInfo(id_thread: u32, pgui: *mut RawGuiThreadInfo) -> i32;
+}
+
+/// Returns `Some(true)` if `tid` is confirmed inside a native Win32 modal move/size loop,
+/// `Some(false)` if confirmed NOT in a move/size loop, or `None` if unavailable.
+fn is_thread_in_movesize(tid: u32) -> Option<bool> {
+    if tid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    unsafe {
+        let mut gti = RawGuiThreadInfo {
+            cb_size: size_of::<RawGuiThreadInfo>() as u32,
+            flags: 0,
+            hwnd_active: std::ptr::null_mut(),
+            hwnd_focus: std::ptr::null_mut(),
+            hwnd_capture: std::ptr::null_mut(),
+            hwnd_menu_owner: std::ptr::null_mut(),
+            hwnd_move_size: std::ptr::null_mut(),
+            hwnd_caret: std::ptr::null_mut(),
+            rc_caret: RECT::default(),
+        };
+        if GetGUIThreadInfo(tid, &mut gti) != 0 {
+            return Some((gti.flags & GUI_INMOVESIZE_FLAG) != 0);
+        }
+    }
+    None
+}
 
 const MAX_SNAP_SIBLINGS: usize = 64;
 
@@ -147,6 +202,9 @@ pub fn request_open_action_menu(
 
 #[derive(Debug, Default)]
 pub struct SnapCache {
+    /// All active monitor work areas (always populated for off-screen reachability safety).
+    all_work_rects: Vec<RECT>,
+    /// Monitor work areas eligible for edge snapping (empty when `snap_to_screen == false`).
     work_rects: Vec<RECT>,
     sibling_rects: Vec<RECT>,
 }
@@ -160,11 +218,12 @@ impl SnapCache {
     /// Collects monitor work areas and visible unoccluded sibling window rects once at move/resize
     /// start, using `DWMWA_EXTENDED_FRAME_BOUNDS` so invisible Windows 10/11 shadows never create gaps.
     pub fn collect(target: HWND, include_screen: bool, include_windows: bool) -> Self {
+        let all_work_rects: Vec<RECT> = enumerate_monitors_fast()
+            .into_iter()
+            .map(|m| m.rc_work)
+            .collect();
         let work_rects = if include_screen {
-            enumerate_monitors_fast()
-                .into_iter()
-                .map(|m| m.rc_work)
-                .collect()
+            all_work_rects.clone()
         } else {
             Vec::new()
         };
@@ -187,6 +246,7 @@ impl SnapCache {
         };
 
         Self {
+            all_work_rects,
             work_rects,
             sibling_rects,
         }
@@ -207,8 +267,33 @@ unsafe extern "system" fn collect_sibling_enum_proc(hwnd: HWND, lparam: LPARAM) 
     }
 
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if (ex_style & ((WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize)) != 0 {
+    if (ex_style
+        & ((WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) as isize))
+        != 0
+    {
         return BOOL::from(true);
+    }
+
+    // Skip invisible layered windows (alpha == 0) such as NVIDIA/Discord/Steam overlays that
+    // otherwise cover the entire monitor in Z-order and occlude every real window below them.
+    if (ex_style & (WS_EX_LAYERED.0 as isize)) != 0 {
+        let mut alpha: u8 = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && (flags.0 & LWA_ALPHA.0) != 0
+            && alpha == 0
+        {
+            return BOOL::from(true);
+        }
+    }
+
+    // Skip phantom frameless DirectComposition/XAML background surfaces without caption or border.
+    if (ex_style & WS_EX_NOREDIRECTIONBITMAP_FLAG) != 0 {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let has_frame = (style & ((WS_CAPTION.0 | WS_THICKFRAME.0) as isize)) != 0;
+        if !has_frame {
+            return BOOL::from(true);
+        }
     }
 
     let mut cloaked: u32 = 0;
@@ -227,7 +312,7 @@ unsafe extern "system" fn collect_sibling_enum_proc(hwnd: HWND, lparam: LPARAM) 
     let Ok(vis) = get_accurate_window_rect(hwnd) else {
         return BOOL::from(true);
     };
-    if (vis.right - vis.left) < 40 || (vis.bottom - vis.top) < 40 {
+    if !is_sane_window_rect(vis) || (vis.right - vis.left) < 40 || (vis.bottom - vis.top) < 40 {
         return BOOL::from(true);
     }
 
@@ -441,19 +526,202 @@ fn vis_to_raw_rect(vis: RECT, margins: RECT) -> RECT {
     }
 }
 
+#[inline]
+fn raw_to_vis_rect(raw: RECT, margins: RECT) -> RECT {
+    RECT {
+        left: raw.left + margins.left,
+        top: raw.top + margins.top,
+        right: raw.right - margins.right,
+        bottom: raw.bottom - margins.bottom,
+    }
+}
+
+#[inline]
+fn scale_margins_for_dpi(margins: RECT, old_dpi: u32, new_dpi: u32) -> RECT {
+    let old_d = old_dpi.max(96) as i32;
+    let new_d = new_dpi.max(96) as i32;
+    if old_d == new_d {
+        return margins;
+    }
+    let max_m = ((24 * new_d) / 96).max(24);
+    let scale_side = |v: i32| ((v.max(0) * new_d + old_d / 2) / old_d).clamp(0, max_m);
+    RECT {
+        left: scale_side(margins.left),
+        top: scale_side(margins.top),
+        right: scale_side(margins.right),
+        bottom: scale_side(margins.bottom),
+    }
+}
+
+/// Rejects minimized sentinel rects (`-32000, -32000`), degenerate zero-sized rects,
+/// and runaway coordinates so `SetWindowPos` can never teleport a window off-screen.
+#[inline]
+fn is_sane_window_rect(r: RECT) -> bool {
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    r.left > -16_000
+        && r.top > -16_000
+        && r.right < 32_000
+        && r.bottom < 32_000
+        && (40..=16_384).contains(&w)
+        && (20..=16_384).contains(&h)
+}
+
+/// Ensures that the window's top grab strip remains reachable on at least one monitor's work area.
+/// Leaves normal on-screen and multi-monitor positions completely untouched, intervening ONLY when
+/// a window would otherwise vanish off-screen or above the top monitor boundary.
+fn ensure_rect_reachable_on_monitors(vis: RECT, monitors: &[RECT], dpi: u32) -> RECT {
+    if monitors.is_empty() {
+        return vis;
+    }
+    let w = (vis.right - vis.left).max(1);
+    let h = (vis.bottom - vis.top).max(1);
+    let dpi_i = dpi.max(96) as i32;
+    let min_vis_w = ((48 * dpi_i) / 96).max(32).min(w);
+    let min_vis_h = ((28 * dpi_i) / 96).max(20).min(h);
+    let grab_h = ((44 * dpi_i) / 96).max(28).min(h);
+    let grab_bottom = vis.top.saturating_add(grab_h);
+
+    let is_reachable = monitors.iter().any(|m| {
+        let ov_w = vis.right.min(m.right) - vis.left.max(m.left);
+        let ov_h = grab_bottom.min(m.bottom) - vis.top.max(m.top);
+        ov_w >= min_vis_w && ov_h >= min_vis_h.min(grab_h)
+    });
+    if is_reachable {
+        return vis;
+    }
+
+    let cx = (vis.left as i64 + vis.right as i64) / 2;
+    let cy = (vis.top as i64 + vis.bottom as i64) / 2;
+    let mut best_mon = monitors[0];
+    let mut best_dist = i64::MAX;
+    for &m in monitors {
+        let clamped_x = cx.clamp(m.left as i64, m.right as i64);
+        let clamped_y = cy.clamp(m.top as i64, m.bottom as i64);
+        let dx = cx - clamped_x;
+        let dy = cy - clamped_y;
+        let dist = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        if dist < best_dist {
+            best_dist = dist;
+            best_mon = m;
+        }
+    }
+
+    let min_left = best_mon.left - w + min_vis_w;
+    let max_left = best_mon.right - min_vis_w;
+    let clamped_left = if min_left <= max_left {
+        vis.left.clamp(min_left, max_left)
+    } else {
+        best_mon.left
+    };
+
+    let min_top = best_mon.top;
+    let max_top = (best_mon.bottom - min_vis_h).max(min_top);
+    let clamped_top = vis.top.clamp(min_top, max_top);
+
+    RECT {
+        left: clamped_left,
+        top: clamped_top,
+        right: clamped_left + w,
+        bottom: clamped_top + h,
+    }
+}
+
+/// Classifies a native move/size delta into `Move` vs `Resize` without misclassifying
+/// Aero-Snap un-snap restores or DPI scaling (where opposite edges move simultaneously) as Resize.
+fn detect_move_or_resize_mode(
+    prev_vis: RECT,
+    cur_vis: RECT,
+    existing: Option<SnapOpMode>,
+    started_maximized: bool,
+) -> Option<SnapOpMode> {
+    if started_maximized {
+        return Some(SnapOpMode::Move);
+    }
+
+    let prev_w = prev_vis.right - prev_vis.left;
+    let prev_h = prev_vis.bottom - prev_vis.top;
+    let cur_w = cur_vis.right - cur_vis.left;
+    let cur_h = cur_vis.bottom - cur_vis.top;
+    let size_changed = (cur_w - prev_w).abs() > 1 || (cur_h - prev_h).abs() > 1;
+    let left_changed = (cur_vis.left - prev_vis.left).abs() > 1;
+    let right_changed = (cur_vis.right - prev_vis.right).abs() > 1;
+    let top_changed = (cur_vis.top - prev_vis.top).abs() > 1;
+    let bottom_changed = (cur_vis.bottom - prev_vis.bottom).abs() > 1;
+    let pos_changed = cur_vis.left != prev_vis.left || cur_vis.top != prev_vis.top;
+
+    if !size_changed && !pos_changed {
+        return existing;
+    }
+
+    // A genuine user border/corner resize can never move opposite edges simultaneously.
+    // Simultaneous movement of both left & right (or both top & bottom) indicates a Move
+    // (including Windows Aero-Snap tear-off restore or cross-DPI scaling during drag).
+    let opposite_edges_moved = (left_changed && right_changed) || (top_changed && bottom_changed);
+
+    match existing {
+        Some(SnapOpMode::Move) => Some(SnapOpMode::Move),
+        Some(SnapOpMode::Resize {
+            mut left,
+            mut top,
+            mut right,
+            mut bottom,
+        }) => {
+            if opposite_edges_moved {
+                return Some(SnapOpMode::Move);
+            }
+            if size_changed {
+                if left_changed && !right_changed && !right {
+                    left = true;
+                }
+                if right_changed && !left_changed && !left {
+                    right = true;
+                }
+                if top_changed && !bottom_changed && !bottom {
+                    top = true;
+                }
+                if bottom_changed && !top_changed && !top {
+                    bottom = true;
+                }
+            }
+            Some(SnapOpMode::Resize {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        }
+        None => {
+            if !size_changed || opposite_edges_moved {
+                Some(SnapOpMode::Move)
+            } else {
+                Some(SnapOpMode::Resize {
+                    left: left_changed && !right_changed,
+                    top: top_changed && !bottom_changed,
+                    right: right_changed && !left_changed,
+                    bottom: bottom_changed && !top_changed,
+                })
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Stage 1: Native Move/Size AutoSnap Controller (on Unified WinEventDispatcher)
 // ============================================================================
 
 struct ActiveMoveSizeSession {
     hwnd: HWND,
+    owner_tid: u32,
     cache: SnapCache,
+    start_vis: RECT,
     prev_vis: RECT,
     last_applied_raw: RECT,
     last_hmon: Option<HMONITOR>,
     dpi: u32,
     margins: RECT,
     detected_mode: Option<SnapOpMode>,
+    started_maximized: bool,
     is_applying: bool,
 }
 
@@ -503,15 +771,18 @@ unsafe fn handle_snap_win_event(event: u32, hwnd: HWND, id_object: i32, id_child
             if !is_auto_snap_enabled()
                 || !is_valid_target_window(hwnd)
                 || IsIconic(hwnd).as_bool()
-                || IsZoomed(hwnd).as_bool()
             {
                 return;
             }
-            let Ok(vis) = get_accurate_window_rect(hwnd) else {
+            let mut raw = RECT::default();
+            if GetWindowRect(hwnd, &mut raw).is_err() || !is_sane_window_rect(raw) {
                 return;
-            };
-            let margins = get_shadow_border_margins(hwnd).unwrap_or_default();
+            }
+            let started_maximized = IsZoomed(hwnd).as_bool();
             let dpi = get_window_dpi(hwnd).max(96);
+            let margins = try_get_synced_shadow_margins(hwnd, dpi)
+                .unwrap_or_else(|| get_shadow_border_margins(hwnd).unwrap_or_default());
+            let vis = raw_to_vis_rect(raw, margins);
             let hmon = hmonitor_for_window(hwnd);
             let cache = SnapCache::collect(
                 hwnd,
@@ -523,13 +794,20 @@ unsafe fn handle_snap_win_event(event: u32, hwnd: HWND, id_object: i32, id_child
             NATIVE_SNAP_SESSION.with(|cell| {
                 *cell.borrow_mut() = Some(ActiveMoveSizeSession {
                     hwnd,
+                    owner_tid: tid,
                     cache,
+                    start_vis: vis,
                     prev_vis: vis,
                     last_applied_raw: RECT::default(),
                     last_hmon: hmon,
                     dpi,
                     margins,
-                    detected_mode: None,
+                    detected_mode: if started_maximized {
+                        Some(SnapOpMode::Move)
+                    } else {
+                        None
+                    },
+                    started_maximized,
                     is_applying: false,
                 });
             });
@@ -539,7 +817,9 @@ unsafe fn handle_snap_win_event(event: u32, hwnd: HWND, id_object: i32, id_child
             if !is_auto_snap_enabled() {
                 return;
             }
-            let mut apply_raw: Option<RECT> = None;
+            let mut apply_op: Option<(RECT, bool)> = None;
+            let mut stale_session = false;
+
             NATIVE_SNAP_SESSION.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let Some(sess) = guard.as_mut() else {
@@ -548,128 +828,139 @@ unsafe fn handle_snap_win_event(event: u32, hwnd: HWND, id_object: i32, id_child
                 if sess.hwnd != hwnd || sess.is_applying {
                     return;
                 }
+                if !IsWindow(hwnd).as_bool() {
+                    stale_session = true;
+                    return;
+                }
+                // Guard against missed EVENT_SYSTEM_MOVESIZEEND: if the target thread is confirmed
+                // no longer inside a modal move/size loop, abort and disarm cleanly.
+                if is_thread_in_movesize(sess.owner_tid) == Some(false) {
+                    stale_session = true;
+                    return;
+                }
                 if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
                     return;
                 }
+
                 let mut cur_raw = RECT::default();
-                if GetWindowRect(hwnd, &mut cur_raw).is_err() {
+                if GetWindowRect(hwnd, &mut cur_raw).is_err() || !is_sane_window_rect(cur_raw) {
                     return;
                 }
                 if cur_raw == sess.last_applied_raw {
                     return;
                 }
-                let Ok(cur_vis) = get_accurate_window_rect(hwnd) else {
-                    return;
-                };
 
-                // Dynamically refresh DPI and DWM shadow margins when crossing heterogeneous monitors.
-                // When Windows scales a dragged window via WM_DPICHANGED, skip snapping that single
-                // transition frame so the DPI size change is never misclassified as a 4-edge Resize.
+                // When tearing a maximized window off its titlebar, Windows transitions from
+                // IsZoomed == true to restored right after MOVESIZESTART. Capture the restored
+                // geometry and margins cleanly on that transition frame and lock mode to Move.
+                if sess.started_maximized {
+                    sess.started_maximized = false;
+                    let new_dpi = get_window_dpi(hwnd).max(96);
+                    sess.margins = try_get_synced_shadow_margins(hwnd, new_dpi).unwrap_or_else(|| {
+                        let mut m = scale_margins_for_dpi(sess.margins, sess.dpi, new_dpi);
+                        m.top = 0;
+                        m
+                    });
+                    sess.dpi = new_dpi;
+                    sess.last_hmon = hmonitor_for_window(hwnd);
+                    let cur_vis = raw_to_vis_rect(cur_raw, sess.margins);
+                    sess.start_vis = cur_vis;
+                    sess.prev_vis = cur_vis;
+                    sess.detected_mode = Some(SnapOpMode::Move);
+                    return;
+                }
+
+                // Dynamically refresh DPI and shadow margins when crossing heterogeneous monitors
+                // without ever reading lagging DWM rects as shadow borders.
                 let cur_hmon = hmonitor_for_window(hwnd);
                 if cur_hmon != sess.last_hmon {
                     sess.last_hmon = cur_hmon;
                     let new_dpi = get_window_dpi(hwnd).max(96);
-                    sess.margins = get_shadow_border_margins(hwnd).unwrap_or(sess.margins);
                     if new_dpi != sess.dpi {
+                        sess.margins = try_get_synced_shadow_margins(hwnd, new_dpi)
+                            .unwrap_or_else(|| scale_margins_for_dpi(sess.margins, sess.dpi, new_dpi));
                         sess.dpi = new_dpi;
-                        sess.prev_vis = cur_vis;
+                        sess.prev_vis = raw_to_vis_rect(cur_raw, sess.margins);
                         return;
                     }
                 }
 
-                let prev_w = sess.prev_vis.right - sess.prev_vis.left;
-                let prev_h = sess.prev_vis.bottom - sess.prev_vis.top;
-                let cur_w = cur_vis.right - cur_vis.left;
-                let cur_h = cur_vis.bottom - cur_vis.top;
-                let size_changed = (cur_w - prev_w).abs() > 1 || (cur_h - prev_h).abs() > 1;
-                let pos_changed =
-                    cur_vis.left != sess.prev_vis.left || cur_vis.top != sess.prev_vis.top;
-
-                if !size_changed && !pos_changed {
+                // Compute instantaneous visible bounds directly from synchronous GetWindowRect
+                // + validated shadow margins (zero DWM frame lag).
+                let cur_vis = raw_to_vis_rect(cur_raw, sess.margins);
+                let Some(mode) = detect_move_or_resize_mode(
+                    sess.prev_vis,
+                    cur_vis,
+                    sess.detected_mode,
+                    sess.started_maximized,
+                ) else {
                     return;
-                }
-
-                let mode = match sess.detected_mode {
-                    Some(SnapOpMode::Move) => SnapOpMode::Move,
-                    Some(SnapOpMode::Resize {
-                        mut left,
-                        mut top,
-                        mut right,
-                        mut bottom,
-                    }) => {
-                        if size_changed {
-                            if cur_vis.left != sess.prev_vis.left
-                                && cur_vis.right == sess.prev_vis.right
-                            {
-                                left = true;
-                            }
-                            if cur_vis.right != sess.prev_vis.right
-                                && cur_vis.left == sess.prev_vis.left
-                            {
-                                right = true;
-                            }
-                            if cur_vis.top != sess.prev_vis.top
-                                && cur_vis.bottom == sess.prev_vis.bottom
-                            {
-                                top = true;
-                            }
-                            if cur_vis.bottom != sess.prev_vis.bottom
-                                && cur_vis.top == sess.prev_vis.top
-                            {
-                                bottom = true;
-                            }
-                        }
-                        let updated = SnapOpMode::Resize {
-                            left,
-                            top,
-                            right,
-                            bottom,
-                        };
-                        sess.detected_mode = Some(updated);
-                        updated
-                    }
-                    None => {
-                        let initial = if !size_changed {
-                            SnapOpMode::Move
-                        } else {
-                            SnapOpMode::Resize {
-                                left: cur_vis.left != sess.prev_vis.left,
-                                top: cur_vis.top != sess.prev_vis.top,
-                                right: cur_vis.right != sess.prev_vis.right,
-                                bottom: cur_vis.bottom != sess.prev_vis.bottom,
-                            }
-                        };
-                        sess.detected_mode = Some(initial);
-                        initial
-                    }
                 };
-
+                sess.detected_mode = Some(mode);
                 sess.prev_vis = cur_vis;
 
                 if let Some(snapped_vis) = compute_snapped_rect(&sess.cache, cur_vis, mode, sess.dpi)
                 {
-                    let target_raw = vis_to_raw_rect(snapped_vis, sess.margins);
-                    if target_raw != cur_raw {
+                    let safe_vis = ensure_rect_reachable_on_monitors(
+                        snapped_vis,
+                        &sess.cache.all_work_rects,
+                        sess.dpi,
+                    );
+                    let target_raw = vis_to_raw_rect(safe_vis, sess.margins);
+                    let is_move = mode == SnapOpMode::Move;
+                    let needs_apply = if is_move {
+                        target_raw.left != cur_raw.left || target_raw.top != cur_raw.top
+                    } else {
+                        target_raw != cur_raw
+                    };
+                    if needs_apply {
                         sess.last_applied_raw = target_raw;
-                        sess.prev_vis = snapped_vis;
+                        sess.prev_vis = safe_vis;
                         sess.is_applying = true;
-                        apply_raw = Some(target_raw);
+                        apply_op = Some((target_raw, is_move));
                     }
                 }
             });
 
-            if let Some(raw) = apply_raw {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND::default(),
-                    raw.left,
-                    raw.top,
-                    (raw.right - raw.left).max(64),
-                    (raw.bottom - raw.top).max(32),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+            if stale_session {
+                window_filter::disarm_snap_location_hook();
+                NATIVE_SNAP_SESSION.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                return;
+            }
+
+            if let Some((raw, is_move)) = apply_op {
+                if is_move {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        raw.left,
+                        raw.top,
+                        0,
+                        0,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        raw.left,
+                        raw.top,
+                        (raw.right - raw.left).max(64),
+                        (raw.bottom - raw.top).max(32),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                let mut after_raw = RECT::default();
+                let got_after = GetWindowRect(hwnd, &mut after_raw).is_ok()
+                    && is_sane_window_rect(after_raw);
                 NATIVE_SNAP_SESSION.with(|cell| {
                     if let Some(sess) = cell.borrow_mut().as_mut() {
+                        if got_after {
+                            sess.last_applied_raw = after_raw;
+                            sess.prev_vis = raw_to_vis_rect(after_raw, sess.margins);
+                        }
                         sess.is_applying = false;
                     }
                 });
@@ -685,27 +976,61 @@ unsafe fn handle_snap_win_event(event: u32, hwnd: HWND, id_object: i32, id_child
                     && !IsIconic(hwnd).as_bool()
                     && !IsZoomed(hwnd).as_bool()
                 {
-                    if let Some(mode) = sess.detected_mode {
-                        if let Ok(cur_vis) = get_accurate_window_rect(hwnd) {
-                            let cur_hmon = hmonitor_for_window(hwnd);
-                            if cur_hmon != sess.last_hmon {
-                                sess.dpi = get_window_dpi(hwnd).max(96);
-                                sess.margins =
-                                    get_shadow_border_margins(hwnd).unwrap_or(sess.margins);
+                    let mut cur_raw = RECT::default();
+                    if GetWindowRect(hwnd, &mut cur_raw).is_ok() && is_sane_window_rect(cur_raw) {
+                        let cur_hmon = hmonitor_for_window(hwnd);
+                        if cur_hmon != sess.last_hmon {
+                            let new_dpi = get_window_dpi(hwnd).max(96);
+                            if new_dpi != sess.dpi {
+                                sess.margins = try_get_synced_shadow_margins(hwnd, new_dpi)
+                                    .unwrap_or_else(|| {
+                                        scale_margins_for_dpi(sess.margins, sess.dpi, new_dpi)
+                                    });
+                                sess.dpi = new_dpi;
                             }
+                        }
+                        let cur_vis = raw_to_vis_rect(cur_raw, sess.margins);
+                        let mode = sess.detected_mode.or_else(|| {
+                            detect_move_or_resize_mode(
+                                sess.start_vis,
+                                cur_vis,
+                                None,
+                                sess.started_maximized,
+                            )
+                        });
+                        if let Some(mode) = mode {
                             if let Some(snapped_vis) =
                                 compute_snapped_rect(&sess.cache, cur_vis, mode, sess.dpi)
                             {
-                                let raw = vis_to_raw_rect(snapped_vis, sess.margins);
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    HWND::default(),
-                                    raw.left,
-                                    raw.top,
-                                    (raw.right - raw.left).max(64),
-                                    (raw.bottom - raw.top).max(32),
-                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                let safe_vis = ensure_rect_reachable_on_monitors(
+                                    snapped_vis,
+                                    &sess.cache.all_work_rects,
+                                    sess.dpi,
                                 );
+                                let raw = vis_to_raw_rect(safe_vis, sess.margins);
+                                if mode == SnapOpMode::Move {
+                                    if raw.left != cur_raw.left || raw.top != cur_raw.top {
+                                        let _ = SetWindowPos(
+                                            hwnd,
+                                            HWND::default(),
+                                            raw.left,
+                                            raw.top,
+                                            0,
+                                            0,
+                                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                                        );
+                                    }
+                                } else if raw != cur_raw {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        HWND::default(),
+                                        raw.left,
+                                        raw.top,
+                                        (raw.right - raw.left).max(64),
+                                        (raw.bottom - raw.top).max(32),
+                                        SWP_NOZORDER | SWP_NOACTIVATE,
+                                    );
+                                }
                             }
                         }
                     }
@@ -739,11 +1064,16 @@ pub struct DragResizeSession {
     start_cursor_y: i32,
     start_vis: RECT,
     orig_vis: RECT,
+    last_applied_raw: RECT,
+    rel_anchor_x: f64,
+    rel_anchor_y: f64,
     was_maximized: bool,
     last_hmon: Option<HMONITOR>,
     dpi: u32,
     margins: RECT,
+    all_work_rects: Vec<RECT>,
     cache: Option<SnapCache>,
+    slow_window: bool,
 }
 
 impl DragResizeSession {
@@ -766,10 +1096,36 @@ impl DragResizeSession {
                 return None;
             }
 
-            let mut vis = get_accurate_window_rect(hwnd).ok()?;
-            let mut orig_vis = vis;
+            let mut init_raw = RECT::default();
+            if GetWindowRect(hwnd, &mut init_raw).is_err() || !is_sane_window_rect(init_raw) {
+                return None;
+            }
+
             let was_maximized = IsZoomed(hwnd).as_bool();
             let mut dpi = get_window_dpi(hwnd).max(96);
+            let mut margins = try_get_synced_shadow_margins(hwnd, dpi)
+                .unwrap_or_else(|| get_shadow_border_margins(hwnd).unwrap_or_default());
+            let mut vis = raw_to_vis_rect(init_raw, margins);
+            let mut orig_vis = vis;
+
+            let cache = if is_auto_snap_enabled() {
+                Some(SnapCache::collect(
+                    hwnd,
+                    SNAP_TO_SCREEN.load(Ordering::Relaxed),
+                    SNAP_TO_WINDOWS.load(Ordering::Relaxed),
+                ))
+            } else {
+                None
+            };
+            let all_work_rects = cache
+                .as_ref()
+                .map(|c| c.all_work_rects.clone())
+                .unwrap_or_else(|| {
+                    enumerate_monitors_fast()
+                        .into_iter()
+                        .map(|m| m.rc_work)
+                        .collect()
+                });
 
             let kind = match action {
                 SnapMouseAction::DragWindow => {
@@ -789,7 +1145,19 @@ impl DragResizeSession {
                             80,
                             Some(&mut sync_res),
                         );
-                        if let Ok(restored_vis) = get_accurate_window_rect(hwnd) {
+                        let mut restored_raw = RECT::default();
+                        if GetWindowRect(hwnd, &mut restored_raw).is_ok()
+                            && is_sane_window_rect(restored_raw)
+                        {
+                            let restored_dpi = get_window_dpi(hwnd).max(96);
+                            margins = try_get_synced_shadow_margins(hwnd, restored_dpi)
+                                .unwrap_or_else(|| {
+                                    let mut m = scale_margins_for_dpi(margins, dpi, restored_dpi);
+                                    m.top = 0;
+                                    m
+                                });
+                            dpi = restored_dpi;
+                            let restored_vis = raw_to_vis_rect(restored_raw, margins);
                             orig_vis = restored_vis;
                             let rw = (restored_vis.right - restored_vis.left).max(120);
                             let rh = (restored_vis.bottom - restored_vis.top).max(64);
@@ -802,23 +1170,25 @@ impl DragResizeSession {
                             let new_left = start_x - ((rw as f64) * rel_x).round() as i32;
                             let new_top =
                                 (start_y - ((rh as f64) * rel_y).round() as i32).max(mon_top);
-                            vis = RECT {
-                                left: new_left,
-                                top: new_top,
-                                right: new_left + rw,
-                                bottom: new_top + rh,
-                            };
-                            dpi = get_window_dpi(hwnd).max(96);
-                            let margins = get_shadow_border_margins(hwnd).unwrap_or_default();
+                            vis = ensure_rect_reachable_on_monitors(
+                                RECT {
+                                    left: new_left,
+                                    top: new_top,
+                                    right: new_left + rw,
+                                    bottom: new_top + rh,
+                                },
+                                &all_work_rects,
+                                dpi,
+                            );
                             let raw = vis_to_raw_rect(vis, margins);
                             let _ = SetWindowPos(
                                 hwnd,
                                 HWND::default(),
                                 raw.left,
                                 raw.top,
-                                raw.right - raw.left,
-                                raw.bottom - raw.top,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
+                                0,
+                                0,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
                             );
                         }
                     }
@@ -857,17 +1227,12 @@ impl DragResizeSession {
                 _ => return None,
             };
 
-            let margins = get_shadow_border_margins(hwnd).unwrap_or_default();
+            let vis_w = (vis.right - vis.left).max(1);
+            let vis_h = (vis.bottom - vis.top).max(1);
+            let rel_anchor_x = ((start_x - vis.left) as f64 / vis_w as f64).clamp(0.05, 0.95);
+            let rel_anchor_y = ((start_y - vis.top) as f64 / vis_h as f64).clamp(0.05, 0.95);
             let last_hmon = hmonitor_for_window(hwnd);
-            let cache = if is_auto_snap_enabled() {
-                Some(SnapCache::collect(
-                    hwnd,
-                    SNAP_TO_SCREEN.load(Ordering::Relaxed),
-                    SNAP_TO_WINDOWS.load(Ordering::Relaxed),
-                ))
-            } else {
-                None
-            };
+            let last_applied_raw = vis_to_raw_rect(vis, margins);
 
             Some(Self {
                 hwnd,
@@ -876,36 +1241,78 @@ impl DragResizeSession {
                 start_cursor_y: start_y,
                 start_vis: vis,
                 orig_vis,
+                last_applied_raw,
+                rel_anchor_x,
+                rel_anchor_y,
                 was_maximized,
                 last_hmon,
                 dpi,
                 margins,
+                all_work_rects,
                 cache,
+                slow_window: false,
             })
         }
     }
 
     /// Applies the latest coalesced cursor coordinates to the dragged/resized window.
-    /// Returns `false` if the target window no longer exists and the session should end.
+    /// Uses synchronous `SetWindowPos` (with `SWP_NOSIZE` for drags) so high-polling mice never
+    /// flood the target window's async message queue and cause rubber-band lag.
+    /// Returns `false` if the target window no longer exists or became unresponsive.
     pub fn update(&mut self, cur_x: i32, cur_y: i32) -> bool {
-        // SAFETY: Validates target HWND and positions it asynchronously using cached shadow margins.
+        // SAFETY: Validates target HWND and positions it synchronously using validated shadow margins.
         unsafe {
             if !IsWindow(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
                 hooks::clear_snap_drag_state();
                 return false;
             }
+            if self.slow_window && !is_window_responsive(self.hwnd) {
+                hooks::clear_snap_drag_state();
+                return false;
+            }
+
+            let mut cur_raw = RECT::default();
+            if GetWindowRect(self.hwnd, &mut cur_raw).is_err() || !is_sane_window_rect(cur_raw) {
+                return true;
+            }
 
             let cur_hmon = hmonitor_for_window(self.hwnd);
             if cur_hmon != self.last_hmon {
                 self.last_hmon = cur_hmon;
-                self.dpi = get_window_dpi(self.hwnd).max(96);
-                self.margins = get_shadow_border_margins(self.hwnd).unwrap_or(self.margins);
+                let new_dpi = get_window_dpi(self.hwnd).max(96);
+                if new_dpi != self.dpi {
+                    self.margins = try_get_synced_shadow_margins(self.hwnd, new_dpi)
+                        .unwrap_or_else(|| scale_margins_for_dpi(self.margins, self.dpi, new_dpi));
+                    self.dpi = new_dpi;
+                }
+            }
+
+            // During Drag, if Windows rescaled the window across DPI boundaries via WM_DPICHANGED,
+            // re-anchor `start_vis` smoothly around the cursor so the window never jumps or fights DPI.
+            if matches!(self.kind, DragResizeKind::Drag) {
+                let actual_vis = raw_to_vis_rect(cur_raw, self.margins);
+                let actual_w = (actual_vis.right - actual_vis.left).max(40);
+                let actual_h = (actual_vis.bottom - actual_vis.top).max(24);
+                let start_w = self.start_vis.right - self.start_vis.left;
+                let start_h = self.start_vis.bottom - self.start_vis.top;
+                if (actual_w - start_w).abs() > 2 || (actual_h - start_h).abs() > 2 {
+                    let new_left = cur_x - ((actual_w as f64) * self.rel_anchor_x).round() as i32;
+                    let new_top = cur_y - ((actual_h as f64) * self.rel_anchor_y).round() as i32;
+                    self.start_vis = RECT {
+                        left: new_left,
+                        top: new_top,
+                        right: new_left + actual_w,
+                        bottom: new_top + actual_h,
+                    };
+                    self.start_cursor_x = cur_x;
+                    self.start_cursor_y = cur_y;
+                }
             }
 
             let dx = cur_x - self.start_cursor_x;
             let dy = cur_y - self.start_cursor_y;
 
-            let (mut target_vis, snap_mode) = match self.kind {
+            let (mut target_vis, snap_mode, is_drag) = match self.kind {
                 DragResizeKind::Drag => (
                     RECT {
                         left: self.start_vis.left + dx,
@@ -914,6 +1321,7 @@ impl DragResizeSession {
                         bottom: self.start_vis.bottom + dy,
                     },
                     SnapOpMode::Move,
+                    true,
                 ),
                 DragResizeKind::Resize {
                     left,
@@ -944,6 +1352,7 @@ impl DragResizeSession {
                             right,
                             bottom,
                         },
+                        false,
                     )
                 }
             };
@@ -957,16 +1366,43 @@ impl DragResizeSession {
                 }
             }
 
+            target_vis =
+                ensure_rect_reachable_on_monitors(target_vis, &self.all_work_rects, self.dpi);
+
             let raw = vis_to_raw_rect(target_vis, self.margins);
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND::default(),
-                raw.left,
-                raw.top,
-                (raw.right - raw.left).max(64),
-                (raw.bottom - raw.top).max(32),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
+            let unchanged = if is_drag {
+                raw.left == self.last_applied_raw.left && raw.top == self.last_applied_raw.top
+            } else {
+                raw == self.last_applied_raw
+            };
+            if unchanged {
+                return true;
+            }
+
+            let t0 = Instant::now();
+            if is_drag {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    raw.left,
+                    raw.top,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                );
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    raw.left,
+                    raw.top,
+                    (raw.right - raw.left).max(64),
+                    (raw.bottom - raw.top).max(32),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            self.slow_window = t0.elapsed() > Duration::from_millis(120);
+            self.last_applied_raw = raw;
             true
         }
     }
@@ -979,13 +1415,10 @@ impl DragResizeSession {
             if !IsWindow(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
                 return;
             }
-            let margins = get_shadow_border_margins(self.hwnd).unwrap_or(self.margins);
-            let raw = vis_to_raw_rect(self.orig_vis, margins);
-            let swp_flags = if self.was_maximized {
-                SWP_NOZORDER | SWP_NOACTIVATE
-            } else {
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-            };
+            let safe_orig =
+                ensure_rect_reachable_on_monitors(self.orig_vis, &self.all_work_rects, self.dpi);
+            let margins = try_get_synced_shadow_margins(self.hwnd, self.dpi).unwrap_or(self.margins);
+            let raw = vis_to_raw_rect(safe_orig, margins);
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND::default(),
@@ -993,7 +1426,7 @@ impl DragResizeSession {
                 raw.top,
                 (raw.right - raw.left).max(64),
                 (raw.bottom - raw.top).max(32),
-                swp_flags,
+                SWP_NOZORDER | SWP_NOACTIVATE,
             );
             if self.was_maximized {
                 let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
@@ -1700,4 +2133,94 @@ unsafe fn paint_snap_menu(hwnd: HWND, screen_dc: HDC, state: &mut SnapMenuState)
     let _ = SelectObject(mem_dc, old_bmp);
     let _ = DeleteObject(mem_bmp);
     let _ = DeleteDC(mem_dc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window_ops::compute_validated_shadow_margins;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn shadow_margins_accept_synced_and_reject_dwm_lag() {
+        // Standard stationary Win11 window at 96 DPI (7px left/right/bottom, 0px top)
+        let raw = rect(100, 100, 914, 707);
+        let vis = rect(107, 100, 907, 700);
+        let m = compute_validated_shadow_margins(raw, vis, 96).expect("synced margins");
+        assert_eq!(m, rect(7, 0, 7, 7));
+
+        // Window moved right by 400px while DWMWA_EXTENDED_FRAME_BOUNDS lags behind
+        let moved_raw = rect(500, 100, 1314, 707);
+        assert!(compute_validated_shadow_margins(moved_raw, vis, 96).is_none());
+
+        // Small horizontal DWM lag (6px) caught by symmetry guard
+        let small_lag_raw = rect(106, 100, 920, 707);
+        assert!(compute_validated_shadow_margins(small_lag_raw, vis, 96).is_none());
+    }
+
+    #[test]
+    fn mode_detection_treats_aero_unsnap_and_maximized_tearoff_as_move() {
+        let half_screen = rect(0, 0, 960, 1040);
+        let restored_dragged = rect(180, 48, 980, 648);
+        assert_eq!(
+            detect_move_or_resize_mode(half_screen, restored_dragged, None, false),
+            Some(SnapOpMode::Move)
+        );
+        assert_eq!(
+            detect_move_or_resize_mode(half_screen, restored_dragged, None, true),
+            Some(SnapOpMode::Move)
+        );
+
+        // Pure right-edge resize
+        let start = rect(100, 100, 900, 700);
+        let resized = rect(100, 100, 960, 700);
+        assert_eq!(
+            detect_move_or_resize_mode(start, resized, None, false),
+            Some(SnapOpMode::Resize {
+                left: false,
+                top: false,
+                right: true,
+                bottom: false,
+            })
+        );
+    }
+
+    #[test]
+    fn offscreen_reachability_clamps_lost_windows_without_affecting_normal_positions() {
+        let monitors = [rect(0, 0, 1920, 1040), rect(1920, 0, 3840, 1040)];
+
+        // Normal window partially straddling two monitors is left untouched
+        let straddle = rect(1600, 120, 2400, 720);
+        assert_eq!(
+            ensure_rect_reachable_on_monitors(straddle, &monitors, 96),
+            straddle
+        );
+
+        // Window launched far off-screen to the left is clamped back to remain grabbable
+        let lost_left = rect(-3000, 100, -2200, 700);
+        let clamped_left = ensure_rect_reachable_on_monitors(lost_left, &monitors, 96);
+        assert!(clamped_left.right >= 48);
+        assert_eq!(clamped_left.right - clamped_left.left, 800);
+
+        // Window whose titlebar disappeared above top edge is clamped to monitor top
+        let lost_top = rect(200, -400, 1000, 200);
+        let clamped_top = ensure_rect_reachable_on_monitors(lost_top, &monitors, 96);
+        assert_eq!(clamped_top.top, 0);
+        assert_eq!(clamped_top.bottom - clamped_top.top, 600);
+    }
+
+    #[test]
+    fn scale_margins_preserves_dpi_ratios() {
+        let m96 = rect(7, 0, 7, 7);
+        let m144 = scale_margins_for_dpi(m96, 96, 144);
+        assert_eq!(m144, rect(11, 0, 11, 11));
+    }
 }

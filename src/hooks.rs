@@ -62,7 +62,7 @@ pub enum HookEvent {
     RestoreHiddenWindows,
     SnapMouseDown { action: u8, x: i32, y: i32 },
     SnapDragUpdate,
-    SnapDragEnd,
+    SnapDragEnd { final_pos: Option<(i32, i32)> },
     SnapDragCancel,
     SnapActionOnWindow { action: u8, hwnd_raw: isize },
     QuitRequested,
@@ -83,6 +83,8 @@ static SWALLOWED_HOTKEY_VK: AtomicU16 = AtomicU16::new(0);
 static LAST_HOTKEY_TIME_MS: AtomicU32 = AtomicU32::new(0);
 /// Lock-free packed `(modifiers << 16) | vk` slot for each `CommandAction::ALL` index.
 static HOTKEY_TABLE: [AtomicU32; CommandAction::ALL.len()] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
@@ -184,7 +186,7 @@ pub fn abort_snap_drag() {
     SNAP_DRAG_DEADLINE_MS.store(0, Ordering::Relaxed);
     if was_active {
         if let Some(tx) = HOOK_EVENT_SENDER.get() {
-            let _ = tx.try_send(HookEvent::SnapDragEnd);
+            let _ = tx.try_send(HookEvent::SnapDragEnd { final_pos: None });
         }
     }
 }
@@ -623,22 +625,29 @@ unsafe extern "system" fn low_level_mouse_proc(
                 SNAP_DRAG_DEADLINE_MS
                     .store(hook_now_ms() + SNAP_DRAG_IDLE_TIMEOUT_MS, Ordering::Relaxed);
                 if !SNAP_DRAG_DIRTY.swap(true, Ordering::AcqRel) {
-                    if let Some(tx) = HOOK_EVENT_SENDER.get() {
-                        let _ = tx.try_send(HookEvent::SnapDragUpdate);
+                    let sent = HOOK_EVENT_SENDER
+                        .get()
+                        .map(|tx| tx.try_send(HookEvent::SnapDragUpdate).is_ok())
+                        .unwrap_or(false);
+                    if !sent {
+                        SNAP_DRAG_DIRTY.store(false, Ordering::Release);
                     }
                 }
                 crate::secondary_taskbar::on_mouse_hook_event(msg, mouse_info.pt.x, mouse_info.pt.y);
                 return CallNextHookEx(HHOOK::default(), ncode, wparam, lparam);
             } else if up_msg != 0 && msg == up_msg {
+                let end_pos = (mouse_info.pt.x, mouse_info.pt.y);
                 clear_snap_drag_state();
                 if let Some(tx) = HOOK_EVENT_SENDER.get() {
-                    let _ = tx.try_send(HookEvent::SnapDragEnd);
+                    let _ = tx.try_send(HookEvent::SnapDragEnd {
+                        final_pos: Some(end_pos),
+                    });
                 }
                 return LRESULT(1);
             } else if hook_now_ms() > SNAP_DRAG_DEADLINE_MS.load(Ordering::Relaxed) {
                 clear_snap_drag_state();
                 if let Some(tx) = HOOK_EVENT_SENDER.get() {
-                    let _ = tx.try_send(HookEvent::SnapDragEnd);
+                    let _ = tx.try_send(HookEvent::SnapDragEnd { final_pos: None });
                 }
             }
         }
@@ -697,6 +706,7 @@ unsafe extern "system" fn low_level_mouse_proc(
 
         // WindowSnap modifier + mouse button interception (O(1) skip on WM_MOUSEMOVE / wheel).
         if SNAP_MODULE_ENABLED.load(Ordering::Acquire)
+            && !SNAP_DRAG_ACTIVE.load(Ordering::Acquire)
             && CAPTURE_MODE.load(Ordering::Acquire) == CAPTURE_MODE_NONE
             && !alt_tab::is_custom_overlay_active()
             && !alt_tab::is_session_armed()

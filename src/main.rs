@@ -144,6 +144,30 @@ fn parse_launch_mode() -> LaunchMode {
                     ));
                     continue;
                 }
+                if s.eq_ignore_ascii_case("--shot-pin") {
+                    let path = match args.next() {
+                        Some(v) if v.to_str().is_some_and(|t| t.eq_ignore_ascii_case("--log")) => {
+                            log_enabled = true;
+                            None
+                        }
+                        Some(v)
+                            if !v.is_empty()
+                                && !v.to_str().is_some_and(|t| t.starts_with('-')) =>
+                        {
+                            Some(std::path::PathBuf::from(v))
+                        }
+                        _ => None,
+                    };
+                    mode = Some(LaunchMode::Shot(match path {
+                        Some(path) => screenshots::ShotCommand::PinFile { path },
+                        None => screenshots::ShotCommand::CapturePin,
+                    }));
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--shot-ocr") {
+                    mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureOcr));
+                    continue;
+                }
                 if s.eq_ignore_ascii_case("--editor") {
                     let path = args
                         .next()
@@ -407,10 +431,22 @@ fn main() -> windows::core::Result<()> {
     //   D3D11/DXGI/WinRT/GPU driver DLLs and GDI+ never stay loaded in the background daemon.
     // - `Easilith.exe`: Ultra-lightweight pure Win32 background daemon (target 3–6 MB RAM, 0% CPU).
     let autostart_launch = match parse_launch_mode() {
-        LaunchMode::Settings => return settings_ui::run_settings_process(),
-        LaunchMode::History => return settings_ui::run_history_process(),
-        LaunchMode::ImageViewer(path) => return image_viewer::run_viewer_process(path),
-        LaunchMode::Shot(cmd) => return screenshots::run_shot_process(cmd),
+        LaunchMode::Settings => {
+            ui_common::enable_dark_menus_for_process();
+            return settings_ui::run_settings_process();
+        }
+        LaunchMode::History => {
+            ui_common::enable_dark_menus_for_process();
+            return settings_ui::run_history_process();
+        }
+        LaunchMode::ImageViewer(path) => {
+            ui_common::enable_dark_menus_for_process();
+            return image_viewer::run_viewer_process(path);
+        }
+        LaunchMode::Shot(cmd) => {
+            ui_common::enable_dark_menus_for_process();
+            return screenshots::run_shot_process(cmd);
+        }
         LaunchMode::Toast(spec) => {
             ui_common::toast::run_toast_blocking(spec);
             return Ok(());
@@ -1413,8 +1449,12 @@ fn run_worker_loop(
                         }
                     }
                 }
-                HookEvent::SnapDragEnd => {
-                    active_snap_drag = None;
+                HookEvent::SnapDragEnd { final_pos } => {
+                    if let Some(mut sess) = active_snap_drag.take() {
+                        if let Some((fx, fy)) = final_pos {
+                            let _ = sess.update(fx, fy);
+                        }
+                    }
                 }
                 HookEvent::SnapDragCancel => {
                     if let Some(sess) = active_snap_drag.take() {

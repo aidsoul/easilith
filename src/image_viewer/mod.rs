@@ -15,13 +15,14 @@ use state::{
 };
 
 use crate::config::{AppConfig, ImageViewerWheelMode};
+use crate::icon::AppIconKind;
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_primary_monitor};
 use crate::screenshots::io::{self, ViewerLoadedImage};
 use crate::screenshots::{self, editor, history};
 use crate::ui_common::{
-    apply_dark_dwm_frame_colors, load_app_hicon, pt_in_rect, unpack_lparam_coords, COL_CARD,
-    COL_CARD_BORDER,
+    apply_dark_dwm_frame_colors, clear_window_app_user_model_id, load_module_hicon, pt_in_rect,
+    set_window_app_user_model_id, unpack_lparam_coords, COL_CARD, COL_CARD_BORDER,
 };
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -168,6 +169,7 @@ pub fn run_viewer_process(path: PathBuf) -> windows::core::Result<()> {
 
     let edit_handoff = run_viewer_window(path, loaded, cfg);
     drop(viewer_guard);
+    ipc::trim_process_working_set();
 
     if let Some((edit_path, next_cfg)) = edit_handoff {
         editor::run_editor_blocking_guarded(Some(edit_path), next_cfg, true);
@@ -337,8 +339,8 @@ fn run_viewer_window(
 
         let big_dim = s(32, mon_dpi);
         let small_dim = s(16, mon_dpi);
-        let (big_icon, big_owned) = load_app_hicon(hinstance, big_dim);
-        let (small_icon, small_owned) = load_app_hicon(hinstance, small_dim);
+        let (big_icon, big_owned) = load_module_hicon(hinstance, AppIconKind::Viewer, big_dim);
+        let (small_icon, small_owned) = load_module_hicon(hinstance, AppIconKind::Viewer, small_dim);
         if big_owned && !big_icon.0.is_null() {
             initial_state.owned_icons.push(big_icon);
         }
@@ -368,6 +370,7 @@ fn run_viewer_window(
             return None;
         };
 
+        set_window_app_user_model_id(hwnd, "Easilith.Viewer");
         apply_dark_dwm_frame_colors(hwnd, COL_CARD, COL_CARD_BORDER);
         #[cfg(windows)]
         enable_drag_accept_files(hwnd);
@@ -871,6 +874,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            clear_window_app_user_model_id(hwnd);
             let _ = KillTimer(hwnd, VIEWER_STATUS_TIMER_ID);
             let _ = KillTimer(hwnd, VIEWER_ZOOM_TIMER_ID);
             PostQuitMessage(0);

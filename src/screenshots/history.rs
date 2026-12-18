@@ -405,8 +405,8 @@ fn build_history_entry(
     })
 }
 
-/// Parses `<MM>-<DD>-<YYYY>_<HH>-<MM>-<SS>_<proc>` as well as legacy
-/// `<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>_<proc>` and `Screenshot_<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>`.
+/// Parses `<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>_<proc>` as well as legacy
+/// `<MM>-<DD>-<YYYY>_<HH>-<MM>-<SS>_<proc>` and `Screenshot_<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>`.
 fn parse_filename_timestamp_and_proc(stem: &str) -> Option<((u16, u8, u8), u8, u8, u8, String)> {
     let body = stem
         .strip_prefix("Screenshot_")
@@ -439,10 +439,10 @@ fn parse_filename_timestamp_and_proc(stem: &str) -> Option<((u16, u8, u8), u8, u
         Some(v)
     };
 
-    let (year, month, day): (u16, u8, u8) = if b[2] == b'-' && b[5] == b'-' {
-        (parse_u16_4(6)?, parse_u8_2(0)?, parse_u8_2(3)?)
-    } else if b[4] == b'-' && b[7] == b'-' {
+    let (year, month, day): (u16, u8, u8) = if b[4] == b'-' && b[7] == b'-' {
         (parse_u16_4(0)?, parse_u8_2(5)?, parse_u8_2(8)?)
+    } else if b[2] == b'-' && b[5] == b'-' {
+        (parse_u16_4(6)?, parse_u8_2(0)?, parse_u8_2(3)?)
     } else {
         return None;
     };
@@ -910,3 +910,29 @@ fn cleanup_empty_subfolders(root_dir: &Path, deleted_file: &Path) {
 
 #[allow(dead_code)]
 fn _assert_systemtime_used(_: SYSTEMTIME) {}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_filename_timestamp_and_proc;
+
+    #[test]
+    fn parses_iso_and_legacy_screenshot_filenames() {
+        assert_eq!(
+            parse_filename_timestamp_and_proc("2026-12-18_13-46-42_firefox"),
+            Some(((2026, 12, 18), 13, 46, 42, "firefox".to_string()))
+        );
+        assert_eq!(
+            parse_filename_timestamp_and_proc("2026-12-18_13-46-42_firefox_01"),
+            Some(((2026, 12, 18), 13, 46, 42, "firefox_01".to_string()))
+        );
+        assert_eq!(
+            parse_filename_timestamp_and_proc("12-18-2026_13-46-42_firefox"),
+            Some(((2026, 12, 18), 13, 46, 42, "firefox".to_string()))
+        );
+        assert_eq!(
+            parse_filename_timestamp_and_proc("Screenshot_2026-12-18_09-05-01"),
+            Some(((2026, 12, 18), 9, 5, 1, String::new()))
+        );
+        assert_eq!(parse_filename_timestamp_and_proc("random_image"), None);
+    }
+}

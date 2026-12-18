@@ -245,6 +245,14 @@ fn default_hotkeys() -> HashMap<String, CommandAction> {
     hotkeys.insert("Shift+PrintScreen".into(), CommandAction::CaptureScreen);
     hotkeys.insert("Alt+PrintScreen".into(), CommandAction::CaptureActiveWindow);
     hotkeys.insert(
+        "Ctrl+Shift+PrintScreen".into(),
+        CommandAction::CapturePin,
+    );
+    hotkeys.insert(
+        "Alt+Shift+PrintScreen".into(),
+        CommandAction::CaptureOcr,
+    );
+    hotkeys.insert(
         "Ctrl+PrintScreen".into(),
         CommandAction::OpenScreenshotHistory,
     );
@@ -571,7 +579,7 @@ pub struct AppConfig {
     pub image_editor_launch_mode: ImageEditorLaunchMode,
     #[serde(default = "default_screenshot_format")]
     pub image_editor_default_format: ScreenshotFormat,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_secondary_taskbar_fade: bool,
     #[serde(default = "default_secondary_taskbar_idle_alpha")]
     pub secondary_taskbar_idle_alpha: u8,
@@ -593,6 +601,8 @@ pub struct AppConfig {
     pub screenshots_quality: u8,
     #[serde(default = "default_screenshots_preview_duration_sec")]
     pub screenshots_preview_duration_sec: u8,
+    #[serde(default)]
+    pub screenshots_delay_sec: u8,
 
     #[serde(default = "default_true")]
     pub enable_middle_click_transfer: bool,
@@ -672,7 +682,7 @@ impl Default for AppConfig {
             image_editor_checkerboard: true,
             image_editor_launch_mode: default_image_editor_launch_mode(),
             image_editor_default_format: default_screenshot_format(),
-            enable_secondary_taskbar_fade: true,
+            enable_secondary_taskbar_fade: false,
             secondary_taskbar_idle_alpha: default_secondary_taskbar_idle_alpha(),
             secondary_taskbar_leave_delay_ms: default_secondary_taskbar_leave_delay_ms(),
             secondary_taskbar_monitor_mode: default_taskbar_monitor_mode(),
@@ -683,6 +693,7 @@ impl Default for AppConfig {
             screenshots_format: default_screenshot_format(),
             screenshots_quality: default_screenshot_quality(),
             screenshots_preview_duration_sec: default_screenshots_preview_duration_sec(),
+            screenshots_delay_sec: 0,
             enable_middle_click_transfer: true,
             enable_wheel_opacity: true,
             transfer_trigger: default_transfer_trigger(),
@@ -989,6 +1000,7 @@ impl AppConfig {
         if self.screenshots_preview_duration_sec != 0 {
             self.screenshots_preview_duration_sec = self.screenshots_preview_duration_sec.clamp(2, 15);
         }
+        self.screenshots_delay_sec = self.screenshots_delay_sec.min(10);
 
         let trimmed_shots_dir = self.screenshots_dir.trim();
         if trimmed_shots_dir.len() > 1024
@@ -2501,6 +2513,7 @@ free_cursor_interval_ms = 24
         cfg.secondary_taskbar_leave_delay_ms = 99_999;
         cfg.screenshots_quality = 10;
         cfg.screenshots_preview_duration_sec = 1;
+        cfg.screenshots_delay_sec = 99;
         cfg.launcher_max_results = 42;
         cfg.screenshots_dir = "C:\\Bad\nPath".into();
         cfg.transfer_trigger = "LeftClick".into(); // bare LMB disallowed -> default
@@ -2531,6 +2544,7 @@ free_cursor_interval_ms = 24
         assert_eq!(cfg.secondary_taskbar_leave_delay_ms, 5000);
         assert_eq!(cfg.screenshots_quality, 50);
         assert_eq!(cfg.screenshots_preview_duration_sec, 2);
+        assert_eq!(cfg.screenshots_delay_sec, 10);
         assert_eq!(cfg.launcher_max_results, 10);
         assert!(cfg.screenshots_dir.is_empty());
         assert_eq!(cfg.transfer_trigger, "MiddleClick");

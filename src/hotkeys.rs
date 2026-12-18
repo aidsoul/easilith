@@ -40,6 +40,8 @@ pub enum CommandAction {
     CaptureScreen,
     CaptureActiveWindow,
     CaptureRegion,
+    CapturePin,
+    CaptureOcr,
     OpenScreenshotHistory,
     ToggleLauncher,
     OpenImageEditor,
@@ -51,7 +53,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 19] = [
+    pub const ALL: [CommandAction; 21] = [
         CommandAction::ToggleFreeCursor,
         CommandAction::MoveToNextMonitor,
         CommandAction::MoveToPrevMonitor,
@@ -71,6 +73,8 @@ impl CommandAction {
         CommandAction::MinimizeOtherWindows,
         CommandAction::OpenWindowActionMenu,
         CommandAction::ToggleRollWindow,
+        CommandAction::CapturePin,
+        CommandAction::CaptureOcr,
     ];
 
     pub const fn index(self) -> usize {
@@ -94,6 +98,8 @@ impl CommandAction {
             CommandAction::MinimizeOtherWindows => 16,
             CommandAction::OpenWindowActionMenu => 17,
             CommandAction::ToggleRollWindow => 18,
+            CommandAction::CapturePin => 19,
+            CommandAction::CaptureOcr => 20,
         }
     }
 
@@ -104,6 +110,8 @@ impl CommandAction {
             CommandAction::CaptureScreen
                 | CommandAction::CaptureActiveWindow
                 | CommandAction::CaptureRegion
+                | CommandAction::CapturePin
+                | CommandAction::CaptureOcr
                 | CommandAction::OpenScreenshotHistory
         )
     }
@@ -141,6 +149,8 @@ impl CommandAction {
             CommandAction::CaptureActiveWindow => Some(1 << 1),
             CommandAction::CaptureRegion => Some(1 << 2),
             CommandAction::OpenScreenshotHistory => Some(1 << 3),
+            CommandAction::CapturePin => Some(1 << 4),
+            CommandAction::CaptureOcr => Some(1 << 5),
             _ => None,
         }
     }
@@ -158,6 +168,8 @@ impl CommandAction {
             CommandAction::CaptureScreen => "Снимок активного монитора",
             CommandAction::CaptureActiveWindow => "Снимок активного окна",
             CommandAction::CaptureRegion => "Интерактивный захват (окно / область)",
+            CommandAction::CapturePin => "Закрепить фрагмент на экране (Pin)",
+            CommandAction::CaptureOcr => "Распознать текст с экрана (OCR)",
             CommandAction::OpenScreenshotHistory => "История скриншотов",
             CommandAction::ToggleLauncher => "Быстрый поиск",
             CommandAction::OpenImageEditor => "Открыть редактор изображений",
@@ -603,6 +615,8 @@ pub fn execute_command(
         CommandAction::CaptureScreen
         | CommandAction::CaptureActiveWindow
         | CommandAction::CaptureRegion
+        | CommandAction::CapturePin
+        | CommandAction::CaptureOcr
         | CommandAction::OpenScreenshotHistory
         | CommandAction::ToggleLauncher
         | CommandAction::OpenImageEditor

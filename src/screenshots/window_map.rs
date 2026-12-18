@@ -58,6 +58,8 @@ const OVERLAY_SKIP_CLASSES: &[&str] = &[
     "EasilithModalDialog",
     "EasilithNotificationToast",
     "EasilithSecondaryTaskbarCtrl",
+    "EasilithPinnedScreenshot",
+    "EasilithCaptureCountdown",
 ];
 
 #[derive(Debug, Clone)]

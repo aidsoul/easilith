@@ -4,10 +4,13 @@ mod state;
 
 use super::io;
 use crate::config::{AppConfig, ImageEditorLaunchMode};
+use crate::icon::AppIconKind;
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_primary_monitor};
 use crate::ui_common::{
-    apply_dark_dwm_frame_colors, load_app_hicon, pt_in_rect, to_wide, COL_BG, COL_CARD_BORDER,
+    apply_dark_dwm_frame_colors, clear_window_app_user_model_id, load_module_hicon, pt_in_rect,
+    set_window_app_user_model_id, show_dark_popup_menu, to_wide, PopupMenuItem, COL_BG,
+    COL_CARD_BORDER,
 };
 use ops::{
     apply_floating_resize_handle, apply_resize_handle, clamp_crop_rect, create_blank_surface,
@@ -15,9 +18,9 @@ use ops::{
 };
 use state::{
     ActiveTextDraft, Annotation, CropDragMode, DeferredModalAction, DragOp, EditorFonts,
-    EditorState, EndpointHandle, ResizeHandle, Tool, ToolbarHit, BLUR_BLOCKS, HEADER_TOTAL_DP,
-    HIGHLIGHTER_SIZES, MIN_WIN_H_DP, MIN_WIN_W_DP, STATUS_BAR_DP, STATUS_TIMER_ID, STEP_RADII,
-    STROKE_SIZES,
+    EditorState, EndpointHandle, ResizeField, ResizeHandle, Tool, ToolbarHit, TransformOp,
+    BLUR_BLOCKS, HEADER_TOTAL_DP, HIGHLIGHTER_SIZES, MIN_WIN_H_DP, MIN_WIN_W_DP, STATUS_BAR_DP,
+    STATUS_TIMER_ID, STEP_RADII, STROKE_SIZES,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -25,13 +28,15 @@ use std::path::PathBuf;
 use std::thread;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -41,12 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND,
     IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOWNORMAL, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW,
 };
 
 #[cfg(windows)]
@@ -110,6 +115,42 @@ unsafe fn execute_deferred_modal(hwnd: HWND, action: DeferredModalAction) {
                     st.set_status(hwnd, "Не удалось загрузить выбранный файл", false);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        DeferredModalAction::SaveMenu { x, y } => {
+            let mut pt = POINT { x, y };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let menu_items = [
+                PopupMenuItem {
+                    id: 1,
+                    label: "Сохранить",
+                    shortcut: "Ctrl+S",
+                },
+                PopupMenuItem {
+                    id: 2,
+                    label: "Сохранить как…",
+                    shortcut: "Ctrl+Shift+S",
+                },
+            ];
+            let cmd = show_dark_popup_menu(hwnd, pt, true, &menu_items);
+
+            let follow_up = match cmd {
+                Some(1) => {
+                    let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
+                    if ptr_now.is_null() {
+                        DeferredModalAction::None
+                    } else {
+                        let st = &mut *ptr_now;
+                        let next = st.action_save_overwrite(hwnd);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        next
+                    }
+                }
+                Some(2) => DeferredModalAction::SaveAs,
+                _ => DeferredModalAction::None,
+            };
+            if follow_up != DeferredModalAction::None {
+                execute_deferred_modal(hwnd, follow_up);
             }
         }
         DeferredModalAction::SaveAs => {
@@ -243,8 +284,10 @@ fn run_editor_window(path: Option<PathBuf>, cfg: AppConfig) {
         ));
         let title_wide = to_wide(&format!("Easilith — Редактор: {}", state.file_name));
 
-        let (big_icon, big_owned) = load_app_hicon(hinst, 32);
-        let (small_icon, small_owned) = load_app_hicon(hinst, 16);
+        let big_dim = scale_dp(32);
+        let small_dim = scale_dp(16);
+        let (big_icon, big_owned) = load_module_hicon(hinst, AppIconKind::Editor, big_dim);
+        let (small_icon, small_owned) = load_module_hicon(hinst, AppIconKind::Editor, small_dim);
         if !big_icon.0.is_null() && big_owned {
             state.owned_icons.push(big_icon);
         }
@@ -273,6 +316,7 @@ fn run_editor_window(path: Option<PathBuf>, cfg: AppConfig) {
             _ => return,
         };
 
+        set_window_app_user_model_id(hwnd, "Easilith.Editor");
         DragAcceptFiles(hwnd.0, 1);
         apply_dark_dwm_frame_colors(hwnd, COL_BG, COL_CARD_BORDER);
 
@@ -300,6 +344,9 @@ fn run_editor_window(path: Option<PathBuf>, cfg: AppConfig) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        drop(state);
+        ipc::trim_process_working_set();
     }
 }
 
@@ -391,9 +438,22 @@ unsafe extern "system" fn editor_wnd_proc(
 
         WM_GETMINMAXINFO => {
             let st = &*ptr;
+            let mut min_rc = RECT {
+                left: 0,
+                top: 0,
+                right: st.s(MIN_WIN_W_DP),
+                bottom: st.s(MIN_WIN_H_DP),
+            };
+            let _ = AdjustWindowRectExForDpi(
+                &mut min_rc,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                false,
+                WS_EX_APPWINDOW,
+                st.dpi.max(96) as u32,
+            );
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = st.s(MIN_WIN_W_DP);
-            mmi.ptMinTrackSize.y = st.s(MIN_WIN_H_DP);
+            mmi.ptMinTrackSize.x = min_rc.right - min_rc.left;
+            mmi.ptMinTrackSize.y = min_rc.bottom - min_rc.top;
             LRESULT(0)
         }
 
@@ -1015,11 +1075,16 @@ unsafe extern "system" fn editor_wnd_proc(
                             st.commit_floating_layer();
                             st.selection_rect = None;
                             st.exit_crop_mode();
+                            st.exit_resize_bar();
                             st.tool = t;
                             st.recompute_layout();
                         }
                         ToolbarHit::CropToggle => {
+                            st.exit_resize_bar();
                             st.toggle_crop_mode();
+                        }
+                        ToolbarHit::TransformToggle => {
+                            st.toggle_resize_bar();
                         }
                         ToolbarHit::CropReset => {
                             st.reset_crop_rect();
@@ -1029,6 +1094,48 @@ unsafe extern "system" fn editor_wnd_proc(
                         }
                         ToolbarHit::CropApply => {
                             st.apply_crop(hwnd);
+                        }
+                        ToolbarHit::RotateCcw => {
+                            st.apply_geometric_transform(hwnd, TransformOp::RotateCcw);
+                        }
+                        ToolbarHit::RotateCw => {
+                            st.apply_geometric_transform(hwnd, TransformOp::RotateCw);
+                        }
+                        ToolbarHit::Rotate180 => {
+                            st.apply_geometric_transform(hwnd, TransformOp::Rotate180);
+                        }
+                        ToolbarHit::FlipH => {
+                            st.apply_geometric_transform(hwnd, TransformOp::FlipH);
+                        }
+                        ToolbarHit::FlipV => {
+                            st.apply_geometric_transform(hwnd, TransformOp::FlipV);
+                        }
+                        ToolbarHit::ResizeWidthField => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.active_field = ResizeField::Width;
+                            }
+                        }
+                        ToolbarHit::ResizeHeightField => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.active_field = ResizeField::Height;
+                            }
+                        }
+                        ToolbarHit::ResizeLockAspect => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.lock_aspect = !rs.lock_aspect;
+                                rs.sync_locked_counterpart();
+                            }
+                        }
+                        ToolbarHit::ResizeScale(pct) => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.apply_scale_percent(pct);
+                            }
+                        }
+                        ToolbarHit::ResizeApply => {
+                            st.apply_resize_session(hwnd);
+                        }
+                        ToolbarHit::ResizeCancel => {
+                            st.exit_resize_bar();
                         }
                         ToolbarHit::CutTransparentMode => {
                             st.cut_transparent = true;
@@ -1115,7 +1222,11 @@ unsafe extern "system" fn editor_wnd_proc(
                             next_deferred = st.action_save_overwrite(hwnd);
                         }
                         ToolbarHit::SaveAs => {
-                            next_deferred = DeferredModalAction::SaveAs;
+                            let sr = st.toolbar.save_split_rect;
+                            next_deferred = DeferredModalAction::SaveMenu {
+                                x: sr.right,
+                                y: sr.bottom + st.s(2),
+                            };
                         }
                         ToolbarHit::ZoomReset => {
                             if st.fit_mode {
@@ -1572,6 +1683,8 @@ unsafe extern "system" fn editor_wnd_proc(
             let st = &mut *ptr;
             if st.crop.is_some() {
                 st.exit_crop_mode();
+            } else if st.resize.is_some() {
+                st.exit_resize_bar();
             } else if st.active_text.is_some() {
                 st.cancel_active_text();
             } else if st.floating.is_some() {
@@ -1596,6 +1709,14 @@ unsafe extern "system" fn editor_wnd_proc(
                     if !ch.is_control() && draft.text.chars().count() < 160 {
                         draft.text.push(ch);
                         st.comp_dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            } else if let Some(ref mut rs) = st.resize {
+                let code = wparam.0 as u32;
+                if let Some(ch) = char::from_u32(code) {
+                    if ch.is_ascii_digit() {
+                        rs.push_digit(ch);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1700,8 +1821,55 @@ unsafe extern "system" fn editor_wnd_proc(
                             let _ = InvalidateRect(hwnd, None, false);
                             DeferredModalAction::None
                         }
+                        0x52 => {
+                            // Ctrl+R: Rotate 90 CW; Ctrl+Shift+R: Rotate 90 CCW; Ctrl+Alt+R: Toggle Resize bar
+                            let alt = is_vk_down(VK_MENU.0);
+                            if alt {
+                                st.toggle_resize_bar();
+                            } else if shift {
+                                st.apply_geometric_transform(hwnd, TransformOp::RotateCcw);
+                            } else {
+                                st.apply_geometric_transform(hwnd, TransformOp::RotateCw);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                            DeferredModalAction::None
+                        }
                         _ => DeferredModalAction::None,
                     }
+                } else if st.resize.is_some() {
+                    match vk {
+                        v if v == VK_RETURN.0 => {
+                            st.apply_resize_session(hwnd);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        v if v == VK_ESCAPE.0 => {
+                            st.exit_resize_bar();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        v if v == VK_BACK.0 => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.backspace();
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        v if v == VK_DELETE.0 => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.clear_active_field();
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        v if v == VK_TAB.0 => {
+                            if let Some(ref mut rs) = st.resize {
+                                rs.active_field = match rs.active_field {
+                                    ResizeField::Width => ResizeField::Height,
+                                    ResizeField::Height => ResizeField::Width,
+                                };
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        _ => {}
+                    }
+                    DeferredModalAction::None
                 } else if st.crop.is_some() {
                     match vk {
                         v if v == VK_RETURN.0 => {
@@ -1918,6 +2086,7 @@ unsafe extern "system" fn editor_wnd_proc(
         }
 
         WM_DESTROY => {
+            clear_window_app_user_model_id(hwnd);
             let _ = KillTimer(hwnd, STATUS_TIMER_ID);
             PostQuitMessage(0);
             LRESULT(0)

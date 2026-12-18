@@ -162,6 +162,185 @@ impl Drop for LauncherOverlay {
 }
 
 // ============================================================================
+// Pure Text-Editing Cursor / Word-Boundary Helpers
+// ============================================================================
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn char_class(ch: char) -> CharClass {
+    if ch.is_whitespace() {
+        CharClass::Space
+    } else if ch.is_alphanumeric() || ch == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn prev_word_boundary(s: &str, caret: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = caret.min(chars.len());
+    while i > 0 && char_class(chars[i - 1]) == CharClass::Space {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    let cls = char_class(chars[i - 1]);
+    while i > 0 && char_class(chars[i - 1]) == cls {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn next_word_boundary(s: &str, caret: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut i = caret.min(len);
+    if i >= len {
+        return len;
+    }
+    let cls = char_class(chars[i]);
+    if cls == CharClass::Space {
+        while i < len && char_class(chars[i]) == CharClass::Space {
+            i += 1;
+        }
+        return i;
+    }
+    while i < len && char_class(chars[i]) == cls {
+        i += 1;
+    }
+    while i < len && char_class(chars[i]) == CharClass::Space {
+        i += 1;
+    }
+    i
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn word_bounds_at(s: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut idx = char_idx.min(len - 1);
+    if char_idx < len
+        && char_class(chars[idx]) == CharClass::Space
+        && idx > 0
+        && char_class(chars[idx - 1]) != CharClass::Space
+    {
+        idx -= 1;
+    }
+    let cls = char_class(chars[idx]);
+    let mut start = idx;
+    while start > 0 && char_class(chars[start - 1]) == cls {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < len && char_class(chars[end]) == cls {
+        end += 1;
+    }
+    (start, end)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_help_prefix_results() -> Vec<SearchResult> {
+    vec![
+        SearchResult {
+            path_key: "Расчёт".into(),
+            path_orig: "= ".into(),
+            name_orig: "=".into(),
+            subtitle: "Калькулятор и быстрые расчёты (пример: = 2 + 2 * 10)".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
+            path_key: "Команды".into(),
+            path_orig: "> ".into(),
+            name_orig: ">".into(),
+            subtitle: "Системные команды (сон, блокировка, очистка корзины, настройки)".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
+            path_key: "Приложения".into(),
+            path_orig: "app:".into(),
+            name_orig: "app:".into(),
+            subtitle: "Поиск только среди приложений".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
+            path_key: "Файлы".into(),
+            path_orig: "file:".into(),
+            name_orig: "file:".into(),
+            subtitle: "Поиск только по файлам".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
+            path_key: "Папки".into(),
+            path_orig: "dir:".into(),
+            name_orig: "dir:".into(),
+            subtitle: "Поиск только по папкам".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
+            path_key: "Окна".into(),
+            path_orig: "win:".into(),
+            name_orig: "win:".into(),
+            subtitle: "Поиск и переключение между открытыми окнами".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+    ]
+}
+
+// ============================================================================
 // Native Win32 Overlay Implementation
 // ============================================================================
 
@@ -177,10 +356,11 @@ mod win32_overlay {
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-        GdiFlush, GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+        GdiFlush, GetMonitorInfoW, IntersectClipRect, MonitorFromPoint, RestoreDC, SaveDC,
+        ScreenToClient, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
     use windows::Win32::System::DataExchange::{
@@ -192,7 +372,8 @@ mod win32_overlay {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-        VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+        VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
+        VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
     };
     use windows::Win32::UI::Shell::{
         ApplicationActivationManager, IApplicationActivationManager, ILFree,
@@ -203,13 +384,14 @@ mod win32_overlay {
         AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
         GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, LoadCursorW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, UpdateLayeredWindow, ASFW_ANY, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-        HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNORMAL, ULW_ALPHA, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY,
-        WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, UpdateLayeredWindow, ASFW_ANY, CS_DBLCLKS, CS_HREDRAW,
+        CS_VREDRAW, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, MSG,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOWNORMAL, ULW_ALPHA, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     #[link(name = "user32")]
@@ -306,13 +488,19 @@ mod win32_overlay {
         drag_offset_x: i32,
         drag_offset_y: i32,
         query: String,
-        select_all: bool,
+        caret_char: usize,
+        sel_anchor: Option<usize>,
+        text_selecting: bool,
+        query_scroll_x: i32,
         high_surrogate: Option<u16>,
         open_windows: Vec<OpenWindowEntry>,
         results: Vec<SearchResult>,
         row_slots: Vec<RowVisualSlot>,
         selected_idx: usize,
         hovered_idx: Option<usize>,
+        help_mode: bool,
+        help_btn_hovered: bool,
+        help_btn_pressed: bool,
         status_notice: Option<String>,
         work_area: RECT,
         anchor_x: i32,
@@ -348,13 +536,19 @@ mod win32_overlay {
                 drag_offset_x: 0,
                 drag_offset_y: 0,
                 query: String::new(),
-                select_all: false,
+                caret_char: 0,
+                sel_anchor: None,
+                text_selecting: false,
+                query_scroll_x: 0,
                 high_surrogate: None,
                 open_windows: Vec::new(),
                 results: Vec::new(),
                 row_slots: Vec::new(),
                 selected_idx: 0,
                 hovered_idx: None,
+                help_mode: false,
+                help_btn_hovered: false,
+                help_btn_pressed: false,
                 status_notice: None,
                 work_area: RECT::default(),
                 anchor_x: 0,
@@ -374,13 +568,211 @@ mod win32_overlay {
             }
         }
 
+        fn help_button_rect(&self) -> RECT {
+            let dpi = self.dpi;
+            let w = self.cur_w.max(scale(OVERLAY_WIDTH_DIP, dpi));
+            let search_h = scale(SEARCH_BAR_H_DIP, dpi);
+            let btn_sz = scale(28, dpi);
+            let margin_r = scale(14, dpi);
+            let right = w - margin_r;
+            let top = (search_h - btn_sz) / 2;
+            RECT {
+                left: right - btn_sz,
+                top,
+                right,
+                bottom: top + btn_sz,
+            }
+        }
+
+        #[inline]
+        fn is_help_active(&self) -> bool {
+            self.help_mode || self.query.trim() == "?"
+        }
+
+        fn toggle_help_mode(&mut self) {
+            if self.is_help_active() {
+                self.help_mode = false;
+                if self.query.trim() == "?" {
+                    self.query.clear();
+                    self.caret_char = 0;
+                    self.sel_anchor = None;
+                    self.query_scroll_x = 0;
+                }
+            } else {
+                self.help_mode = true;
+            }
+            self.status_notice = None;
+            self.selected_idx = 0;
+            self.refresh_results();
+        }
+
+        fn query_rect(&self) -> RECT {
+            let dpi = self.dpi;
+            let search_h = scale(SEARCH_BAR_H_DIP, dpi);
+            let text_left = scale(50, dpi);
+            let help_btn = self.help_button_rect();
+            let right_limit = if self.indexing_flag.load(Ordering::Relaxed) {
+                help_btn.left - scale(98, dpi)
+            } else {
+                help_btn.left - scale(10, dpi)
+            };
+            RECT {
+                left: text_left,
+                top: 0,
+                right: right_limit.max(text_left + 16),
+                bottom: search_h,
+            }
+        }
+
+        fn query_char_len(&self) -> usize {
+            self.query.chars().count()
+        }
+
+        fn clamp_cursor(&mut self) {
+            let len = self.query_char_len();
+            if self.caret_char > len {
+                self.caret_char = len;
+            }
+            if let Some(a) = self.sel_anchor {
+                if a > len {
+                    self.sel_anchor = Some(len);
+                }
+                if self.sel_anchor == Some(self.caret_char) {
+                    self.sel_anchor = None;
+                }
+            }
+        }
+
+        fn selection_range(&self) -> Option<(usize, usize)> {
+            let len = self.query_char_len();
+            let caret = self.caret_char.min(len);
+            let anchor = self.sel_anchor?.min(len);
+            if anchor == caret {
+                None
+            } else if anchor < caret {
+                Some((anchor, caret))
+            } else {
+                Some((caret, anchor))
+            }
+        }
+
+        fn selected_text(&self) -> Option<String> {
+            let (s, e) = self.selection_range()?;
+            let b0 = char_to_byte_idx(&self.query, s);
+            let b1 = char_to_byte_idx(&self.query, e);
+            Some(self.query[b0..b1].to_string())
+        }
+
+        fn delete_selection(&mut self) -> bool {
+            let Some((s, e)) = self.selection_range() else {
+                self.sel_anchor = None;
+                return false;
+            };
+            let b0 = char_to_byte_idx(&self.query, s);
+            let b1 = char_to_byte_idx(&self.query, e);
+            self.query.drain(b0..b1);
+            self.caret_char = s;
+            self.sel_anchor = None;
+            true
+        }
+
+        fn move_caret_to(&mut self, next_pos: usize, extend_sel: bool) -> bool {
+            let len = self.query_char_len();
+            let target = next_pos.min(len);
+            let prev_caret = self.caret_char;
+            let prev_anchor = self.sel_anchor;
+            if extend_sel {
+                if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some(self.caret_char.min(len));
+                }
+                self.caret_char = target;
+                if self.sel_anchor == Some(self.caret_char) {
+                    self.sel_anchor = None;
+                }
+            } else {
+                self.caret_char = target;
+                self.sel_anchor = None;
+            }
+            self.caret_char != prev_caret || self.sel_anchor != prev_anchor
+        }
+
+        fn insert_char_at_caret(&mut self, ch: char) -> bool {
+            self.delete_selection();
+            if self.query_char_len() >= MAX_QUERY_CHARS {
+                return false;
+            }
+            let b = char_to_byte_idx(&self.query, self.caret_char);
+            self.query.insert(b, ch);
+            self.caret_char += 1;
+            true
+        }
+
+        fn insert_str_at_caret(&mut self, text: &str) -> bool {
+            let had_sel = self.delete_selection();
+            let mut cur_len = self.query_char_len();
+            let mut inserted = false;
+            for ch in text.chars() {
+                if cur_len >= MAX_QUERY_CHARS {
+                    break;
+                }
+                let b = char_to_byte_idx(&self.query, self.caret_char);
+                self.query.insert(b, ch);
+                self.caret_char += 1;
+                cur_len += 1;
+                inserted = true;
+            }
+            had_sel || inserted
+        }
+
+        fn backspace(&mut self, by_word: bool) -> bool {
+            if self.delete_selection() {
+                return true;
+            }
+            self.clamp_cursor();
+            if self.caret_char == 0 {
+                return false;
+            }
+            let start = if by_word {
+                prev_word_boundary(&self.query, self.caret_char)
+            } else {
+                self.caret_char - 1
+            };
+            let b0 = char_to_byte_idx(&self.query, start);
+            let b1 = char_to_byte_idx(&self.query, self.caret_char);
+            self.query.drain(b0..b1);
+            self.caret_char = start;
+            true
+        }
+
+        fn delete_forward(&mut self, by_word: bool) -> bool {
+            if self.delete_selection() {
+                return true;
+            }
+            self.clamp_cursor();
+            let len = self.query_char_len();
+            if self.caret_char >= len {
+                return false;
+            }
+            let end = if by_word {
+                next_word_boundary(&self.query, self.caret_char)
+            } else {
+                self.caret_char + 1
+            };
+            let b0 = char_to_byte_idx(&self.query, self.caret_char);
+            let b1 = char_to_byte_idx(&self.query, end);
+            self.query.drain(b0..b1);
+            true
+        }
+
         fn refresh_results(&mut self) {
             let limit = (self.max_results.load(Ordering::Relaxed) as usize).clamp(5, 10);
             let show_recent = self.index_recent.load(Ordering::Relaxed);
             let now = now_unix_secs();
             let trimmed = self.query.trim();
 
-            if trimmed.is_empty() {
+            if self.is_help_active() {
+                self.results = build_help_prefix_results();
+            } else if trimmed.is_empty() {
                 if let Ok(guard) = self.ram_index.read() {
                     self.results = guard.query_zero_state(limit, show_recent, now);
                 } else {
@@ -557,7 +949,7 @@ mod win32_overlay {
         static REGISTERED: OnceLock<()> = OnceLock::new();
         REGISTERED.get_or_init(|| {
             let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(overlay_wnd_proc),
                 hInstance: hinst,
                 hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
@@ -604,11 +996,17 @@ mod win32_overlay {
         let (x, y, w, h) = {
             let mut state = cell.borrow_mut();
             state.query.clear();
-            state.select_all = false;
+            state.caret_char = 0;
+            state.sel_anchor = None;
+            state.text_selecting = false;
+            state.query_scroll_x = 0;
             state.high_surrogate = None;
             state.status_notice = None;
             state.selected_idx = 0;
             state.hovered_idx = None;
+            state.help_mode = false;
+            state.help_btn_hovered = false;
+            state.help_btn_pressed = false;
             state.open_windows = open_windows;
             state.work_area = work;
             state.update_dpi(mon_dpi);
@@ -678,11 +1076,16 @@ mod win32_overlay {
             if !state.visible {
                 return;
             }
-            let cap = state.dragging || state.drag_pending;
+            let cap = state.dragging
+                || state.drag_pending
+                || state.text_selecting
+                || state.help_btn_pressed;
             state.visible = false;
             state.drag_pending = false;
             state.dragging = false;
             state.drag_moved = false;
+            state.text_selecting = false;
+            state.help_btn_pressed = false;
             cap
         };
 
@@ -696,7 +1099,10 @@ mod win32_overlay {
             let mut state = cell.borrow_mut();
             state.query.clear();
             state.query.shrink_to_fit();
-            state.select_all = false;
+            state.caret_char = 0;
+            state.sel_anchor = None;
+            state.text_selecting = false;
+            state.query_scroll_x = 0;
             state.high_surrogate = None;
             state.open_windows.clear();
             state.open_windows.shrink_to_fit();
@@ -705,6 +1111,9 @@ mod win32_overlay {
             state.row_slots.clear();
             state.row_slots.shrink_to_fit();
             state.hovered_idx = None;
+            state.help_mode = false;
+            state.help_btn_hovered = false;
+            state.help_btn_pressed = false;
             state.selected_idx = 0;
             state.status_notice = None;
             state.icon_cache.clear_and_shrink();
@@ -741,6 +1150,21 @@ mod win32_overlay {
         };
 
         match item.kind {
+            ItemKind::HelpPrefix => {
+                {
+                    let mut state = cell.borrow_mut();
+                    state.query = item.path_orig;
+                    state.caret_char = state.query.chars().count();
+                    state.sel_anchor = None;
+                    state.query_scroll_x = 0;
+                    state.help_mode = false;
+                    state.status_notice = None;
+                    state.selected_idx = 0;
+                    state.refresh_results();
+                }
+                resize_to_content(hwnd, cell);
+                return;
+            }
             ItemKind::Calculator | ItemKind::Color => {
                 if item.path_orig.is_empty() {
                     return;
@@ -1031,6 +1455,42 @@ mod win32_overlay {
         (GetKeyState(vk as i32) & (0x8000u16 as i16)) != 0
     }
 
+    /// Maps a client-space horizontal coordinate `mx` to the nearest Unicode character boundary
+    /// inside `query`, accounting for horizontal scroll offset `scroll_x`.
+    unsafe fn hit_test_query_char(
+        font: HFONT,
+        query: &str,
+        query_left: i32,
+        scroll_x: i32,
+        mx: i32,
+    ) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+        let rel_x = mx - query_left + scroll_x;
+        if rel_x <= 0 {
+            return 0;
+        }
+        let dc = CreateCompatibleDC(HDC::default());
+        if dc.0.is_null() {
+            return query.chars().count();
+        }
+        let mut prev_w = 0i32;
+        let mut hit = query.chars().count();
+        for (char_idx, (byte_idx, ch)) in query.char_indices().enumerate() {
+            let next_byte = byte_idx + ch.len_utf8();
+            let cur_w = measure_text_width(dc, font, &query[..next_byte]);
+            let mid = prev_w + (cur_w - prev_w) / 2;
+            if rel_x < mid {
+                hit = char_idx;
+                break;
+            }
+            prev_w = cur_w;
+        }
+        let _ = DeleteDC(dc);
+        hit
+    }
+
     unsafe extern "system" fn overlay_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1094,13 +1554,50 @@ mod win32_overlay {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.drag_pending = false;
                     state.dragging = false;
+                    state.text_selecting = false;
+                    state.help_btn_pressed = false;
                 }
                 LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                        let (over_help, over_input) =
+                            cell.try_borrow().map_or((false, false), |st| {
+                                let hb = st.help_button_rect();
+                                let in_help = pt.x >= hb.left
+                                    && pt.x < hb.right
+                                    && pt.y >= hb.top
+                                    && pt.y < hb.bottom;
+                                let qr = st.query_rect();
+                                let in_input = pt.x >= qr.left
+                                    && pt.x < qr.right
+                                    && pt.y >= qr.top
+                                    && pt.y < qr.bottom;
+                                (in_help, in_input)
+                            });
+                        let cur_id = if over_help {
+                            IDC_HAND
+                        } else if over_input {
+                            IDC_IBEAM
+                        } else {
+                            IDC_ARROW
+                        };
+                        if let Ok(hcur) = LoadCursorW(HINSTANCE::default(), cur_id) {
+                            SetCursor(hcur);
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_KEYDOWN => {
                 let vk = (wparam.0 & 0xFFFF) as u16;
                 let ctrl = key_down(VK_CONTROL.0);
                 let shift = key_down(VK_SHIFT.0);
+                let alt = key_down(VK_MENU.0);
+                let ctrl_only = ctrl && !alt;
 
                 if vk == VK_ESCAPE.0 {
                     hide_and_drop(hwnd, cell);
@@ -1151,15 +1648,56 @@ mod win32_overlay {
                     }
                     return LRESULT(0);
                 }
+                if vk == VK_LEFT.0 {
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        state.clamp_cursor();
+                        let target = if !shift && !ctrl {
+                            if let Some((s, _)) = state.selection_range() {
+                                s
+                            } else {
+                                state.caret_char.saturating_sub(1)
+                            }
+                        } else if ctrl {
+                            prev_word_boundary(&state.query, state.caret_char)
+                        } else {
+                            state.caret_char.saturating_sub(1)
+                        };
+                        state.move_caret_to(target, shift)
+                    };
+                    if changed {
+                        present_layered(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_RIGHT.0 {
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        state.clamp_cursor();
+                        let len = state.query_char_len();
+                        let target = if !shift && !ctrl {
+                            if let Some((_, e)) = state.selection_range() {
+                                e
+                            } else {
+                                (state.caret_char + 1).min(len)
+                            }
+                        } else if ctrl {
+                            next_word_boundary(&state.query, state.caret_char)
+                        } else {
+                            (state.caret_char + 1).min(len)
+                        };
+                        state.move_caret_to(target, shift)
+                    };
+                    if changed {
+                        present_layered(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
                 if vk == VK_HOME.0 {
                     let changed = {
                         let mut state = cell.borrow_mut();
-                        if !state.results.is_empty() && state.selected_idx != 0 {
-                            state.selected_idx = 0;
-                            true
-                        } else {
-                            false
-                        }
+                        state.clamp_cursor();
+                        state.move_caret_to(0, shift)
                     };
                     if changed {
                         present_layered(hwnd, cell);
@@ -1169,8 +1707,60 @@ mod win32_overlay {
                 if vk == VK_END.0 {
                     let changed = {
                         let mut state = cell.borrow_mut();
-                        if !state.results.is_empty() {
-                            state.selected_idx = state.results.len() - 1;
+                        state.clamp_cursor();
+                        let len = state.query_char_len();
+                        state.move_caret_to(len, shift)
+                    };
+                    if changed {
+                        present_layered(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_BACK.0 {
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        state.status_notice = None;
+                        let was_help = state.help_mode;
+                        state.help_mode = false;
+                        if state.backspace(ctrl) || was_help {
+                            state.selected_idx = 0;
+                            state.refresh_results();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        resize_to_content(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+                if vk == VK_DELETE.0 {
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        state.status_notice = None;
+                        let was_help = state.help_mode;
+                        state.help_mode = false;
+                        if state.delete_forward(ctrl) || was_help {
+                            state.selected_idx = 0;
+                            state.refresh_results();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        resize_to_content(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+                if ctrl_only && vk == VK_A.0 {
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        let len = state.query_char_len();
+                        if len > 0 {
+                            state.sel_anchor = Some(0);
+                            state.caret_char = len;
                             true
                         } else {
                             false
@@ -1181,52 +1771,39 @@ mod win32_overlay {
                     }
                     return LRESULT(0);
                 }
-                if vk == VK_BACK.0 {
-                    {
-                        let mut state = cell.borrow_mut();
-                        state.status_notice = None;
-                        if state.select_all {
-                            state.query.clear();
-                            state.select_all = false;
-                        } else if ctrl {
-                            let trimmed_end = state.query.trim_end().len();
-                            state.query.truncate(trimmed_end);
-                            while let Some(c) = state.query.chars().last() {
-                                if c.is_whitespace() || c == '\\' || c == '/' || c == '.' {
-                                    break;
-                                }
-                                state.query.pop();
-                            }
-                        } else {
-                            state.query.pop();
+                if ctrl_only && vk == VK_X.0 {
+                    let selected = cell.borrow().selected_text();
+                    if let Some(sel) = selected {
+                        let _ = copy_text_to_clipboard(hwnd, &sel);
+                        {
+                            let mut state = cell.borrow_mut();
+                            state.status_notice = None;
+                            state.help_mode = false;
+                            state.delete_selection();
+                            state.selected_idx = 0;
+                            state.refresh_results();
                         }
-                        state.selected_idx = 0;
-                        state.refresh_results();
+                        resize_to_content(hwnd, cell);
                     }
-                    resize_to_content(hwnd, cell);
                     return LRESULT(0);
                 }
-                if ctrl && vk == VK_A.0 {
-                    {
-                        let mut state = cell.borrow_mut();
-                        state.select_all = !state.query.is_empty();
-                    }
-                    present_layered(hwnd, cell);
-                    return LRESULT(0);
-                }
-                if ctrl && vk == VK_C.0 {
-                    let copy_payload = {
+                if ctrl_only && vk == VK_C.0 {
+                    let (selected_q, calc_payload) = {
                         let state = cell.borrow();
-                        state
+                        let sel = state.selected_text();
+                        let calc_val = state
                             .results
                             .get(state.selected_idx)
                             .filter(|r| {
                                 matches!(r.kind, ItemKind::Calculator | ItemKind::Color)
                                     && !r.path_orig.is_empty()
                             })
-                            .map(|r| r.path_orig.clone())
+                            .map(|r| r.path_orig.clone());
+                        (sel, calc_val)
                     };
-                    if let Some(val) = copy_payload {
+                    if let Some(sel) = selected_q {
+                        let _ = copy_text_to_clipboard(hwnd, &sel);
+                    } else if let Some(val) = calc_payload {
                         let ok = copy_text_to_clipboard(hwnd, &val);
                         {
                             let mut state = cell.borrow_mut();
@@ -1240,25 +1817,23 @@ mod win32_overlay {
                     }
                     return LRESULT(0);
                 }
-                if ctrl && vk == VK_V.0 {
+                if ctrl_only && vk == VK_V.0 {
                     if let Some(pasted) = read_clipboard_text(hwnd) {
-                        {
+                        let changed = {
                             let mut state = cell.borrow_mut();
                             state.status_notice = None;
-                            if state.select_all {
-                                state.query.clear();
-                                state.select_all = false;
+                            state.help_mode = false;
+                            if state.insert_str_at_caret(&pasted) {
+                                state.selected_idx = 0;
+                                state.refresh_results();
+                                true
+                            } else {
+                                false
                             }
-                            for ch in pasted.chars() {
-                                if state.query.chars().count() >= MAX_QUERY_CHARS {
-                                    break;
-                                }
-                                state.query.push(ch);
-                            }
-                            state.selected_idx = 0;
-                            state.refresh_results();
+                        };
+                        if changed {
+                            resize_to_content(hwnd, cell);
                         }
-                        resize_to_content(hwnd, cell);
                     }
                     return LRESULT(0);
                 }
@@ -1288,12 +1863,8 @@ mod win32_overlay {
 
                     if let Some(ch) = decoded_char {
                         state.status_notice = None;
-                        if state.select_all {
-                            state.query.clear();
-                            state.select_all = false;
-                        }
-                        if state.query.chars().count() < MAX_QUERY_CHARS {
-                            state.query.push(ch);
+                        state.help_mode = false;
+                        if state.insert_char_at_caret(ch) {
                             state.selected_idx = 0;
                             state.refresh_results();
                             true
@@ -1309,13 +1880,117 @@ mod win32_overlay {
                 }
                 LRESULT(0)
             }
+            WM_LBUTTONDBLCLK => {
+                let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (on_help, query_hit) = {
+                    let state = cell.borrow();
+                    let hb = state.help_button_rect();
+                    if mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom {
+                        (true, None)
+                    } else {
+                        let qr = state.query_rect();
+                        let qh = if !state.query.is_empty()
+                            && mx >= qr.left
+                            && mx < qr.right
+                            && my >= qr.top
+                            && my < qr.bottom
+                        {
+                            Some((
+                                state.fonts.search,
+                                state.query.clone(),
+                                qr.left,
+                                state.query_scroll_x,
+                            ))
+                        } else {
+                            None
+                        };
+                        (false, qh)
+                    }
+                };
+                if on_help {
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.help_btn_pressed = true;
+                        state.help_btn_hovered = true;
+                        state.text_selecting = false;
+                        state.drag_pending = false;
+                        state.dragging = false;
+                    }
+                    SetCapture(hwnd);
+                    let _ = SetFocus(hwnd);
+                } else if let Some((font, q, q_left, scroll_x)) = query_hit {
+                    let idx = hit_test_query_char(font, &q, q_left, scroll_x, mx);
+                    let (start, end) = word_bounds_at(&q, idx);
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.sel_anchor = if start != end { Some(start) } else { None };
+                        state.caret_char = end;
+                        state.text_selecting = false;
+                        state.drag_pending = false;
+                        state.dragging = false;
+                    }
+                    present_layered(hwnd, cell);
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let mx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let shift = key_down(VK_SHIFT.0);
                 let mut cursor = POINT::default();
                 let _ = GetCursorPos(&mut cursor);
-                let hover_cleared = {
+
+                let (on_help, query_hit) = {
+                    let state = cell.borrow();
+                    let hb = state.help_button_rect();
+                    if mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom {
+                        (true, None)
+                    } else {
+                        let qr = state.query_rect();
+                        let qh = if !state.query.is_empty()
+                            && mx >= qr.left
+                            && mx < qr.right
+                            && my >= qr.top
+                            && my < qr.bottom
+                        {
+                            Some((
+                                state.fonts.search,
+                                state.query.clone(),
+                                qr.left,
+                                state.query_scroll_x,
+                            ))
+                        } else {
+                            None
+                        };
+                        (false, qh)
+                    }
+                };
+
+                let needs_repaint = if on_help {
                     let mut state = cell.borrow_mut();
+                    state.help_btn_pressed = true;
+                    state.help_btn_hovered = true;
+                    state.drag_pending = false;
+                    state.dragging = false;
+                    state.drag_moved = false;
+                    state.text_selecting = false;
+                    state.hovered_idx.take().is_some()
+                } else if let Some((font, q, q_left, scroll_x)) = query_hit {
+                    let char_idx = hit_test_query_char(font, &q, q_left, scroll_x, mx);
+                    let mut state = cell.borrow_mut();
+                    state.help_btn_pressed = false;
+                    state.drag_pending = false;
+                    state.dragging = false;
+                    state.drag_moved = false;
+                    state.text_selecting = true;
+                    let moved = state.move_caret_to(char_idx, shift);
+                    let hov = state.hovered_idx.take().is_some();
+                    moved || hov
+                } else {
+                    let mut state = cell.borrow_mut();
+                    state.help_btn_pressed = false;
+                    state.text_selecting = false;
                     let on_row = state.row_slots.iter().any(|slot| {
                         mx >= slot.rect.left
                             && mx < slot.rect.right
@@ -1339,12 +2014,58 @@ mod win32_overlay {
                 // Drop RefCell borrow before SetCapture / SetFocus / UpdateLayeredWindow.
                 SetCapture(hwnd);
                 let _ = SetFocus(hwnd);
-                if hover_cleared {
+                if needs_repaint {
                     present_layered(hwnd, cell);
                 }
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+                let (help_pressed, help_hover_changed) = {
+                    let mut state = cell.borrow_mut();
+                    if state.help_btn_pressed {
+                        let hb = state.help_button_rect();
+                        let over = mx >= hb.left
+                            && mx < hb.right
+                            && my >= hb.top
+                            && my < hb.bottom;
+                        let chg = over != state.help_btn_hovered;
+                        state.help_btn_hovered = over;
+                        (true, chg)
+                    } else {
+                        (false, false)
+                    }
+                };
+                if help_pressed {
+                    if help_hover_changed {
+                        present_layered(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+
+                let sel_drag = {
+                    let state = cell.borrow();
+                    if state.text_selecting {
+                        let qr = state.query_rect();
+                        Some((state.fonts.search, state.query.clone(), qr.left, state.query_scroll_x))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((font, q, q_left, scroll_x)) = sel_drag {
+                    let char_idx = hit_test_query_char(font, &q, q_left, scroll_x, mx);
+                    let changed = {
+                        let mut state = cell.borrow_mut();
+                        state.move_caret_to(char_idx, true)
+                    };
+                    if changed {
+                        present_layered(hwnd, cell);
+                    }
+                    return LRESULT(0);
+                }
+
                 let mut cursor = POINT::default();
                 let _ = GetCursorPos(&mut cursor);
                 let (is_dragging, is_pending, hover_cleared, drag_pos) = {
@@ -1394,22 +2115,28 @@ mod win32_overlay {
                     return LRESULT(0);
                 }
 
-                let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let changed = {
                     let mut state = cell.borrow_mut();
-                    let hit = state
-                        .row_slots
-                        .iter()
-                        .find(|slot| {
-                            mx >= slot.rect.left
-                                && mx < slot.rect.right
-                                && my >= slot.rect.top
-                                && my < slot.rect.bottom
-                        })
-                        .map(|slot| slot.result_idx);
-                    if hit != state.hovered_idx {
+                    let hb = state.help_button_rect();
+                    let over_help =
+                        mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom;
+                    let hit = if over_help {
+                        None
+                    } else {
+                        state
+                            .row_slots
+                            .iter()
+                            .find(|slot| {
+                                mx >= slot.rect.left
+                                    && mx < slot.rect.right
+                                    && my >= slot.rect.top
+                                    && my < slot.rect.bottom
+                            })
+                            .map(|slot| slot.result_idx)
+                    };
+                    if hit != state.hovered_idx || over_help != state.help_btn_hovered {
                         state.hovered_idx = hit;
+                        state.help_btn_hovered = over_help;
                         true
                     } else {
                         false
@@ -1423,14 +2150,27 @@ mod win32_overlay {
             WM_LBUTTONUP => {
                 let mx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let clicked = {
+                let (toggled_help, clicked_row) = {
                     let mut state = cell.borrow_mut();
+                    let was_help_pressed = state.help_btn_pressed;
+                    let was_selecting = state.text_selecting;
                     let moved = state.drag_moved;
+                    state.help_btn_pressed = false;
+                    state.text_selecting = false;
                     state.drag_pending = false;
                     state.dragging = false;
                     state.drag_moved = false;
-                    if moved {
-                        false
+                    if was_help_pressed {
+                        let hb = state.help_button_rect();
+                        let inside =
+                            mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom;
+                        state.help_btn_hovered = inside;
+                        if inside {
+                            state.toggle_help_mode();
+                        }
+                        (inside, false)
+                    } else if was_selecting || moved {
+                        (false, false)
                     } else if let Some(slot) = state.row_slots.iter().find(|slot| {
                         mx >= slot.rect.left
                             && mx < slot.rect.right
@@ -1438,13 +2178,15 @@ mod win32_overlay {
                             && my < slot.rect.bottom
                     }) {
                         state.selected_idx = slot.result_idx;
-                        true
+                        (false, true)
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 let _ = ReleaseCapture();
-                if clicked {
+                if toggled_help {
+                    resize_to_content(hwnd, cell);
+                } else if clicked_row {
                     let ctrl = key_down(VK_CONTROL.0);
                     let shift = key_down(VK_SHIFT.0);
                     let mode = if ctrl && shift {
@@ -1586,6 +2328,22 @@ mod win32_overlay {
             COL_ACCENT,
         );
 
+        // Help '?' button in top-right (mirrors left search-icon margin)
+        let help_btn = state.help_button_rect();
+        let help_active = state.is_help_active();
+        if help_active {
+            state.canvas.draw_rounded_box(
+                help_btn,
+                scalef(7.0, dpi),
+                COL_ROW_HOVER,
+                Some((COL_ACCENT, scalef(1.15, dpi).max(1.0))),
+            );
+        } else if state.help_btn_hovered {
+            state
+                .canvas
+                .draw_rounded_box(help_btn, scalef(7.0, dpi), COL_CARD_ROW_HOVER, None);
+        }
+
         // Hairline dividers
         state.canvas.draw_hline(0, w, search_h, COL_DIVIDER);
         state.canvas.draw_hline(0, w, footer_top - 1, COL_DIVIDER);
@@ -1657,6 +2415,33 @@ mod win32_overlay {
                     ItemKind::Url => {
                         draw_icon_globe(&mut state.canvas, cx, cy, scalef(1.05, dpi), COL_ACCENT);
                     }
+                    ItemKind::HelpPrefix => match item.path_orig.as_str() {
+                        "= " => draw_icon_calc(&mut state.canvas, ix, iy, icon_px, dpi),
+                        "> " => draw_icon_command(&mut state.canvas, ix, iy, icon_px, dpi),
+                        "app:" => draw_icon_apps(&mut state.canvas, ix, iy, icon_px, dpi),
+                        "file:" => draw_icon_file(&mut state.canvas, ix, iy, icon_px, dpi),
+                        "dir:" => draw_icon_folder(
+                            &mut state.canvas,
+                            cx,
+                            cy,
+                            scalef(1.15, dpi),
+                            COL_ACCENT,
+                        ),
+                        "win:" => draw_icon_windows(
+                            &mut state.canvas,
+                            cx,
+                            cy,
+                            scalef(1.15, dpi),
+                            COL_ACCENT,
+                        ),
+                        _ => draw_icon_search(
+                            &mut state.canvas,
+                            cx,
+                            cy,
+                            scalef(1.0, dpi),
+                            COL_ACCENT,
+                        ),
+                    },
                     _ => {
                         if let Some(icon) =
                             state.icon_cache.get_or_load(&item.path_orig, item.kind)
@@ -1745,27 +2530,19 @@ mod win32_overlay {
             pixel_count.min(state.canvas.pixels.len()),
         );
 
-        // 1. Search query text & static caret (zero timer -> 0.0% idle CPU)
-        let text_left = scale(50, dpi);
-        let right_badge_w = if state.indexing_flag.load(Ordering::Relaxed) {
-            scale(100, dpi)
-        } else {
-            scale(16, dpi)
-        };
-        let query_rect = RECT {
-            left: text_left,
-            top: 0,
-            right: w - right_badge_w,
-            bottom: search_h,
-        };
+        // 1. Search query text, selection highlight & static caret (zero timer -> 0.0% idle CPU)
+        state.clamp_cursor();
+        let query_rect = state.query_rect();
+        let text_left = query_rect.left;
 
         if state.query.is_empty() {
+            state.query_scroll_x = 0;
             draw_text_line(
                 mem_dc,
                 state.fonts.search,
                 COL_TEXT_DIM,
                 query_rect,
-                "Поиск, = расчёт, > команды, app:/file:/dir:/win:...",
+                "Поиск приложений и файлов...",
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             // Caret at start of placeholder
@@ -1773,31 +2550,84 @@ mod win32_overlay {
             let caret_y1 = search_h - scale(14, dpi);
             draw_caret_rect(mem_dc, text_left, caret_y0, scale(2, dpi).max(2), caret_y1 - caret_y0);
         } else {
-            let text_w = measure_text_width(mem_dc, state.fonts.search, &state.query);
-            let max_q_w = (query_rect.right - query_rect.left).max(16);
-            if state.select_all {
-                let sel_w = text_w.min(max_q_w);
-                draw_selection_bg(
-                    mem_dc,
-                    query_rect.left,
-                    scale(12, dpi),
-                    sel_w,
-                    search_h - scale(24, dpi),
-                );
+            let total_w = measure_text_width(mem_dc, state.fonts.search, &state.query);
+            let caret_byte = char_to_byte_idx(&state.query, state.caret_char);
+            let caret_w = measure_text_width(mem_dc, state.fonts.search, &state.query[..caret_byte]);
+            let avail_w = (query_rect.right - query_rect.left).max(16);
+            let caret_margin = scale(4, dpi).max(4);
+            let max_vis = (avail_w - caret_margin).max(8);
+
+            if total_w <= max_vis {
+                state.query_scroll_x = 0;
+            } else {
+                if caret_w - state.query_scroll_x > max_vis {
+                    state.query_scroll_x = caret_w - max_vis;
+                } else if caret_w - state.query_scroll_x < 0 {
+                    state.query_scroll_x = caret_w;
+                }
+                let max_scroll = (total_w - max_vis).max(0);
+                state.query_scroll_x = state.query_scroll_x.clamp(0, max_scroll);
             }
+            let scroll_x = state.query_scroll_x;
+
+            let saved_dc = SaveDC(mem_dc);
+            let _ = IntersectClipRect(
+                mem_dc,
+                query_rect.left,
+                query_rect.top,
+                query_rect.right,
+                query_rect.bottom,
+            );
+
+            if let Some((sel_s, sel_e)) = state.selection_range() {
+                let b0 = char_to_byte_idx(&state.query, sel_s);
+                let b1 = char_to_byte_idx(&state.query, sel_e);
+                let w0 = measure_text_width(mem_dc, state.fonts.search, &state.query[..b0]);
+                let w1 = measure_text_width(mem_dc, state.fonts.search, &state.query[..b1]);
+                let sx0 = (query_rect.left - scroll_x + w0).max(query_rect.left);
+                let sx1 = (query_rect.left - scroll_x + w1).min(query_rect.right);
+                if sx1 > sx0 {
+                    draw_selection_bg(
+                        mem_dc,
+                        sx0,
+                        scale(12, dpi),
+                        sx1 - sx0,
+                        search_h - scale(24, dpi),
+                    );
+                }
+            }
+
+            let draw_rect = RECT {
+                left: query_rect.left - scroll_x,
+                top: query_rect.top,
+                right: query_rect.left - scroll_x + total_w + scale(12, dpi),
+                bottom: query_rect.bottom,
+            };
             draw_text_line(
                 mem_dc,
                 state.fonts.search,
                 COL_TEXT_PRIMARY,
-                query_rect,
+                draw_rect,
                 &state.query,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            if !state.select_all {
-                let caret_x = (query_rect.left + text_w + scale(1, dpi)).min(query_rect.right - 2);
+
+            if state.selection_range().is_none() {
+                let caret_x = (query_rect.left - scroll_x + caret_w)
+                    .clamp(query_rect.left, query_rect.right - scale(2, dpi).max(2));
                 let caret_y0 = scale(14, dpi);
                 let caret_y1 = search_h - scale(14, dpi);
-                draw_caret_rect(mem_dc, caret_x, caret_y0, scale(2, dpi).max(2), caret_y1 - caret_y0);
+                draw_caret_rect(
+                    mem_dc,
+                    caret_x,
+                    caret_y0,
+                    scale(2, dpi).max(2),
+                    caret_y1 - caret_y0,
+                );
+            }
+
+            if saved_dc != 0 {
+                let _ = RestoreDC(mem_dc, saved_dc);
             }
         }
 
@@ -1807,15 +2637,31 @@ mod win32_overlay {
                 state.fonts.footer,
                 COL_TEXT_MUTED,
                 RECT {
-                    left: w - scale(104, dpi),
+                    left: help_btn.left - scale(96, dpi),
                     top: 0,
-                    right: w - scale(14, dpi),
+                    right: help_btn.left - scale(8, dpi),
                     bottom: search_h,
                 },
                 "Индексация...",
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         }
+
+        // '?' glyph inside the help button
+        draw_text_line(
+            mem_dc,
+            state.fonts.item_name_bold,
+            if help_active {
+                COL_ACCENT
+            } else if state.help_btn_hovered {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
+            help_btn,
+            "?",
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
 
         // 2. Results list or empty hint
         if state.results.is_empty() {
@@ -1824,10 +2670,12 @@ mod win32_overlay {
                 if state.indexing_flag.load(Ordering::Relaxed) {
                     "Индексация приложений и файлов..."
                 } else {
-                    "Начните вводить название, = выражение или > команду"
+                    "Начните вводить название или нажмите ? для списка префиксов"
                 }
             } else if trimmed_q.starts_with('>') {
                 "Команда не найдена (lock, sleep, settings, shot, restart explorer, empty bin)"
+            } else if trimmed_q == "=" {
+                "Введите выражение, например: = 2 + 2 * 10"
             } else if trimmed_q.starts_with('=') {
                 "Не удалось вычислить выражение"
             } else if parse_search_filter(trimmed_q).0 == SearchFilter::Windows {
@@ -1858,6 +2706,7 @@ mod win32_overlay {
                     let hdr_label = match item.section {
                         ResultSection::FrequentApps => "ЧАСТЫЕ ПРИЛОЖЕНИЯ",
                         ResultSection::RecentFiles => "НЕДАВНИЕ ФАЙЛЫ",
+                        ResultSection::HelpPrefixes => "РЕЖИМЫ И ПРЕФИКСЫ",
                         ResultSection::None => "",
                     };
                     let hdr_h = scale(SECTION_HDR_H_DIP, dpi);
@@ -1919,7 +2768,12 @@ mod win32_overlay {
                 );
 
                 if is_selected {
-                    let kind_label = item.kind.display_label();
+                    let kind_label =
+                        if item.kind == ItemKind::HelpPrefix && !item.path_key.is_empty() {
+                            item.path_key.as_str()
+                        } else {
+                            item.kind.display_label()
+                        };
                     draw_text_line(
                         mem_dc,
                         state.fonts.footer,
@@ -1956,14 +2810,18 @@ mod win32_overlay {
         }
 
         // 4. Context-aware footer keyboard shortcut legend
-        let footer_hint = match state.results.get(state.selected_idx).map(|r| r.kind) {
-            Some(ItemKind::Calculator | ItemKind::Color) => {
-                "Enter  Копировать   ·   Ctrl+C  Копировать без закрытия   ·   Esc  Закрыть"
+        let footer_hint = if help_active {
+            "Enter  Выбрать префикс   ·   Esc  Закрыть"
+        } else {
+            match state.results.get(state.selected_idx).map(|r| r.kind) {
+                Some(ItemKind::Calculator | ItemKind::Color) => {
+                    "Enter  Копировать   ·   Ctrl+C  Копировать без закрытия   ·   Esc  Закрыть"
+                }
+                Some(ItemKind::Command) => "Enter  Выполнить команду   ·   Esc  Закрыть",
+                Some(ItemKind::Url) => "Enter  Открыть в браузере   ·   Esc  Закрыть",
+                Some(ItemKind::OpenWindow) => "Enter  Переключиться на окно   ·   Esc  Закрыть",
+                _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  От администратора   ·   Esc  Закрыть",
             }
-            Some(ItemKind::Command) => "Enter  Выполнить команду   ·   Esc  Закрыть",
-            Some(ItemKind::Url) => "Enter  Открыть в браузере   ·   Esc  Закрыть",
-            Some(ItemKind::OpenWindow) => "Enter  Переключиться на окно   ·   Esc  Закрыть",
-            _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  От администратора   ·   Esc  Закрыть",
         };
         draw_text_line(
             mem_dc,
@@ -2160,6 +3018,66 @@ mod win32_overlay {
         );
     }
 
+    fn draw_icon_apps(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32, dpi: i32) {
+        let pad = scale(1, dpi);
+        canvas.draw_rounded_box(
+            RECT {
+                left: ix + pad,
+                top: iy + pad,
+                right: ix + icon_px - pad,
+                bottom: iy + icon_px - pad,
+            },
+            scalef(5.0, dpi),
+            COL_BG,
+            Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
+        );
+        let cell = scale(5, dpi).max(4);
+        let gap = scale(2, dpi).max(2);
+        let grid_w = cell * 2 + gap;
+        let ox = ix + (icon_px - grid_w) / 2;
+        let oy = iy + (icon_px - grid_w) / 2;
+        let rad = scalef(1.4, dpi);
+        for row in 0..2 {
+            for col in 0..2 {
+                let x0 = ox + col * (cell + gap);
+                let y0 = oy + row * (cell + gap);
+                canvas.draw_rounded_box(
+                    RECT {
+                        left: x0,
+                        top: y0,
+                        right: x0 + cell,
+                        bottom: y0 + cell,
+                    },
+                    rad,
+                    COL_ACCENT,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_icon_file(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32, dpi: i32) {
+        let pad = scale(1, dpi);
+        canvas.draw_rounded_box(
+            RECT {
+                left: ix + pad,
+                top: iy + pad,
+                right: ix + icon_px - pad,
+                bottom: iy + icon_px - pad,
+            },
+            scalef(5.0, dpi),
+            COL_BG,
+            Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
+        );
+        let cx = (ix + icon_px / 2) as f32;
+        let cy = (iy + icon_px / 2) as f32;
+        let sc = scalef(1.0, dpi);
+        let stroke = (1.4 * sc).max(1.1);
+        canvas.draw_segment(cx - 4.2 * sc, cy - 3.2 * sc, cx + 4.2 * sc, cy - 3.2 * sc, stroke, COL_ACCENT);
+        canvas.draw_segment(cx - 4.2 * sc, cy, cx + 4.2 * sc, cy, stroke, COL_ACCENT);
+        canvas.draw_segment(cx - 4.2 * sc, cy + 3.2 * sc, cx + 1.6 * sc, cy + 3.2 * sc, stroke, COL_ACCENT);
+    }
+
     /// Renders `name` with fuzzy-matched character indices highlighted in `accent_col`.
     unsafe fn draw_highlighted_name(
         hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -2240,3 +3158,65 @@ mod win32_overlay {
 
 #[cfg(windows)]
 use win32_overlay::run_overlay_thread;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_to_byte_idx_handles_ascii_and_cyrillic() {
+        let s = "= привет + 12";
+        assert_eq!(char_to_byte_idx(s, 0), 0);
+        assert_eq!(char_to_byte_idx(s, 2), 2);
+        // "привет" is 6 Cyrillic chars (2 bytes each -> 12 bytes)
+        assert_eq!(char_to_byte_idx(s, 8), 14);
+        assert_eq!(char_to_byte_idx(s, 99), s.len());
+        assert_eq!(&s[char_to_byte_idx(s, 2)..char_to_byte_idx(s, 8)], "привет");
+    }
+
+    #[test]
+    fn word_navigation_on_math_expression() {
+        let expr = "= 1920*9/16 + 100";
+        // Backward steps from end (17)
+        assert_eq!(prev_word_boundary(expr, 17), 14); // before "100"
+        assert_eq!(prev_word_boundary(expr, 14), 12); // before "+"
+        assert_eq!(prev_word_boundary(expr, 12), 9); // before "16"
+        assert_eq!(prev_word_boundary(expr, 9), 8); // before "/"
+        assert_eq!(prev_word_boundary(expr, 8), 7); // before "9"
+        assert_eq!(prev_word_boundary(expr, 7), 6); // before "*"
+        assert_eq!(prev_word_boundary(expr, 6), 2); // before "1920"
+        assert_eq!(prev_word_boundary(expr, 2), 0); // before "="
+        assert_eq!(prev_word_boundary(expr, 0), 0);
+
+        // Forward steps from start (0)
+        assert_eq!(next_word_boundary(expr, 0), 2); // start of "1920"
+        assert_eq!(next_word_boundary(expr, 2), 6); // start of "*"
+        assert_eq!(next_word_boundary(expr, 6), 7); // start of "9"
+        assert_eq!(next_word_boundary(expr, 7), 8); // start of "/"
+        assert_eq!(next_word_boundary(expr, 8), 9); // start of "16"
+        assert_eq!(next_word_boundary(expr, 9), 12); // start of "+"
+        assert_eq!(next_word_boundary(expr, 12), 14); // start of "100"
+        assert_eq!(next_word_boundary(expr, 14), 17); // end
+    }
+
+    #[test]
+    fn word_bounds_at_selects_token_under_cursor() {
+        let expr = "= 1920*9/16 + 100";
+        assert_eq!(word_bounds_at(expr, 3), (2, 6)); // "1920"
+        assert_eq!(word_bounds_at(expr, 6), (6, 7)); // "*"
+        assert_eq!(word_bounds_at(expr, 11), (9, 11)); // space right after "16" -> selects "16"
+        assert_eq!(word_bounds_at(expr, 17), (14, 17)); // past end -> selects "100"
+        assert_eq!(word_bounds_at("", 0), (0, 0));
+    }
+
+    #[test]
+    fn help_prefix_results_contain_all_six_prefixes() {
+        let items = build_help_prefix_results();
+        assert_eq!(items.len(), 6);
+        let prefixes: Vec<&str> = items.iter().map(|i| i.path_orig.as_str()).collect();
+        assert_eq!(prefixes, vec!["= ", "> ", "app:", "file:", "dir:", "win:"]);
+        assert!(items.iter().all(|i| i.kind == ItemKind::HelpPrefix));
+        assert!(items.iter().all(|i| i.section == ResultSection::HelpPrefixes));
+    }
+}
+

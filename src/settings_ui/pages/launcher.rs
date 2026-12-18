@@ -21,6 +21,15 @@ use windows::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
+const LAUNCHER_PREFIX_HINTS: [(&str, &str); 6] = [
+    ("=", "Калькулятор и расчёты"),
+    ("file:", "Только файлы"),
+    (">", "Системные команды"),
+    ("dir:", "Только папки"),
+    ("app:", "Только приложения"),
+    ("win:", "Открытые окна"),
+];
+
 /// Parses and adds comma/semicolon/whitespace-separated exclusion patterns from the inline
 /// text input box into `core.draft_cfg.launcher_excluded_patterns` with instant-apply.
 pub(in crate::settings_ui) fn commit_pattern_input(
@@ -640,6 +649,31 @@ pub(in crate::settings_ui) fn draw_shapes(
         view.hovered == Some(ModuleHitTarget::RebuildLauncherIndex),
         view.pressed == Some(ModuleHitTarget::RebuildLauncherIndex),
     );
+
+    // Card 3: Read-only Search Prefixes reference card (2 columns x 3 rows)
+    canvas.draw_rounded_box(
+        sr(lay.card_launcher_prefixes),
+        sf(8.0),
+        COL_CARD,
+        Some((COL_CARD_BORDER, border_w)),
+    );
+    for idx in 0..LAUNCHER_PREFIX_HINTS.len() {
+        let row = (idx / 2) as i32;
+        let col = (idx % 2) as i32;
+        let bx = if col == 0 { CARD_INNER_LEFT } else { 526 };
+        let by = 625 + row * 28;
+        canvas.draw_rounded_box(
+            RECT {
+                left: s(bx),
+                top: sy(by),
+                right: s(bx + 46),
+                bottom: sy(by + 20),
+            },
+            sf(4.0),
+            COL_SEGMENT_WELL,
+            Some((COL_CARD_BORDER, border_w)),
+        );
+    }
 }
 
 fn draw_list_row_shape(
@@ -1244,4 +1278,52 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         "Перестроить индекс",
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+
+    // Section 3: Read-only Search Prefixes reference card
+    draw_text_line(
+        mem_dc,
+        fonts.section,
+        COL_TEXT_SECONDARY,
+        RECT {
+            left: s(CONTENT_LEFT),
+            top: sy(592),
+            right: s(CONTENT_RIGHT),
+            bottom: sy(608),
+        },
+        "Префиксы поиска",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    for (idx, &(prefix, desc)) in LAUNCHER_PREFIX_HINTS.iter().enumerate() {
+        let row = (idx / 2) as i32;
+        let col = (idx % 2) as i32;
+        let bx = if col == 0 { CARD_INNER_LEFT } else { 526 };
+        let right_edge = if col == 0 { 512 } else { CARD_INNER_RIGHT };
+        let by = 625 + row * 28;
+        draw_text_line(
+            mem_dc,
+            fonts.keycap,
+            COL_ACCENT,
+            RECT {
+                left: s(bx),
+                top: sy(by),
+                right: s(bx + 46),
+                bottom: sy(by + 20),
+            },
+            prefix,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_line(
+            mem_dc,
+            fonts.small,
+            COL_TEXT_SECONDARY,
+            RECT {
+                left: s(bx + 56),
+                top: sy(by - 2),
+                right: s(right_edge),
+                bottom: sy(by + 22),
+            },
+            desc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
 }

@@ -29,7 +29,7 @@ pub(super) const HEADER_ROW1_DP: i32 = 46;
 pub(super) const HEADER_ROW2_DP: i32 = 34;
 pub(super) const HEADER_TOTAL_DP: i32 = HEADER_ROW1_DP + HEADER_ROW2_DP;
 pub(super) const STATUS_BAR_DP: i32 = 26;
-pub(super) const MIN_WIN_W_DP: i32 = 880;
+pub(super) const MIN_WIN_W_DP: i32 = 900;
 pub(super) const MIN_WIN_H_DP: i32 = 480;
 pub(super) const DEFAULT_BLANK_W: u32 = 1280;
 pub(super) const DEFAULT_BLANK_H: u32 = 720;
@@ -428,6 +428,133 @@ pub(super) struct CropSession {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResizeField {
+    Width,
+    Height,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResizeSession {
+    pub(super) width_buf: String,
+    pub(super) height_buf: String,
+    pub(super) active_field: ResizeField,
+    pub(super) lock_aspect: bool,
+    pub(super) orig_w: u32,
+    pub(super) orig_h: u32,
+}
+
+impl ResizeSession {
+    pub(super) fn new(w: u32, h: u32) -> Self {
+        let orig_w = w.max(1);
+        let orig_h = h.max(1);
+        Self {
+            width_buf: orig_w.to_string(),
+            height_buf: orig_h.to_string(),
+            active_field: ResizeField::Width,
+            lock_aspect: true,
+            orig_w,
+            orig_h,
+        }
+    }
+
+    pub(super) fn sync_to_image(&mut self, w: u32, h: u32) {
+        self.orig_w = w.max(1);
+        self.orig_h = h.max(1);
+        self.width_buf = self.orig_w.to_string();
+        self.height_buf = self.orig_h.to_string();
+    }
+
+    pub(super) fn push_digit(&mut self, ch: char) {
+        if !ch.is_ascii_digit() {
+            return;
+        }
+        let buf = match self.active_field {
+            ResizeField::Width => &mut self.width_buf,
+            ResizeField::Height => &mut self.height_buf,
+        };
+        if buf == "0" {
+            buf.clear();
+        }
+        if buf.len() < 4 {
+            buf.push(ch);
+            self.sync_locked_counterpart();
+        }
+    }
+
+    pub(super) fn backspace(&mut self) {
+        let buf = match self.active_field {
+            ResizeField::Width => &mut self.width_buf,
+            ResizeField::Height => &mut self.height_buf,
+        };
+        buf.pop();
+        self.sync_locked_counterpart();
+    }
+
+    pub(super) fn clear_active_field(&mut self) {
+        let buf = match self.active_field {
+            ResizeField::Width => &mut self.width_buf,
+            ResizeField::Height => &mut self.height_buf,
+        };
+        buf.clear();
+    }
+
+    pub(super) fn sync_locked_counterpart(&mut self) {
+        if !self.lock_aspect {
+            return;
+        }
+        match self.active_field {
+            ResizeField::Width => {
+                if let Ok(w) = self.width_buf.parse::<u32>() {
+                    if w > 0 {
+                        let h = ((w as u64 * self.orig_h as u64 + (self.orig_w as u64 / 2))
+                            / self.orig_w.max(1) as u64)
+                            .clamp(1, 8192) as u32;
+                        self.height_buf = h.to_string();
+                    }
+                }
+            }
+            ResizeField::Height => {
+                if let Ok(h) = self.height_buf.parse::<u32>() {
+                    if h > 0 {
+                        let w = ((h as u64 * self.orig_w as u64 + (self.orig_h as u64 / 2))
+                            / self.orig_h.max(1) as u64)
+                            .clamp(1, 8192) as u32;
+                        self.width_buf = w.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply_scale_percent(&mut self, pct: u32) {
+        let nw = ((self.orig_w as u64 * pct as u64 + 50) / 100).clamp(1, 8192) as u32;
+        let nh = ((self.orig_h as u64 * pct as u64 + 50) / 100).clamp(1, 8192) as u32;
+        self.width_buf = nw.to_string();
+        self.height_buf = nh.to_string();
+    }
+
+    pub(super) fn parsed_dims(&self) -> Option<(u32, u32)> {
+        let w = self.width_buf.parse::<u32>().ok()?;
+        let h = self.height_buf.parse::<u32>().ok()?;
+        if (1..=8192).contains(&w) && (1..=8192).contains(&h) {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransformOp {
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    FlipH,
+    FlipV,
+    Resize(u32, u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CropDragMode {
     NewSelection { start_x: i32, start_y: i32 },
     Move { last_x: i32, last_y: i32 },
@@ -492,9 +619,21 @@ pub(super) enum DragOp {
 pub(super) enum ToolbarHit {
     Tool(Tool),
     CropToggle,
+    TransformToggle,
     CropReset,
     CropCancel,
     CropApply,
+    RotateCcw,
+    RotateCw,
+    Rotate180,
+    FlipH,
+    FlipV,
+    ResizeWidthField,
+    ResizeHeightField,
+    ResizeLockAspect,
+    ResizeScale(u32),
+    ResizeApply,
+    ResizeCancel,
     CutTransparentMode,
     CutColorMode,
     CutLiftSelection,
@@ -520,6 +659,7 @@ pub(super) enum DeferredModalAction {
     None,
     OpenFile,
     SaveAs,
+    SaveMenu { x: i32, y: i32 },
     Destroy,
 }
 
@@ -528,9 +668,12 @@ pub(super) struct ToolbarLayout {
     pub(super) buttons: Vec<(RECT, ToolbarHit)>,
     pub(super) header_rect: RECT,
     pub(super) status_rect: RECT,
+    pub(super) save_split_rect: RECT,
     pub(super) crop_sep_x: i32,
     pub(super) file_sep_x: i32,
     pub(super) cut_sep_x: i32,
+    pub(super) resize_sep_x: i32,
+    pub(super) resize_x_rect: RECT,
     pub(super) cut_label_rect: RECT,
     pub(super) crop_info_rect: RECT,
     pub(super) crop_badge_rect: Option<RECT>,
@@ -659,6 +802,7 @@ pub(super) struct EditorState {
     pub(super) selected_idx: Option<usize>,
     pub(super) active_text: Option<ActiveTextDraft>,
     pub(super) crop: Option<CropSession>,
+    pub(super) resize: Option<ResizeSession>,
     pub(super) drag: DragOp,
 
     pub(super) status_message: Option<(String, bool)>,
@@ -735,6 +879,7 @@ impl EditorState {
             selected_idx: None,
             active_text: None,
             crop: None,
+            resize: None,
             drag: DragOp::None,
             status_message: None,
             dirty_since_save: false,
@@ -807,6 +952,9 @@ impl EditorState {
                 ipc::trim_process_working_set();
             }
             self.crop = None;
+            if let Some(ref mut rs) = self.resize {
+                rs.sync_to_image(self.img_w.max(1) as u32, self.img_h.max(1) as u32);
+            }
             self.drag = DragOp::None;
             self.fit_mode = true;
             self.recompute_layout();
@@ -986,6 +1134,7 @@ impl EditorState {
         self.selected_idx = None;
         self.active_text = None;
         self.crop = None;
+        self.resize = None;
         self.drag = DragOp::None;
         self.next_step_num = 1;
         self.fit_mode = true;
@@ -1066,8 +1215,12 @@ impl EditorState {
     }
 
     pub(super) fn enter_crop_mode(&mut self) {
+        if self.show_welcome {
+            return;
+        }
         self.commit_active_text(false);
         self.commit_floating_layer();
+        self.resize = None;
         self.selection_rect = None;
         self.selected_idx = None;
         self.drag = DragOp::None;
@@ -1163,6 +1316,115 @@ impl EditorState {
         ipc::trim_process_working_set();
         self.set_status(hwnd, format!("Обрезано до {} × {} px", cw, ch), true);
         true
+    }
+
+    pub(super) fn toggle_resize_bar(&mut self) {
+        if self.resize.is_some() {
+            self.resize = None;
+            self.recompute_layout();
+            return;
+        }
+        if self.show_welcome {
+            return;
+        }
+        self.commit_active_text(false);
+        self.exit_crop_mode();
+        self.drag = DragOp::None;
+        self.resize = Some(ResizeSession::new(
+            self.img_w.max(1) as u32,
+            self.img_h.max(1) as u32,
+        ));
+        self.recompute_layout();
+    }
+
+    pub(super) fn exit_resize_bar(&mut self) {
+        if self.resize.take().is_some() {
+            self.recompute_layout();
+        }
+    }
+
+    pub(super) fn apply_geometric_transform(&mut self, hwnd: HWND, op: TransformOp) -> bool {
+        if self.show_welcome {
+            return false;
+        }
+        self.commit_active_text(false);
+        self.exit_crop_mode();
+        self.selection_rect = None;
+        self.drag = DragOp::None;
+
+        if let TransformOp::Resize(nw, nh) = op {
+            if nw as i32 == self.img_w && nh as i32 == self.img_h {
+                self.set_status(hwnd, "Размер холста не изменился", true);
+                return false;
+            }
+        }
+
+        let flattened = unsafe { self.render_flattened_surface() };
+        let transformed = match op {
+            TransformOp::RotateCw => flattened.rotate_90(true),
+            TransformOp::RotateCcw => flattened.rotate_90(false),
+            TransformOp::Rotate180 => {
+                let mut s = flattened;
+                s.rotate_180_in_place();
+                Some(s)
+            }
+            TransformOp::FlipH => {
+                let mut s = flattened;
+                s.flip_horizontal_in_place();
+                Some(s)
+            }
+            TransformOp::FlipV => {
+                let mut s = flattened;
+                s.flip_vertical_in_place();
+                Some(s)
+            }
+            TransformOp::Resize(nw, nh) => flattened.resize_bilinear(nw, nh),
+        };
+        let Some(surface) = transformed else {
+            self.set_status(hwnd, "Не удалось преобразовать изображение", false);
+            return false;
+        };
+
+        self.push_undo_snapshot();
+        let (new_w, new_h, next_pixels) = surface_to_argb_vec(surface);
+        self.img_w = new_w;
+        self.img_h = new_h;
+        self.base_pixels = Arc::new(next_pixels);
+        self.annotations.clear();
+        self.floating = None;
+        self.selected_idx = None;
+        self.next_step_num = 1;
+        self.comp_canvas = Canvas::empty();
+        self.comp_dirty = true;
+        self.fit_mode = true;
+        if let Some(ref mut rs) = self.resize {
+            rs.sync_to_image(new_w.max(1) as u32, new_h.max(1) as u32);
+        }
+        self.recompute_layout();
+        ipc::trim_process_working_set();
+
+        let msg = match op {
+            TransformOp::RotateCw => format!("Поворот 90° по часовой ({} × {} px)", new_w, new_h),
+            TransformOp::RotateCcw => format!("Поворот 90° против часовой ({} × {} px)", new_w, new_h),
+            TransformOp::Rotate180 => "Поворот на 180°".to_string(),
+            TransformOp::FlipH => "Отражено по горизонтали".to_string(),
+            TransformOp::FlipV => "Отражено по вертикали".to_string(),
+            TransformOp::Resize(nw, nh) => format!("Размер изменён: {} × {} px", nw, nh),
+        };
+        self.set_status(hwnd, msg, true);
+        true
+    }
+
+    pub(super) fn apply_resize_session(&mut self, hwnd: HWND) -> bool {
+        let Some(dims) = self.resize.as_ref().and_then(ResizeSession::parsed_dims) else {
+            self.set_status(hwnd, "Введите корректный размер (1–8192 px)", false);
+            return false;
+        };
+        let ok = self.apply_geometric_transform(hwnd, TransformOp::Resize(dims.0, dims.1));
+        if ok {
+            self.exit_resize_bar();
+        }
+        ok
     }
 
     pub(super) fn delete_selected(&mut self) -> bool {
@@ -1381,30 +1643,44 @@ impl EditorState {
             },
             ToolbarHit::CropToggle,
         ));
+        let transform_x = crop_x + btn_w + gap;
+        self.toolbar.buttons.push((
+            RECT {
+                left: transform_x,
+                top: row1_y,
+                right: transform_x + btn_w,
+                bottom: row1_y + btn_h,
+            },
+            ToolbarHit::TransformToggle,
+        ));
 
-        // Right-aligned action controls on Row 1.
-        let save_w = self.s(86);
-        let save_as_w = self.s(74);
+        // Right-aligned action controls on Row 1 (unified Save split-button + Copy + history/file icons).
+        let save_w = self.s(84);
+        let save_drop_w = self.s(24);
         let copy_w = self.s(86);
         let icon_w = self.s(28);
         let mut rx = w - pad_x;
 
         let save_as_rect = RECT {
-            left: rx - save_as_w,
+            left: rx - save_drop_w,
             top: row1_y,
             right: rx,
             bottom: row1_y + btn_h,
         };
-        self.toolbar.buttons.push((save_as_rect, ToolbarHit::SaveAs));
-        rx = save_as_rect.left - gap;
-
         let save_rect = RECT {
-            left: rx - save_w,
+            left: save_as_rect.left - save_w,
             top: row1_y,
-            right: rx,
+            right: save_as_rect.left,
+            bottom: row1_y + btn_h,
+        };
+        self.toolbar.save_split_rect = RECT {
+            left: save_rect.left,
+            top: row1_y,
+            right: save_as_rect.right,
             bottom: row1_y + btn_h,
         };
         self.toolbar.buttons.push((save_rect, ToolbarHit::Save));
+        self.toolbar.buttons.push((save_as_rect, ToolbarHit::SaveAs));
         rx = save_rect.left - gap;
 
         let copy_rect = RECT {
@@ -1464,10 +1740,12 @@ impl EditorState {
         };
         self.toolbar.buttons.push((open_rect, ToolbarHit::OpenFile));
 
-        // Row 2: Contextual Crop controls OR Color swatches + Size presets + Cutout options.
+        // Row 2: Contextual Crop controls OR Transform/Resize controls OR Color swatches + Size presets + Cutout options.
         let row2_top = row1_h;
         let row2_h = self.s(HEADER_ROW2_DP);
         self.toolbar.cut_sep_x = 0;
+        self.toolbar.resize_sep_x = 0;
+        self.toolbar.resize_x_rect = RECT::default();
         self.toolbar.cut_label_rect = RECT::default();
         if self.crop.is_some() {
             let act_h = self.s(24);
@@ -1514,6 +1792,119 @@ impl EditorState {
                     bottom: act_y + act_h,
                 },
                 ToolbarHit::CropCancel,
+            ));
+        } else if self.resize.is_some() {
+            self.toolbar.crop_info_rect = RECT::default();
+            let act_h = self.s(24);
+            let act_y = row2_top + (row2_h - act_h) / 2;
+            let mut bx = pad_x;
+            let tiny_gap = self.s(4);
+
+            for (w_dp, hit) in [
+                (38, ToolbarHit::RotateCcw),
+                (38, ToolbarHit::RotateCw),
+                (40, ToolbarHit::Rotate180),
+                (30, ToolbarHit::FlipH),
+                (30, ToolbarHit::FlipV),
+            ] {
+                let bw = self.s(w_dp);
+                self.toolbar.buttons.push((
+                    RECT {
+                        left: bx,
+                        top: act_y,
+                        right: bx + bw,
+                        bottom: act_y + act_h,
+                    },
+                    hit,
+                ));
+                bx += bw + tiny_gap;
+            }
+
+            self.toolbar.resize_sep_x = bx + self.s(3);
+            bx = self.toolbar.resize_sep_x + self.s(9);
+
+            let field_w = self.s(66);
+            self.toolbar.buttons.push((
+                RECT {
+                    left: bx,
+                    top: act_y,
+                    right: bx + field_w,
+                    bottom: act_y + act_h,
+                },
+                ToolbarHit::ResizeWidthField,
+            ));
+            bx += field_w;
+
+            let x_w = self.s(16);
+            self.toolbar.resize_x_rect = RECT {
+                left: bx,
+                top: act_y,
+                right: bx + x_w,
+                bottom: act_y + act_h,
+            };
+            bx += x_w;
+
+            self.toolbar.buttons.push((
+                RECT {
+                    left: bx,
+                    top: act_y,
+                    right: bx + field_w,
+                    bottom: act_y + act_h,
+                },
+                ToolbarHit::ResizeHeightField,
+            ));
+            bx += field_w + self.s(6);
+
+            let lock_w = self.s(76);
+            self.toolbar.buttons.push((
+                RECT {
+                    left: bx,
+                    top: act_y,
+                    right: bx + lock_w,
+                    bottom: act_y + act_h,
+                },
+                ToolbarHit::ResizeLockAspect,
+            ));
+            bx += lock_w + self.s(8);
+
+            for (pct, w_dp) in [(50u32, 38), (75, 38), (150, 42), (200, 42)] {
+                let pw = self.s(w_dp);
+                if bx + pw + self.s(168) <= w - pad_x {
+                    self.toolbar.buttons.push((
+                        RECT {
+                            left: bx,
+                            top: act_y,
+                            right: bx + pw,
+                            bottom: act_y + act_h,
+                        },
+                        ToolbarHit::ResizeScale(pct),
+                    ));
+                    bx += pw + tiny_gap;
+                }
+            }
+
+            bx += self.s(4);
+            let apply_w = self.s(84);
+            self.toolbar.buttons.push((
+                RECT {
+                    left: bx,
+                    top: act_y,
+                    right: bx + apply_w,
+                    bottom: act_y + act_h,
+                },
+                ToolbarHit::ResizeApply,
+            ));
+            bx += apply_w + self.s(5);
+
+            let cancel_w = self.s(68);
+            self.toolbar.buttons.push((
+                RECT {
+                    left: bx,
+                    top: act_y,
+                    right: bx + cancel_w,
+                    bottom: act_y + act_h,
+                },
+                ToolbarHit::ResizeCancel,
             ));
         } else {
             self.toolbar.crop_info_rect = RECT::default();

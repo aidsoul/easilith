@@ -1,9 +1,37 @@
 include!("src/icon.rs");
 
-fn build_ico_file(sizes: &[u32]) -> Vec<u8> {
+fn build_png_icon_payload(kind: AppIconKind, size: u32) -> Vec<u8> {
+    let s = size.max(1);
+    let rgba = render_rgba_for(kind, s);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, s, s);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Best);
+        let mut writer = encoder
+            .write_header()
+            .expect("Failed to write PNG header for icon");
+        writer
+            .write_image_data(&rgba)
+            .expect("Failed to encode PNG icon frame");
+    }
+    out
+}
+
+fn build_ico_file(kind: AppIconKind, sizes: &[u32]) -> Vec<u8> {
+    // Keep <= 32px as raw DIB for instant Win32 titlebar/taskbar loading and universal compatibility;
+    // store >= 40px as PNG-compressed ICO frames (native Windows Vista–11 standard, ~20x smaller).
     let payloads: Vec<(u32, Vec<u8>)> = sizes
         .iter()
-        .map(|&s| (s, build_dib_icon_payload(s)))
+        .map(|&s| {
+            let data = if s >= 40 {
+                build_png_icon_payload(kind, s)
+            } else {
+                build_dib_icon_payload_for(kind, s)
+            };
+            (s, data)
+        })
         .collect();
 
     let header_bytes = 6 + payloads.len() * 16;
@@ -78,19 +106,29 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let out_dir =
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is not set"));
-        let ico_bytes = build_ico_file(&[16, 20, 24, 32, 40, 48, 64, 128, 256]);
-        let ico_hash = fnv1a_64(&ico_bytes);
-        let ico_name = format!("easilith_{:016x}.ico", ico_hash);
-        let ico_path = out_dir.join(&ico_name);
+        const FULL_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 128, 256];
+        const EDITOR_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64];
+        let variants = [
+            (AppIconKind::Main, "main", "1", FULL_SIZES),
+            (AppIconKind::Editor, "editor", "2", EDITOR_SIZES),
+            (AppIconKind::Viewer, "viewer", "3", FULL_SIZES),
+        ];
 
-        // Remove stale generated icon/resource artifacts so `rc.exe` / linker always embeds the latest icon.
+        let mut generated: Vec<(String, String, Vec<u8>)> = Vec::with_capacity(variants.len());
+        for (kind, tag, res_id, sizes) in variants {
+            let ico_bytes = build_ico_file(kind, sizes);
+            let ico_hash = fnv1a_64(&ico_bytes);
+            let ico_name = format!("easilith_{}_{:016x}.ico", tag, ico_hash);
+            generated.push((res_id.to_string(), ico_name, ico_bytes));
+        }
+
+        // Remove stale generated icon/resource artifacts so `rc.exe` / linker always embeds the latest icons.
         if let Ok(entries) = std::fs::read_dir(&out_dir) {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
                 if let Some(name) = file_name.to_str() {
-                    if (name.starts_with("easilith")
-                        && name.ends_with(".ico")
-                        && name != ico_name.as_str())
+                    let is_current_ico = generated.iter().any(|(_, cur, _)| cur == name);
+                    if (name.starts_with("easilith") && name.ends_with(".ico") && !is_current_ico)
                         || matches!(name, "resource.rc" | "resource.res" | "resource.lib")
                     {
                         let _ = std::fs::remove_file(entry.path());
@@ -99,15 +137,17 @@ fn main() {
             }
         }
 
-        std::fs::write(&ico_path, ico_bytes).expect("Failed to write generated .ico file");
-
-        let ico_path_str = ico_path
-            .to_str()
-            .expect("Valid UTF-8 OUT_DIR path")
-            .replace('\\', "/");
-
         let mut res = winresource::WindowsResource::new();
-        res.set_icon_with_id(&ico_path_str, "1");
+        for (res_id, ico_name, ico_bytes) in &generated {
+            let ico_path = out_dir.join(ico_name);
+            std::fs::write(&ico_path, ico_bytes).expect("Failed to write generated .ico file");
+            let ico_path_str = ico_path
+                .to_str()
+                .expect("Valid UTF-8 OUT_DIR path")
+                .replace('\\', "/");
+            res.set_icon_with_id(&ico_path_str, res_id);
+        }
+
         res.set_manifest(APP_MANIFEST);
         res.set_language(0x0409);
         res.set("ProductName", "Easilith");

@@ -67,7 +67,11 @@ fn extract_icon_rgba(path_orig: &str, kind: ItemKind, target_px: i32) -> Option<
                 extract_shell_file_icon(path_orig, target_px)
             }
         }
-        ItemKind::Calculator | ItemKind::Color | ItemKind::Command | ItemKind::Url => None,
+        ItemKind::Calculator
+        | ItemKind::Color
+        | ItemKind::Command
+        | ItemKind::Url
+        | ItemKind::HelpPrefix => None,
     }
 }
 
