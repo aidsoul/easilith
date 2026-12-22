@@ -1,5 +1,11 @@
 # Easilith
 
+<p align="center">
+  <img src="docs/screenshots/settings-overview.png" alt="Easilith Settings" />
+</p>
+
+[Больше изображений](#скриншоты)
+
 Easilith — лёгкая нативная утилита для Windows 10/11 на чистом Rust и Win32 (`windows = "0.58"`, цель `x86_64-pc-windows-msvc`). Она управляет окнами, курсором, скриншотами, второстепенными панелями задач и быстрым поиском в мультимониторных конфигурациях. Приложение не использует Electron, WebView2, HTML/CSS/JS, Qt, egui, wgpu и асинхронные рантаймы.
 
 Целевые показатели демона: 3–6 МБ рабочего набора и 0.0% CPU в простое. Окно настроек и тяжёлые инструменты выполняются в эфемерных дочерних процессах, поэтому закрытие окна освобождает память, GDI- и USER-ресурсы.
@@ -231,6 +237,20 @@ cargo test
 Приложение предназначено для Windows 10/11 x64. Функциональность скриншотов зависит от доступности DXGI Desktop Duplication, Windows Graphics Capture и WinRT OCR.
 
 В текущей версии не реализованы оверлей HUD на Direct2D и DirectComposition, телеметрия железа и FPS через ETW, профили приложений с таблицами новой версии SQLite и горячие клавиши размещения окна по сетке. Эти возможности относятся к планируемым модулям. Планы и статус работы описаны в [TODO.md](TODO.md).
+
+## Скриншоты
+
+<p float="left">
+  <img src="docs/screenshots/settings-overview.png" width="250" alt="Settings Overview" />
+  <img src="docs/screenshots/settings-module-page.png" width="250" alt="Module Settings Page" />
+  <img src="docs/screenshots/launcher-search.png" width="250" alt="Quick Launcher" />
+  <img src="docs/screenshots/window-snap.png" width="250" alt="WindowSnap" />
+  <img src="docs/screenshots/screenshot-region-capture.png" width="250" alt="Region Capture" />
+  <img src="docs/screenshots/screenshot-pinned-overlay.png" width="250" alt="Pinned Overlay" />
+  <img src="docs/screenshots/screenshot-history.png" width="250" alt="Screenshot History" />
+  <img src="docs/screenshots/screenshot-editor.png" width="250" alt="Annotation Editor" />
+  <img src="docs/screenshots/image-viewer.png" width="250" alt="Image Viewer" />
+</p>
 
 ## Лицензия
 
