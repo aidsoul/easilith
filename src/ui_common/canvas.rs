@@ -409,9 +409,7 @@ impl Canvas {
         }
         let packed = colorref_to_bgra(col);
         let row_off = (y as usize) * (self.width as usize);
-        for x in start..end {
-            self.pixels[row_off + x as usize] = packed;
-        }
+        self.pixels[row_off + start as usize..row_off + end as usize].fill(packed);
     }
 
     pub fn draw_vline(&mut self, x: i32, y1: i32, y2: i32, col: COLORREF) {

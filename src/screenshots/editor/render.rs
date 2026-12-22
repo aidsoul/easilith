@@ -2453,9 +2453,7 @@ fn draw_mosaic_rect(canvas: &mut Canvas, rect: RECT, block_size: i32) {
                     | 0xFF00_0000;
                 for y in by..block_y1 {
                     let row_off = (y as usize) * stride;
-                    for x in bx..block_x1 {
-                        canvas.pixels[row_off + x as usize] = avg;
-                    }
+                    canvas.pixels[row_off + bx as usize..row_off + block_x1 as usize].fill(avg);
                 }
             }
             bx = block_x1;

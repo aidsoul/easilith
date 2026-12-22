@@ -753,20 +753,6 @@ unsafe extern "system" fn switcher_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
         }
     }
 
-    // Filter out background / suspended UWP apps and windows on other virtual desktops via DWMWA_CLOAKED.
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED,
-        &mut cloaked as *mut u32 as *mut _,
-        size_of::<u32>() as u32,
-    )
-    .is_ok()
-        && cloaked != 0
-    {
-        return BOOL::from(true);
-    }
-
     if hwnd_matches_class_list(hwnd, IGNORED_SWITCHER_CLASSES) {
         return BOOL::from(true);
     }
@@ -778,6 +764,20 @@ unsafe extern "system" fn switcher_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
     }
     let title = String::from_utf16_lossy(&title_buf[..title_len]);
     if title.trim().is_empty() {
+        return BOOL::from(true);
+    }
+
+    // Filter out background / suspended UWP apps and windows on other virtual desktops via DWMWA_CLOAKED.
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
         return BOOL::from(true);
     }
 

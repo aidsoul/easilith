@@ -835,19 +835,24 @@ impl WindowMemoryState {
 
     fn handle_window_destroy(&mut self, hwnd: HWND) {
         let raw = hwnd.0 as isize;
-        self.restored_hwnds.remove(&raw);
+        let was_restored = self.restored_hwnds.remove(&raw);
+        let pending_before = self.pending_restore_hwnds.len();
         self.pending_restore_hwnds.retain(|&(h, _)| h != raw);
+        let pending_changed = self.pending_restore_hwnds.len() != pending_before;
         if matches!(self.last_fg, Some((h, _)) if h == raw) {
             self.last_fg = None;
         }
 
         if !WINDOW_MEMORY_ENABLED.load(Ordering::Relaxed) {
-            self.tracked_hwnds.remove(&raw);
-            WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            let was_tracked = self.tracked_hwnds.remove(&raw).is_some();
+            if was_restored || pending_changed || was_tracked {
+                WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            }
             return;
         }
 
         let cached = self.tracked_hwnds.remove(&raw);
+        let was_tracked = cached.is_some();
 
         let live_id = unsafe {
             if is_candidate_main_window(hwnd, true) {
@@ -861,7 +866,9 @@ impl WindowMemoryState {
         };
 
         if live_id.is_none() && cached.is_none() {
-            WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            if was_restored || pending_changed {
+                WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+            }
             return;
         }
 
@@ -891,7 +898,9 @@ impl WindowMemoryState {
                 return;
             }
         }
-        WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+        if was_restored || pending_changed || was_tracked {
+            WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+        }
     }
 
     fn handle_window_show(&mut self, hwnd: HWND) {

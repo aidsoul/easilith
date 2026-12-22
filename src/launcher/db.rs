@@ -271,6 +271,12 @@ fn try_open_and_init(db_path: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let user_ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if user_ver >= LAUNCHER_SCHEMA_VERSION {
+        return Ok(());
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS db_meta (
              key TEXT PRIMARY KEY,
@@ -774,7 +780,7 @@ impl PendingLauncherBatch {
         for event in events {
             match event {
                 PendingEvent::Upsert(item) => {
-                    let _ = tx.execute(
+                    if let Ok(mut stmt) = tx.prepare_cached(
                         "INSERT INTO items (
                             path_key, path_orig, name_orig, name_fold, kind,
                             source_root, target_path, mtime_unix, seen_gen
@@ -788,7 +794,8 @@ impl PendingLauncherBatch {
                             target_path = COALESCE(excluded.target_path, items.target_path),
                             mtime_unix = excluded.mtime_unix,
                             seen_gen = excluded.seen_gen",
-                        params![
+                    ) {
+                        let _ = stmt.execute(params![
                             item.path_key,
                             item.path_orig,
                             item.name_orig,
@@ -798,17 +805,18 @@ impl PendingLauncherBatch {
                             item.target_path,
                             item.mtime_unix as i64,
                             cur_gen,
-                        ],
-                    );
+                        ]);
+                    }
                 }
                 PendingEvent::UpdateMtime {
                     path_key,
                     mtime_unix,
                 } => {
-                    let _ = tx.execute(
-                        "UPDATE items SET mtime_unix = ?1 WHERE path_key = ?2",
-                        params![mtime_unix as i64, path_key],
-                    );
+                    if let Ok(mut stmt) =
+                        tx.prepare_cached("UPDATE items SET mtime_unix = ?1 WHERE path_key = ?2")
+                    {
+                        let _ = stmt.execute(params![mtime_unix as i64, path_key]);
+                    }
                 }
                 PendingEvent::RemoveSubtree { path_key } => {
                     let prefix = if path_key.ends_with('\\') {
@@ -817,10 +825,11 @@ impl PendingLauncherBatch {
                         format!("{}\\", path_key)
                     };
                     let upper = path_prefix_upper_bound(&prefix);
-                    let _ = tx.execute(
+                    if let Ok(mut stmt) = tx.prepare_cached(
                         "DELETE FROM items WHERE path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)",
-                        params![path_key, prefix, upper],
-                    );
+                    ) {
+                        let _ = stmt.execute(params![path_key, prefix, upper]);
+                    }
                 }
                 PendingEvent::Rename {
                     old_path_key,
@@ -834,40 +843,46 @@ impl PendingLauncherBatch {
                     query_norm,
                     now_secs,
                 } => {
-                    if let Ok(Some((id, old_score, last_launched))) = tx
-                        .query_row(
+                    let existing = tx
+                        .prepare_cached(
                             "SELECT id, frecency_score, last_launched FROM items WHERE path_key = ?1",
-                            params![path_key],
-                            |r| {
+                        )
+                        .ok()
+                        .and_then(|mut stmt| {
+                            stmt.query_row(params![path_key], |r| {
                                 Ok((
                                     r.get::<_, i64>(0)?,
                                     r.get::<_, f64>(1)?,
                                     r.get::<_, i64>(2)?.max(0) as u64,
                                 ))
-                            },
-                        )
-                        .optional()
-                    {
+                            })
+                            .optional()
+                            .ok()
+                            .flatten()
+                        });
+                    if let Some((id, old_score, last_launched)) = existing {
                         let new_score = record_frecency_hit(old_score, last_launched, now_secs);
-                        let _ = tx.execute(
+                        if let Ok(mut stmt) = tx.prepare_cached(
                             "UPDATE items
                              SET launch_count = launch_count + 1,
                                  frecency_score = ?1,
                                  last_launched = ?2
                              WHERE id = ?3",
-                            params![new_score, now_secs as i64, id],
-                        );
+                        ) {
+                            let _ = stmt.execute(params![new_score, now_secs as i64, id]);
+                        }
                         if let Some(q) = query_norm {
                             let trimmed = q.trim();
                             if !trimmed.is_empty() && trimmed.chars().count() <= 32 {
-                                let _ = tx.execute(
+                                if let Ok(mut stmt) = tx.prepare_cached(
                                     "INSERT INTO query_aliases (query_norm, item_id, select_count, last_used)
                                      VALUES (?1, ?2, 1, ?3)
                                      ON CONFLICT(query_norm, item_id) DO UPDATE SET
                                         select_count = select_count + 1,
                                         last_used = excluded.last_used",
-                                    params![trimmed, id, now_secs as i64],
-                                );
+                                ) {
+                                    let _ = stmt.execute(params![trimmed, id, now_secs as i64]);
+                                }
                             }
                         }
                     }

@@ -1546,11 +1546,8 @@ pub(super) fn collect_viewer_items(target: &Path, cfg: &AppConfig) -> (Vec<PathB
                     if !io::is_supported_image_extension(&p) {
                         continue;
                     }
-                    if let Ok(meta) = fs::symlink_metadata(&p) {
-                        if meta.is_file()
-                            && !meta.file_type().is_symlink()
-                            && !io::is_dangerous_reparse_path(&p)
-                        {
+                    if let Ok(meta) = ent.metadata() {
+                        if meta.is_file() && !io::is_dangerous_reparse_with_meta(&p, &meta) {
                             paths.push(p);
                         }
                     }

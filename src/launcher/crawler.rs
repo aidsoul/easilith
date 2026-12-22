@@ -1374,7 +1374,9 @@ fn crawl_dir_bfs_capped(
                 break;
             }
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            // `DirEntry::metadata()` never traverses symlinks and reuses `WIN32_FIND_DATAW`
+            // directly on Windows (zero extra stat syscalls per file during 100k-item crawls).
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
             #[cfg(windows)]
@@ -1397,12 +1399,24 @@ fn crawl_dir_bfs_capped(
                     continue;
                 }
                 if !root.is_start_menu {
-                    if let Some(row) =
-                        build_item_from_path_with_meta(&path, &meta, root.id, false, false, filter)
-                    {
-                        if seen.insert(row.path_key.clone()) {
-                            out.push(row);
-                        }
+                    let path_orig = path.to_string_lossy().into_owned();
+                    let path_key = normalize_path_key(&path_orig);
+                    if seen.insert(path_key.clone()) {
+                        let name_fold = fold_lower(&dir_name);
+                        out.push(DbItemRow {
+                            id: 0,
+                            path_key,
+                            path_orig,
+                            name_orig: dir_name,
+                            name_fold,
+                            kind: ItemKind::Folder,
+                            source_root: root.id,
+                            target_path: None,
+                            mtime_unix: file_mtime_unix(&meta),
+                            launch_count: 0,
+                            frecency_score: 0.0,
+                            last_launched: 0,
+                        });
                     }
                 }
                 if root.recursive

@@ -334,20 +334,17 @@ fn scan_screenshots_dir_bounded(
 
     for item in read_iter.flatten() {
         let path = item.path();
-        if io::is_dangerous_reparse_path(&path) {
-            continue;
-        }
-        let Ok(ft) = item.file_type() else {
+        let Ok(meta) = item.metadata() else {
             continue;
         };
-        if ft.is_symlink() {
+        if io::is_dangerous_reparse_with_meta(&path, &meta) {
             continue;
         }
-        if ft.is_file() {
+        if meta.is_file() {
             if let Some(entry) = build_history_entry(&path, fallback_proc, today, yesterday) {
                 entries.push(entry);
             }
-        } else if ft.is_dir() && depth < 2 {
+        } else if meta.is_dir() && depth < 2 {
             // Depth 0 -> Depth 1: `<root_dir>\<Процесс>` (or legacy `<Месяц.Год>`).
             // Depth 1 -> Depth 2: `<root_dir>\<Процесс>\<ГГГГ-ММ>` — pass Depth-1 folder name
             // as fallback process label when filenames omit `_<proc>`.

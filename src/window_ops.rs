@@ -1939,20 +1939,6 @@ unsafe extern "system" fn topmost_window_enum_proc(hwnd: HWND, lparam: LPARAM) -
         return BOOL::from(true);
     }
 
-    // Skip DWM-cloaked UWP/WinUI windows (e.g. suspended Store apps or windows on other virtual desktops).
-    let mut cloaked: u32 = 0;
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED,
-        &mut cloaked as *mut u32 as *mut _,
-        size_of::<u32>() as u32,
-    )
-    .is_ok()
-        && cloaked != 0
-    {
-        return BOOL::from(true);
-    }
-
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err()
         || (rect.right - rect.left) <= 1
@@ -1966,6 +1952,20 @@ unsafe extern "system" fn topmost_window_enum_proc(hwnd: HWND, lparam: LPARAM) -
         if hmon != expected_mon {
             return BOOL::from(true);
         }
+    }
+
+    // Skip DWM-cloaked UWP/WinUI windows (e.g. suspended Store apps or windows on other virtual desktops).
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return BOOL::from(true);
     }
 
     search.found = Some(hwnd);

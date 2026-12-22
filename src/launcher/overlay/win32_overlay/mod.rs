@@ -1235,12 +1235,28 @@ unsafe extern "system" fn overlay_wnd_proc(
                     {
                         let mut state = cell.borrow_mut();
                         state.status_notice = Some(if ok {
-                            let preview: String = val
-                                .replace('\r', "")
-                                .replace('\n', " ↵ ")
-                                .chars()
-                                .take(60)
-                                .collect();
+                            let mut preview = String::with_capacity(64);
+                            let mut count = 0usize;
+                            for ch in val.chars() {
+                                if ch == '\r' {
+                                    continue;
+                                }
+                                if ch == '\n' {
+                                    for sub in [' ', '↵', ' '] {
+                                        if count >= 60 {
+                                            break;
+                                        }
+                                        preview.push(sub);
+                                        count += 1;
+                                    }
+                                } else {
+                                    preview.push(ch);
+                                    count += 1;
+                                }
+                                if count >= 60 {
+                                    break;
+                                }
+                            }
                             format!("Скопировано: {}", preview)
                         } else {
                             "Не удалось скопировать в буфер обмена".to_string()

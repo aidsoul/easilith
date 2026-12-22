@@ -32,6 +32,7 @@ pub(crate) use fs_safe::pick_save_image_dialog;
 pub(crate) use fs_safe::save_image_atomic;
 pub(crate) use fs_safe::save_screenshot_organized_atomic;
 pub(crate) use fs_safe::is_dangerous_reparse_path;
+pub(crate) use fs_safe::is_dangerous_reparse_with_meta;
 pub(crate) use fs_safe::is_allowed_screenshot_extension;
 pub(crate) use fs_safe::is_supported_image_extension;
 pub(crate) use fs_safe::verify_safe_screenshot_file;

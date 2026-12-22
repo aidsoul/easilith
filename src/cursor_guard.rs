@@ -244,6 +244,7 @@ static EDGE_PUSH_DIR: AtomicUsize = AtomicUsize::new(0);
 static EDGE_LAST_X: AtomicI32 = AtomicI32::new(0);
 static EDGE_LAST_Y: AtomicI32 = AtomicI32::new(0);
 static EDGE_HAVE_LAST_POS: AtomicBool = AtomicBool::new(false);
+static EDGE_LAST_MON_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 pub fn sync_edge_smoothing_config(enabled: bool) {
     EDGE_SMOOTH_ENABLED.store(enabled, Ordering::Release);
@@ -251,6 +252,7 @@ pub fn sync_edge_smoothing_config(enabled: bool) {
         EDGE_PUSH_STREAK.store(0, Ordering::Relaxed);
         EDGE_PUSH_DIR.store(0, Ordering::Relaxed);
         EDGE_HAVE_LAST_POS.store(false, Ordering::Relaxed);
+        EDGE_LAST_MON_IDX.store(usize::MAX, Ordering::Relaxed);
     }
 }
 
@@ -284,6 +286,7 @@ pub fn refresh_monitor_edges() {
     EDGE_PUSH_STREAK.store(0, Ordering::Relaxed);
     EDGE_PUSH_DIR.store(0, Ordering::Relaxed);
     EDGE_HAVE_LAST_POS.store(false, Ordering::Relaxed);
+    EDGE_LAST_MON_IDX.store(usize::MAX, Ordering::Relaxed);
 }
 
 #[inline]
@@ -341,6 +344,30 @@ pub fn check_edge_warp(x: i32, y: i32, mut get_now_ms: impl FnMut() -> u64) -> O
         return None;
     }
 
+    // Fast path for >99% of WM_MOUSEMOVE events: cursor stays strictly inside the interior
+    // (>= 1 px from all four edges) of the last known monitor, so no edge warp can occur.
+    let cached_idx = EDGE_LAST_MON_IDX.load(Ordering::Relaxed);
+    if cached_idx < count {
+        let al = EDGE_LEFT[cached_idx].load(Ordering::Relaxed);
+        let at = EDGE_TOP[cached_idx].load(Ordering::Relaxed);
+        let ar = EDGE_RIGHT[cached_idx].load(Ordering::Relaxed);
+        let ab = EDGE_BOTTOM[cached_idx].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if EDGE_GEN.load(Ordering::Acquire) == gen1
+            && prev_x >= al
+            && prev_x < ar
+            && prev_y >= at
+            && prev_y < ab
+            && x > al
+            && x < ar.saturating_sub(1)
+            && y > at
+            && y < ab.saturating_sub(1)
+        {
+            reset_edge_push();
+            return None;
+        }
+    }
+
     let mut rects = [(0i32, 0i32, 0i32, 0i32); MAX_EDGE_MONITORS];
     for i in 0..count {
         rects[i] = (
@@ -367,10 +394,12 @@ pub fn check_edge_warp(x: i32, y: i32, mut get_now_ms: impl FnMut() -> u64) -> O
         reset_edge_push();
         return None;
     };
+    EDGE_LAST_MON_IDX.store(si, Ordering::Relaxed);
 
     // If the cursor is already cleanly inside another monitor, no seam stick occurred.
     for (i, &(l, t, r, b)) in rects.iter().take(count).enumerate() {
         if i != si && x >= l && x < r && y >= t && y < b {
+            EDGE_LAST_MON_IDX.store(i, Ordering::Relaxed);
             reset_edge_push();
             return None;
         }

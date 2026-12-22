@@ -503,6 +503,7 @@ fn run_watcher_loop(
 ) {
     let _com = super::crawler::ComStaGuard::init();
     let mut watches: Vec<ActiveWatch> = Vec::new();
+    let mut wait_handles: Vec<isize> = Vec::with_capacity(2 + MAX_WATCHED_ROOTS);
     let mut recent_refresh_at: Option<Instant> = None;
 
     let load_filter = |slot: &Arc<Mutex<Arc<LauncherIgnoreFilter>>>| -> Arc<LauncherIgnoreFilter> {
@@ -591,7 +592,7 @@ fn run_watcher_loop(
                 .min((INFINITE - 1) as u128) as u32,
         };
 
-        let mut wait_handles: Vec<isize> = Vec::with_capacity(2 + watches.len());
+        wait_handles.clear();
         wait_handles.push(stop_event);
         wait_handles.push(wakeup_event);
         for w in &watches {

@@ -731,14 +731,16 @@ impl RamIndex {
             format!("{}\\", path_key)
         };
 
-        let mut dead_dirs = vec![false; self.dirs.len()];
-        let mut any_dead_dir = false;
+        let mut dead_dirs: Vec<bool> = Vec::new();
         for (i, dir) in self.dirs.iter().enumerate().skip(1) {
             if dir.fold.as_ref() == path_key || dir.fold.starts_with(&prefix) {
+                if dead_dirs.is_empty() {
+                    dead_dirs.resize(self.dirs.len(), false);
+                }
                 dead_dirs[i] = true;
-                any_dead_dir = true;
             }
         }
+        let any_dead_dir = !dead_dirs.is_empty();
 
         let before = self.entries.len();
         if any_dead_dir {
@@ -799,16 +801,20 @@ impl RamIndex {
             new_path_orig
         };
 
-        let mut updated_any = false;
+        let mut dir_updated = false;
 
         // 1. Update matching directory nodes in O(num_dirs) — cascades to all children automatically.
-        let mut touched_dirs = vec![false; self.dirs.len()];
+        let mut touched_dirs: Vec<bool> = Vec::new();
+        let dirs_len = self.dirs.len();
         for (i, dir) in self.dirs.iter_mut().enumerate().skip(1) {
             if dir.fold.as_ref() == old_path_key {
                 dir.orig = new_orig_trimmed.into();
                 dir.fold = new_path_key.clone().into_boxed_str();
+                if touched_dirs.is_empty() {
+                    touched_dirs.resize(dirs_len, false);
+                }
                 touched_dirs[i] = true;
-                updated_any = true;
+                dir_updated = true;
             } else if dir.fold.starts_with(&old_prefix) {
                 let tail_orig = strip_folded_prefix_tail(&dir.orig, old_path_key)
                     .unwrap_or(&dir.fold[old_path_key.len()..]);
@@ -816,11 +822,14 @@ impl RamIndex {
                 let new_d_fold = new_d_orig.to_lowercase();
                 dir.orig = new_d_orig.into_boxed_str();
                 dir.fold = new_d_fold.into_boxed_str();
+                if touched_dirs.is_empty() {
+                    touched_dirs.resize(dirs_len, false);
+                }
                 touched_dirs[i] = true;
-                updated_any = true;
+                dir_updated = true;
             }
         }
-        if updated_any {
+        if dir_updated {
             self.dir_lookup.clear();
             for (i, dir) in self.dirs.iter().enumerate() {
                 self.dir_lookup.insert(dir.fold.clone(), i as u32);
@@ -835,6 +844,7 @@ impl RamIndex {
         }
 
         // 2. Update the renamed file or folder entry itself.
+        let mut entry_updated = false;
         if let Some(idx) = self.find_idx_by_path_key(old_path_key) {
             let (new_parent, new_leaf) = split_parent_and_leaf(new_orig_trimmed);
             let new_parent_id = self.intern_dir(new_parent);
@@ -843,19 +853,29 @@ impl RamIndex {
             } else {
                 Some(new_leaf.into())
             };
-            let entry = &mut self.entries[idx];
-            entry.parent_id = new_parent_id;
-            entry.name_orig = new_name_orig.into();
-            entry.name_fold = fold_lower(new_name_orig).into_boxed_str();
-            entry.raw_leaf = raw_leaf;
-            entry.path_hash = fnv1a_64(new_path_key.as_bytes());
-            updated_any = true;
+            let old_hash = self.entries[idx].path_hash;
+            let new_hash = fnv1a_64(new_path_key.as_bytes());
+            {
+                let entry = &mut self.entries[idx];
+                entry.parent_id = new_parent_id;
+                entry.name_orig = new_name_orig.into();
+                entry.name_fold = fold_lower(new_name_orig).into_boxed_str();
+                entry.raw_leaf = raw_leaf;
+                entry.path_hash = new_hash;
+            }
+            // Single-file rename: update hash_to_idx in O(1) without rebuilding all 100k lookups.
+            if !dir_updated && old_hash != new_hash {
+                let idx_u32 = idx as u32;
+                self.remove_hash_mapping(old_hash, idx_u32);
+                self.insert_hash_mapping(new_hash, idx_u32);
+            }
+            entry_updated = true;
         }
 
-        if updated_any {
+        if dir_updated {
             self.rebuild_lookups();
         }
-        updated_any
+        dir_updated || entry_updated
     }
 
     pub fn set_recent_files(&mut self, recents: Vec<RecentFileRecord>) {
@@ -1091,7 +1111,10 @@ impl RamIndex {
         if q_chars.is_empty() {
             return Vec::new();
         }
+        let q_is_ascii = q_fold.is_ascii();
+        let q_bytes = q_fold.as_bytes();
         let swapped_q_str = swap_ru_en_layout(&q_fold);
+        let sw_is_ascii = swapped_q_str.as_deref().is_some_and(str::is_ascii);
         let q_swapped_chars: Option<Vec<char>> =
             swapped_q_str.as_deref().map(|s| s.chars().collect());
 
@@ -1112,11 +1135,26 @@ impl RamIndex {
             if !filter.matches_index_kind(entry.kind) {
                 continue;
             }
-            // Fast UTF-8 subsequence pre-filter before decoding chars into `name_chars_buf`.
-            let direct_hit = contains_chars_in_order(&entry.name_fold, &q_chars);
-            let swap_hit = q_swapped_chars
-                .as_deref()
-                .is_some_and(|sw| contains_chars_in_order(&entry.name_fold, sw));
+            // Fast byte/UTF-8 subsequence pre-filter before decoding chars into `name_chars_buf`.
+            let name_bytes = entry.name_fold.as_bytes();
+            let name_is_ascii = entry.name_fold.is_ascii();
+            let direct_hit = if q_is_ascii {
+                contains_ascii_bytes_in_order(name_bytes, q_bytes)
+            } else if name_is_ascii {
+                false
+            } else {
+                contains_chars_in_order(&entry.name_fold, &q_chars)
+            };
+            let swap_hit = match swapped_q_str.as_deref() {
+                Some(sw_str) if sw_is_ascii => {
+                    contains_ascii_bytes_in_order(name_bytes, sw_str.as_bytes())
+                }
+                Some(_) if name_is_ascii => false,
+                Some(_) => q_swapped_chars
+                    .as_deref()
+                    .is_some_and(|sw| contains_chars_in_order(&entry.name_fold, sw)),
+                None => false,
+            };
             if !direct_hit && !swap_hit {
                 continue;
             }
@@ -1433,6 +1471,18 @@ impl RamIndex {
                 .sum::<usize>();
         (dir_bytes + entry_bytes + map_bytes + recent_bytes) as u64
     }
+}
+
+#[inline]
+fn contains_ascii_bytes_in_order(mut haystack: &[u8], needle: &[u8]) -> bool {
+    for &b in needle {
+        if let Some(pos) = haystack.iter().position(|&h| h == b) {
+            haystack = &haystack[pos + 1..];
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

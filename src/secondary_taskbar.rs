@@ -1618,7 +1618,7 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
     }
     let search = &mut *(lparam.0 as *mut FullscreenSearch);
 
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_window_cloaked(hwnd) {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return BOOL::from(true);
     }
 
@@ -1652,6 +1652,10 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
     }
 
     if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != search.hmon {
+        return BOOL::from(true);
+    }
+
+    if is_window_cloaked(hwnd) {
         return BOOL::from(true);
     }
 
@@ -1742,7 +1746,7 @@ unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> B
     }
     let search = &mut *(lparam.0 as *mut InteractionSearch);
 
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_window_cloaked(hwnd) {
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
         return BOOL::from(true);
     }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1797,7 +1801,7 @@ unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> B
         return BOOL::from(true);
     }
 
-    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == search.hmon {
+    if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == search.hmon && !is_window_cloaked(hwnd) {
         search.active = true;
         return BOOL::from(false);
     }

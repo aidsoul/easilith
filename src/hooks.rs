@@ -84,6 +84,7 @@ static FREE_CURSOR_INTERVAL_MS: AtomicU64 = AtomicU64::new(16);
 static TRANSFER_TRIGGER: AtomicU32 = AtomicU32::new(0);
 static OPACITY_UP_TRIGGER: AtomicU32 = AtomicU32::new(0);
 static OPACITY_DOWN_TRIGGER: AtomicU32 = AtomicU32::new(0);
+static HAS_KB_TITLEBAR_TRIGGER: AtomicBool = AtomicBool::new(false);
 /// Tracks currently held hotkey virtual-key code to suppress typematic auto-repeat floods.
 static ACTIVE_HOTKEY_VK: AtomicU16 = AtomicU16::new(0);
 /// Tracks a non-modifier hotkey VK whose `WM_KEYDOWN`/`WM_SYSKEYDOWN` was swallowed (`LRESULT(1)`),
@@ -264,15 +265,23 @@ pub fn screenshot_native_hotkey_mask() -> u8 {
 /// Updates lock-free L1 atomic tables read by `WH_MOUSE_LL` and `WH_KEYBOARD_LL`.
 /// Note: Does NOT mutate `alt_tab` or `window_memory` configs (handled explicitly by `ModuleRegistry`).
 pub fn apply_config_to_hooks(cfg: &AppConfig) {
-    ENABLE_MIDDLE_CLICK.store(cfg.effective_middle_click_transfer(), Ordering::Relaxed);
-    ENABLE_WHEEL_OPACITY.store(cfg.effective_wheel_opacity(), Ordering::Relaxed);
+    let transfer_on = cfg.effective_middle_click_transfer();
+    let opacity_on = cfg.effective_wheel_opacity();
+    let t_packed = cfg.parsed_transfer_trigger().pack();
+    let u_packed = cfg.parsed_opacity_up_trigger().pack();
+    let d_packed = cfg.parsed_opacity_down_trigger().pack();
+    ENABLE_MIDDLE_CLICK.store(transfer_on, Ordering::Relaxed);
+    ENABLE_WHEEL_OPACITY.store(opacity_on, Ordering::Relaxed);
     FREE_CURSOR_INTERVAL_MS.store(
         cfg.free_cursor_interval_ms.clamp(8, 250),
         Ordering::Relaxed,
     );
-    TRANSFER_TRIGGER.store(cfg.parsed_transfer_trigger().pack(), Ordering::Relaxed);
-    OPACITY_UP_TRIGGER.store(cfg.parsed_opacity_up_trigger().pack(), Ordering::Relaxed);
-    OPACITY_DOWN_TRIGGER.store(cfg.parsed_opacity_down_trigger().pack(), Ordering::Relaxed);
+    TRANSFER_TRIGGER.store(t_packed, Ordering::Relaxed);
+    OPACITY_UP_TRIGGER.store(u_packed, Ordering::Relaxed);
+    OPACITY_DOWN_TRIGGER.store(d_packed, Ordering::Relaxed);
+    let has_kb_titlebar = (transfer_on && (t_packed >> 24) == 8)
+        || (opacity_on && ((u_packed >> 24) == 8 || (d_packed >> 24) == 8));
+    HAS_KB_TITLEBAR_TRIGGER.store(has_kb_titlebar, Ordering::Release);
 
     let snap_mouse_on = cfg.window_snap_needs_mouse_hook();
     SNAP_MODULE_ENABLED.store(snap_mouse_on, Ordering::Release);
@@ -727,6 +736,43 @@ unsafe extern "system" fn low_level_mouse_proc(
         let msg = wparam.0 as u32;
         let mouse_info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
 
+        // Ultra-fast dedicated path for 1000–8000 Hz WM_MOUSEMOVE events:
+        // avoids button-swallow, capture-mode, and click-trigger atomic loads on every move.
+        if msg == WM_MOUSEMOVE {
+            if SNAP_DRAG_ACTIVE.load(Ordering::Acquire) {
+                SNAP_DRAG_LAST_POS
+                    .store(pack_point(mouse_info.pt.x, mouse_info.pt.y), Ordering::Release);
+                if !SNAP_DRAG_DIRTY.swap(true, Ordering::AcqRel) {
+                    SNAP_DRAG_DEADLINE_MS
+                        .store(hook_now_ms() + SNAP_DRAG_IDLE_TIMEOUT_MS, Ordering::Relaxed);
+                    let sent = HOOK_EVENT_SENDER
+                        .get()
+                        .map(|tx| tx.try_send(HookEvent::SnapDragUpdate).is_ok())
+                        .unwrap_or(false);
+                    if !sent {
+                        SNAP_DRAG_DIRTY.store(false, Ordering::Release);
+                    }
+                }
+            } else if crate::cursor_guard::edge_smoothing_needs_mouse_hook()
+                && (mouse_info.flags & 0x03) == 0
+                && CAPTURE_MODE.load(Ordering::Acquire) == CAPTURE_MODE_NONE
+                && !alt_tab::is_custom_overlay_active()
+                && !alt_tab::is_session_armed()
+            {
+                if let Some((wx, wy)) = crate::cursor_guard::check_edge_warp(
+                    mouse_info.pt.x,
+                    mouse_info.pt.y,
+                    hook_now_ms,
+                ) {
+                    if let Some(tx) = HOOK_EVENT_SENDER.get() {
+                        let _ = tx.try_send(HookEvent::WarpCursor { x: wx, y: wy });
+                    }
+                }
+            }
+            crate::secondary_taskbar::on_mouse_hook_event(msg, mouse_info.pt.x, mouse_info.pt.y);
+            return CallNextHookEx(HHOOK::default(), ncode, wparam, lparam);
+        }
+
         let swallow = SWALLOW_NEXT_MOUSE_UP.load(Ordering::Relaxed);
         if swallow != 0 {
             let now = hook_now_ms();
@@ -749,42 +795,9 @@ unsafe extern "system" fn low_level_mouse_proc(
             }
         }
 
-        if msg == WM_MOUSEMOVE
-            && (mouse_info.flags & 0x03) == 0
-            && crate::cursor_guard::edge_smoothing_needs_mouse_hook()
-            && !SNAP_DRAG_ACTIVE.load(Ordering::Acquire)
-            && CAPTURE_MODE.load(Ordering::Acquire) == CAPTURE_MODE_NONE
-            && !alt_tab::is_custom_overlay_active()
-            && !alt_tab::is_session_armed()
-        {
-            if let Some((wx, wy)) =
-                crate::cursor_guard::check_edge_warp(mouse_info.pt.x, mouse_info.pt.y, hook_now_ms)
-            {
-                if let Some(tx) = HOOK_EVENT_SENDER.get() {
-                    let _ = tx.try_send(HookEvent::WarpCursor { x: wx, y: wy });
-                }
-            }
-        }
-
         if SNAP_DRAG_ACTIVE.load(Ordering::Acquire) {
             let up_msg = SNAP_DRAG_BUTTON_UP_MSG.load(Ordering::Relaxed);
-            if msg == WM_MOUSEMOVE {
-                SNAP_DRAG_LAST_POS
-                    .store(pack_point(mouse_info.pt.x, mouse_info.pt.y), Ordering::Release);
-                if !SNAP_DRAG_DIRTY.swap(true, Ordering::AcqRel) {
-                    SNAP_DRAG_DEADLINE_MS
-                        .store(hook_now_ms() + SNAP_DRAG_IDLE_TIMEOUT_MS, Ordering::Relaxed);
-                    let sent = HOOK_EVENT_SENDER
-                        .get()
-                        .map(|tx| tx.try_send(HookEvent::SnapDragUpdate).is_ok())
-                        .unwrap_or(false);
-                    if !sent {
-                        SNAP_DRAG_DIRTY.store(false, Ordering::Release);
-                    }
-                }
-                crate::secondary_taskbar::on_mouse_hook_event(msg, mouse_info.pt.x, mouse_info.pt.y);
-                return CallNextHookEx(HHOOK::default(), ncode, wparam, lparam);
-            } else if up_msg != 0 && msg == up_msg {
+            if up_msg != 0 && msg == up_msg {
                 let end_pos = (mouse_info.pt.x, mouse_info.pt.y);
                 clear_snap_drag_state();
                 if let Some(tx) = HOOK_EVENT_SENDER.get() {
@@ -925,11 +938,6 @@ unsafe extern "system" fn low_level_mouse_proc(
                     }
                 }
             }
-        }
-
-        if msg == WM_MOUSEMOVE {
-            crate::secondary_taskbar::on_mouse_hook_event(msg, mouse_info.pt.x, mouse_info.pt.y);
-            return CallNextHookEx(HHOOK::default(), ncode, wparam, lparam);
         }
 
         let transfer_on = ENABLE_MIDDLE_CLICK.load(Ordering::Relaxed);
@@ -1135,7 +1143,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
 
             // All-Monitors Alt+Tab switcher interception (skipped during Settings capture mode).
-            if CAPTURE_MODE.load(Ordering::Acquire) == CAPTURE_MODE_NONE {
+            let capture_mode = CAPTURE_MODE.load(Ordering::Acquire);
+            if capture_mode == CAPTURE_MODE_NONE {
                 let overlay_active = alt_tab::is_custom_overlay_active();
                 let mut armed = alt_tab::is_session_armed();
                 if !overlay_active && armed && !is_key_pressed(VK_MENU.0) {
@@ -1197,8 +1206,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             }
             // Route captured key press directly to the daemon control HWND for IPC forwarding.
-            let mode = CAPTURE_MODE.load(Ordering::Acquire);
-            if mode != CAPTURE_MODE_NONE {
+            if capture_mode != CAPTURE_MODE_NONE {
                 disarm_chord_and_notify();
                 let claimed = CAPTURE_MODE.swap(CAPTURE_MODE_NONE, Ordering::SeqCst);
                 let daemon_hwnd = CAPTURE_DAEMON_HWND.load(Ordering::Acquire);
@@ -1304,27 +1312,33 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let chord_prefix_candidate =
                 chord_prefix_packed != 0 && (chord_prefix_packed & 0xFFFF) == vk_u32;
 
-            let kb_key_mask = (8u32 << 24) | vk_u32;
-            let transfer_on = ENABLE_MIDDLE_CLICK.load(Ordering::Relaxed);
-            let opacity_on = ENABLE_WHEEL_OPACITY.load(Ordering::Relaxed);
-            let t_slot = if transfer_on {
-                TRANSFER_TRIGGER.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            let u_slot = if opacity_on {
-                OPACITY_UP_TRIGGER.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            let d_slot = if opacity_on {
-                OPACITY_DOWN_TRIGGER.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            let trigger_vk_candidate = (t_slot & 0xFF00_FFFF) == kb_key_mask
-                || (u_slot & 0xFF00_FFFF) == kb_key_mask
-                || (d_slot & 0xFF00_FFFF) == kb_key_mask;
+            let (transfer_on, opacity_on, t_slot, u_slot, d_slot, trigger_vk_candidate) =
+                if HAS_KB_TITLEBAR_TRIGGER.load(Ordering::Acquire) {
+                    let kb_key_mask = (8u32 << 24) | vk_u32;
+                    let transfer_on = ENABLE_MIDDLE_CLICK.load(Ordering::Relaxed);
+                    let opacity_on = ENABLE_WHEEL_OPACITY.load(Ordering::Relaxed);
+                    let t_slot = if transfer_on {
+                        TRANSFER_TRIGGER.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let u_slot = if opacity_on {
+                        OPACITY_UP_TRIGGER.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let d_slot = if opacity_on {
+                        OPACITY_DOWN_TRIGGER.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                    let matched = (t_slot & 0xFF00_FFFF) == kb_key_mask
+                        || (u_slot & 0xFF00_FFFF) == kb_key_mask
+                        || (d_slot & 0xFF00_FFFF) == kb_key_mask;
+                    (transfer_on, opacity_on, t_slot, u_slot, d_slot, matched)
+                } else {
+                    (false, false, 0, 0, 0, false)
+                };
 
             if hotkey_vk_candidate || chord_prefix_candidate || trigger_vk_candidate {
                 let modifiers = current_modifiers();

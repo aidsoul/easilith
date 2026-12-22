@@ -961,7 +961,34 @@ fn db_enforce_window_cap(conn: &Connection) -> usize {
 /// 2. Enforces the 1000-entry LRU cap.
 /// 3. Runs bounded incremental vacuum (no full-table lock or RAM spike) + `PRAGMA optimize`.
 fn run_startup_maintenance(conn: &Connection) -> usize {
+    const MAINTENANCE_INTERVAL_SECS: u64 = 24 * 60 * 60;
     let now = now_unix_secs();
+
+    let last_maint: u64 = conn
+        .query_row(
+            "SELECT value FROM db_meta WHERE key = 'last_maintenance_unix'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if last_maint > 0
+        && now >= last_maint
+        && now.saturating_sub(last_maint) < MAINTENANCE_INTERVAL_SECS
+    {
+        let active_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM windows WHERE is_excluded = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if active_count <= MAX_WINDOW_ENTRIES as i64 {
+            return 0;
+        }
+    }
+
     let cutoff = now.saturating_sub(WINDOW_RETENTION_SECS);
     let mut deleted_total = conn
         .execute(

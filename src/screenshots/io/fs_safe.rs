@@ -326,10 +326,7 @@ pub(super) fn stage_temp_file(dir: &Path, prefix: &str, bytes: &[u8]) -> std::io
     ))
 }
 
-pub(crate) fn is_dangerous_reparse_path(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
+pub(crate) fn is_dangerous_reparse_with_meta(path: &Path, meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -347,7 +344,16 @@ pub(crate) fn is_dangerous_reparse_path(path: &Path) -> bool {
             };
         }
     }
+    #[cfg(not(windows))]
+    let _ = path;
     false
+}
+
+pub(crate) fn is_dangerous_reparse_path(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    is_dangerous_reparse_with_meta(path, &meta)
 }
 
 pub(crate) fn is_allowed_screenshot_extension(path: &Path) -> bool {
@@ -408,8 +414,8 @@ pub(super) fn verify_safe_ancestors_and_file(path: &Path) -> std::io::Result<()>
         if cur.as_os_str().is_empty() || cur.parent().is_none() {
             break;
         }
-        if fs::symlink_metadata(cur).is_ok() {
-            verify_real_non_reparse_dir(cur)?;
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            verify_real_non_reparse_dir_with_meta(cur, &meta)?;
         }
         ancestor = cur.parent();
     }
@@ -418,7 +424,7 @@ pub(super) fn verify_safe_ancestors_and_file(path: &Path) -> std::io::Result<()>
 
 pub(crate) fn verify_safe_existing_file(path: &Path) -> std::io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || is_dangerous_reparse_path(path) {
+    if is_dangerous_reparse_with_meta(path, &meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Файл является символической ссылкой или точкой перенаправления",
@@ -439,14 +445,14 @@ pub(crate) fn validate_or_create_safe_dir(dir: &Path) -> std::io::Result<()> {
         if cur.as_os_str().is_empty() || cur.parent().is_none() {
             break;
         }
-        if fs::symlink_metadata(cur).is_ok() {
-            verify_real_non_reparse_dir(cur)?;
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            verify_real_non_reparse_dir_with_meta(cur, &meta)?;
         }
         ancestor = cur.parent();
     }
 
     match fs::symlink_metadata(dir) {
-        Ok(_) => verify_real_non_reparse_dir(dir),
+        Ok(meta) => verify_real_non_reparse_dir_with_meta(dir, &meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)?;
             verify_real_non_reparse_dir(dir)
@@ -455,9 +461,8 @@ pub(crate) fn validate_or_create_safe_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn verify_real_non_reparse_dir(dir: &Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || is_dangerous_reparse_path(dir) {
+fn verify_real_non_reparse_dir_with_meta(dir: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    if is_dangerous_reparse_with_meta(dir, meta) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "Целевая папка является символической ссылкой или точкой соединения (junction)",
@@ -470,6 +475,11 @@ pub(crate) fn verify_real_non_reparse_dir(dir: &Path) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn verify_real_non_reparse_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    verify_real_non_reparse_dir_with_meta(dir, &meta)
 }
 
 #[cfg(windows)]

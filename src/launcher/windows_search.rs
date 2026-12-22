@@ -243,19 +243,6 @@ pub fn collect_open_windows(exclude_hwnd: isize) -> Vec<OpenWindowEntry> {
             }
         }
 
-        let mut cloaked: u32 = 0;
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            size_of::<u32>() as u32,
-        )
-        .is_ok()
-            && cloaked != 0
-        {
-            return BOOL::from(true);
-        }
-
         if crate::window_filter::hwnd_matches_class_list(
             hwnd,
             crate::window_filter::IGNORED_SWITCHER_CLASSES,
@@ -271,6 +258,19 @@ pub fn collect_open_windows(exclude_hwnd: isize) -> Vec<OpenWindowEntry> {
         let title = String::from_utf16_lossy(&title_buf[..title_len]);
         let trimmed = title.trim();
         if trimmed.is_empty() {
+            return BOOL::from(true);
+        }
+
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
             return BOOL::from(true);
         }
 

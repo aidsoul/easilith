@@ -205,11 +205,11 @@ impl ClipboardHistoryStore {
 
         for (idx, entry) in guard.entries.iter().enumerate() {
             let preview_raw = format_preview_line(&entry.text);
-            let age = format_age_short(now.saturating_sub(entry.captured_at_secs));
-            let chars_len = entry.text.chars().count();
-            let subtitle = format!("{} · {} симв. · Enter — копировать", age, chars_len);
 
             if q_chars.is_empty() {
+                let age = format_age_short(now.saturating_sub(entry.captured_at_secs));
+                let chars_len = entry.text.chars().count();
+                let subtitle = format!("{} · {} симв. · Enter — копировать", age, chars_len);
                 results.push(SearchResult {
                     path_key: format!("clip::{}", entry.id),
                     path_orig: entry.text.clone(),
@@ -241,6 +241,9 @@ impl ClipboardHistoryStore {
                 };
 
                 if let Some((score, positions)) = best {
+                    let age = format_age_short(now.saturating_sub(entry.captured_at_secs));
+                    let chars_len = entry.text.chars().count();
+                    let subtitle = format!("{} · {} симв. · Enter — копировать", age, chars_len);
                     results.push(SearchResult {
                         path_key: format!("clip::{}", entry.id),
                         path_orig: entry.text.clone(),
@@ -266,18 +269,49 @@ impl ClipboardHistoryStore {
 }
 
 fn format_preview_line(text: &str) -> String {
-    let single: String = text
-        .replace('\r', "")
-        .replace('\n', " ↵ ")
-        .replace('\t', " ")
-        .trim()
-        .chars()
-        .take(96)
-        .collect();
-    if single.is_empty() {
+    const MAX_PREVIEW_CHARS: usize = 96;
+    let mut out = String::with_capacity(MAX_PREVIEW_CHARS);
+    let mut count = 0usize;
+    let mut leading = true;
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if !leading && count < MAX_PREVIEW_CHARS {
+                out.push(' ');
+                count += 1;
+            }
+            if count < MAX_PREVIEW_CHARS {
+                out.push('↵');
+                count += 1;
+                leading = false;
+            }
+            if count < MAX_PREVIEW_CHARS {
+                out.push(' ');
+                count += 1;
+            }
+        } else {
+            let mapped = if ch == '\t' { ' ' } else { ch };
+            if leading && mapped.is_whitespace() {
+                continue;
+            }
+            leading = false;
+            if count < MAX_PREVIEW_CHARS {
+                out.push(mapped);
+                count += 1;
+            }
+        }
+        if count >= MAX_PREVIEW_CHARS {
+            break;
+        }
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if out.is_empty() {
         "(пустая строка)".into()
     } else {
-        single
+        out
     }
 }
 
