@@ -835,7 +835,7 @@ impl WindowMemoryState {
 
     fn handle_window_destroy(&mut self, hwnd: HWND) {
         let raw = hwnd.0 as isize;
-        let was_restored = self.restored_hwnds.remove(&raw);
+        let was_restored = self.restored_hwnds.remove(&raw).is_some();
         let pending_before = self.pending_restore_hwnds.len();
         self.pending_restore_hwnds.retain(|&(h, _)| h != raw);
         let pending_changed = self.pending_restore_hwnds.len() != pending_before;
