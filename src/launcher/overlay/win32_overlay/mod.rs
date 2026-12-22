@@ -28,7 +28,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -877,6 +879,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         PostQuitMessage(0);
         return LRESULT(0);
     }
+    if msg == WM_APP_OVERLAY_QUIT {
+        {
+            hide_and_drop(hwnd, &*cell_ptr);
+        }
+        // Drop `&RefCell<OverlayState>` before synchronous WM_DESTROY frees `cell_ptr`.
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
     let cell: &RefCell<OverlayState> = &*cell_ptr;
 
     match msg {
@@ -887,12 +897,6 @@ unsafe extern "system" fn overlay_wnd_proc(
             } else {
                 show_overlay(hwnd, cell);
             }
-            LRESULT(0)
-        }
-        WM_APP_OVERLAY_QUIT => {
-            hide_and_drop(hwnd, cell);
-            // No RefCell borrow is held here, so synchronous WM_DESTROY safely frees `cell_ptr`.
-            let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DPICHANGED => {

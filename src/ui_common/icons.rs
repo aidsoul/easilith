@@ -349,3 +349,23 @@ pub fn draw_icon_ocr(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COL
     canvas.draw_segment(cx, cy - 1.7 * scale, cx, cy + 2.4 * scale, stroke, col);
 }
 
+/// Upward download/update arrow over tray baseline used for app update notifications.
+pub fn draw_icon_update(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let stroke = (1.35 * scale).max(1.1);
+    let top_y = cy - 4.3 * scale;
+    let shaft_bot_y = cy + 2.1 * scale;
+    let head_y = cy - 1.1 * scale;
+    let head_dx = 3.1 * scale;
+    // Vertical arrow shaft
+    canvas.draw_segment(cx, shaft_bot_y, cx, top_y, stroke, col);
+    // Arrowhead
+    canvas.draw_segment(cx, top_y, cx - head_dx, head_y, stroke, col);
+    canvas.draw_segment(cx, top_y, cx + head_dx, head_y, stroke, col);
+    // Bottom tray bar with small side ticks
+    let base_y = cy + 4.2 * scale;
+    let half_w = 4.5 * scale;
+    let tick_y = cy + 2.5 * scale;
+    canvas.draw_segment(cx - half_w, tick_y, cx - half_w, base_y, stroke, col);
+    canvas.draw_segment(cx - half_w, base_y, cx + half_w, base_y, stroke, col);
+    canvas.draw_segment(cx + half_w, base_y, cx + half_w, tick_y, stroke, col);
+}

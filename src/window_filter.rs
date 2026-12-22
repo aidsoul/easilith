@@ -16,8 +16,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, IsIconic, IsWindow, IsWindowVisible, PeekMessageW, PostThreadMessageW,
     TranslateMessage, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT,
-    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, MSG, PM_NOREMOVE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_USER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_USER, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 /// Unified canonical list of Windows shell, desktop, popup, and Easilith internal window classes
@@ -748,43 +749,67 @@ unsafe extern "system" fn unified_win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    let snap = LOCAL_SNAPSHOT.with(|cell| cell.borrow().clone());
+    if hwnd.0.is_null() {
+        return;
+    }
+    if event != EVENT_SYSTEM_FOREGROUND && (id_object != OBJID_WINDOW.0 || id_child != 0) {
+        return;
+    }
+
     match event {
         EVENT_SYSTEM_FOREGROUND => {
-            if let Some(ref cb) = snap.alt_tab_event {
+            let (alt_tab, winmem, profiles) = LOCAL_SNAPSHOT.with(|cell| {
+                let s = cell.borrow();
+                (
+                    s.alt_tab_event.clone(),
+                    s.winmem_event.clone(),
+                    s.profiles_event.clone(),
+                )
+            });
+            if let Some(ref cb) = alt_tab {
                 cb(event, hwnd, id_object, id_child);
             }
-            if let Some(ref cb) = snap.winmem_event {
+            if let Some(ref cb) = winmem {
                 cb(event, hwnd, id_object, id_child);
             }
-            if let Some(ref cb) = snap.profiles_event {
+            if let Some(ref cb) = profiles {
                 cb(event, hwnd, id_object, id_child);
             }
         }
         EVENT_OBJECT_SHOW => {
-            if let Some(ref cb) = snap.alt_tab_event {
+            let (alt_tab, winmem) = LOCAL_SNAPSHOT.with(|cell| {
+                let s = cell.borrow();
+                (s.alt_tab_event.clone(), s.winmem_event.clone())
+            });
+            if let Some(ref cb) = alt_tab {
                 cb(event, hwnd, id_object, id_child);
             }
-            if let Some(ref cb) = snap.winmem_event {
+            if let Some(ref cb) = winmem {
                 cb(event, hwnd, id_object, id_child);
             }
         }
         EVENT_SYSTEM_MOVESIZESTART | EVENT_OBJECT_LOCATIONCHANGE => {
-            if let Some(ref cb) = snap.snap_event {
+            let snap_cb = LOCAL_SNAPSHOT.with(|cell| cell.borrow().snap_event.clone());
+            if let Some(ref cb) = snap_cb {
                 cb(event, hwnd, id_object, id_child);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             // Dispatch WindowSnap BEFORE WindowMemory so saved positions reflect snapped coordinates.
-            if let Some(ref cb) = snap.snap_event {
+            let (snap_cb, winmem) = LOCAL_SNAPSHOT.with(|cell| {
+                let s = cell.borrow();
+                (s.snap_event.clone(), s.winmem_event.clone())
+            });
+            if let Some(ref cb) = snap_cb {
                 cb(event, hwnd, id_object, id_child);
             }
-            if let Some(ref cb) = snap.winmem_event {
+            if let Some(ref cb) = winmem {
                 cb(event, hwnd, id_object, id_child);
             }
         }
         EVENT_OBJECT_DESTROY => {
-            if let Some(ref cb) = snap.winmem_event {
+            let winmem = LOCAL_SNAPSHOT.with(|cell| cell.borrow().winmem_event.clone());
+            if let Some(ref cb) = winmem {
                 cb(event, hwnd, id_object, id_child);
             }
         }

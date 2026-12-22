@@ -83,47 +83,13 @@ impl EditorState {
             return;
         }
 
-        // Pass 2: 1:1 temporary DIBSection for crisp ClearType Text & Step labels.
+        // Pass 2: Tight per-item DIBSection patches for crisp ClearType Text & Step labels
+        // (avoids allocating and scanning a full 33 MB 4K DIBSection on every annotation edit).
         let mem_dc = CreateCompatibleDC(HDC::default());
         if mem_dc.0.is_null() {
             self.comp_dirty = false;
             return;
         }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: self.img_w,
-                biHeight: -self.img_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            HANDLE::default(),
-            0,
-        ) else {
-            let _ = DeleteDC(mem_dc);
-            self.comp_dirty = false;
-            return;
-        };
-        if dib.0.is_null() || bits_ptr.is_null() {
-            if !dib.0.is_null() {
-                let _ = DeleteObject(dib);
-            }
-            let _ = DeleteDC(mem_dc);
-            self.comp_dirty = false;
-            return;
-        }
-        let old_obj = SelectObject(mem_dc, dib);
-        let _ = SetBkMode(mem_dc, TRANSPARENT);
 
         let mut text_draws: Vec<(RECT, String, COLORREF, HFONT, TextBgMode)> = Vec::new();
         for (idx, ann) in self.annotations.iter_mut().enumerate() {
@@ -199,39 +165,44 @@ impl EditorState {
             }
         }
 
-        let bits_u32 = bits_ptr.cast::<u32>();
-        std::ptr::copy_nonoverlapping(self.comp_canvas.pixels.as_ptr(), bits_u32, total);
-
         for (rect, text, col, font, bg_mode) in text_draws {
-            let text_r = RECT {
-                left: rect.left + 8,
-                top: rect.top,
-                right: rect.right - 8,
-                bottom: rect.bottom,
+            let patch = RECT {
+                left: rect.left - 2,
+                top: rect.top - 2,
+                right: rect.right + 4,
+                bottom: rect.bottom + 4,
             };
-            if bg_mode == TextBgMode::None {
+            rasterize_gdi_patch(mem_dc, &mut self.comp_canvas, patch, |dc, ox, oy| {
+                let text_r = RECT {
+                    left: rect.left + 8 - ox,
+                    top: rect.top - oy,
+                    right: rect.right - 8 - ox,
+                    bottom: rect.bottom - oy,
+                };
+                if bg_mode == TextBgMode::None {
+                    draw_text_line(
+                        dc,
+                        font,
+                        color(10, 10, 14),
+                        RECT {
+                            left: text_r.left + 1,
+                            top: text_r.top + 1,
+                            right: text_r.right + 1,
+                            bottom: text_r.bottom + 1,
+                        },
+                        &text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
                 draw_text_line(
-                    mem_dc,
+                    dc,
                     font,
-                    color(10, 10, 14),
-                    RECT {
-                        left: text_r.left + 1,
-                        top: text_r.top + 1,
-                        right: text_r.right + 1,
-                        bottom: text_r.bottom + 1,
-                    },
+                    col,
+                    text_r,
                     &text,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
-            }
-            draw_text_line(
-                mem_dc,
-                font,
-                col,
-                text_r,
-                &text,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            });
         }
 
         for ann in &self.annotations {
@@ -252,32 +223,31 @@ impl EditorState {
                 };
                 let r = *radius;
                 let num_str = number.to_string();
-                draw_text_line(
-                    mem_dc,
-                    self.fonts.img_step[font_idx],
-                    color(255, 255, 255),
-                    RECT {
-                        left: cx - r,
-                        top: cy - r,
-                        right: cx + r,
-                        bottom: cy + r,
-                    },
-                    &num_str,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                let font = self.fonts.img_step[font_idx];
+                let patch = RECT {
+                    left: cx - r - 2,
+                    top: cy - r - 2,
+                    right: cx + r + 2,
+                    bottom: cy + r + 2,
+                };
+                rasterize_gdi_patch(mem_dc, &mut self.comp_canvas, patch, |dc, ox, oy| {
+                    draw_text_line(
+                        dc,
+                        font,
+                        color(255, 255, 255),
+                        RECT {
+                            left: cx - r - ox,
+                            top: cy - r - oy,
+                            right: cx + r - ox,
+                            bottom: cy + r - oy,
+                        },
+                        &num_str,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                });
             }
         }
 
-        let _ = GdiFlush();
-        let gdi_slice = std::slice::from_raw_parts(bits_u32, total);
-        for (dst, &gdi_px) in self.comp_canvas.pixels.iter_mut().zip(gdi_slice.iter()) {
-            if (gdi_px & 0x00FF_FFFF) != (*dst & 0x00FF_FFFF) {
-                *dst = gdi_px | 0xFF00_0000;
-            }
-        }
-
-        SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         self.comp_dirty = false;
     }
@@ -1754,6 +1724,89 @@ fn draw_selection_gizmo(
     }
 }
 
+/// Rasterizes a small GDI ClearType text patch onto `canvas` inside `patch_rect` without
+/// allocating a full-image DIBSection.
+unsafe fn rasterize_gdi_patch(
+    mem_dc: HDC,
+    canvas: &mut Canvas,
+    patch_rect: RECT,
+    draw_fn: impl FnOnce(HDC, i32, i32),
+) {
+    let x0 = patch_rect.left.clamp(0, canvas.width);
+    let y0 = patch_rect.top.clamp(0, canvas.height);
+    let x1 = patch_rect.right.clamp(x0, canvas.width);
+    let y1 = patch_rect.bottom.clamp(y0, canvas.height);
+    let pw = x1 - x0;
+    let ph = y1 - y0;
+    if pw <= 0 || ph <= 0 {
+        return;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: pw,
+            biHeight: -ph,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let Ok(dib) = CreateDIBSection(
+        mem_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits_ptr,
+        HANDLE::default(),
+        0,
+    ) else {
+        return;
+    };
+    if dib.0.is_null() || bits_ptr.is_null() {
+        if !dib.0.is_null() {
+            let _ = DeleteObject(dib);
+        }
+        return;
+    }
+    let old_obj = SelectObject(mem_dc, dib);
+    let _ = SetBkMode(mem_dc, TRANSPARENT);
+
+    let bits_u32 = bits_ptr.cast::<u32>();
+    let cw = canvas.width as usize;
+    let pw_u = pw as usize;
+    let ph_u = ph as usize;
+    let x0_u = x0 as usize;
+    let y0_u = y0 as usize;
+    for row in 0..ph_u {
+        let src_off = (y0_u + row) * cw + x0_u;
+        std::ptr::copy_nonoverlapping(
+            canvas.pixels.as_ptr().add(src_off),
+            bits_u32.add(row * pw_u),
+            pw_u,
+        );
+    }
+
+    draw_fn(mem_dc, x0, y0);
+    let _ = GdiFlush();
+
+    let gdi_slice = std::slice::from_raw_parts(bits_u32, pw_u * ph_u);
+    for row in 0..ph_u {
+        let dst_off = (y0_u + row) * cw + x0_u;
+        let dst_row = &mut canvas.pixels[dst_off..dst_off + pw_u];
+        let gdi_row = &gdi_slice[row * pw_u..(row + 1) * pw_u];
+        for (dst, &gdi_px) in dst_row.iter_mut().zip(gdi_row.iter()) {
+            if (gdi_px & 0x00FF_FFFF) != (*dst & 0x00FF_FFFF) {
+                *dst = gdi_px | 0xFF00_0000;
+            }
+        }
+    }
+
+    SelectObject(mem_dc, old_obj);
+    let _ = DeleteObject(dib);
+}
+
 /// Blits `src_pixels` (`src_w × src_h`) into `dst_canvas` inside `dst_rect`, strictly clipped to
 /// `clip_rect`, compositing alpha over either a dark transparency checkerboard or solid dark surface.
 fn blit_scaled_image(
@@ -1795,23 +1848,28 @@ fn blit_scaled_image(
     let dw_u = dw as usize;
     let dh_u = dh as usize;
     let cw_u = cw as usize;
+    let vis_w = (x1 - x0) as usize;
     let downscale = dw < src_w || dh < src_h;
 
-    for dy in y0..y1 {
-        let ly = (dy - dst_rect.top) as usize;
-        let dst_row = (dy as usize) * cw_u;
-        let tile_y = (dy / 10) & 1;
+    if downscale {
+        let mut x_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(vis_w);
+        for dx in x0..x1 {
+            let lx = (dx - dst_rect.left) as usize;
+            let sx0 = (lx * sw) / dw_u;
+            let sx1 = (((lx + 1) * sw) / dw_u).max(sx0 + 1).min(sw);
+            let x_step = ((sx1 - sx0) / 3).max(1);
+            x_spans.push((sx0, sx1, x_step));
+        }
 
-        if downscale {
+        for dy in y0..y1 {
+            let ly = (dy - dst_rect.top) as usize;
+            let dst_row = (dy as usize) * cw_u;
+            let tile_y = (dy / 10) & 1;
             let sy0 = (ly * sh) / dh_u;
             let sy1 = (((ly + 1) * sh) / dh_u).max(sy0 + 1).min(sh);
             let y_step = ((sy1 - sy0) / 3).max(1);
-            for dx in x0..x1 {
-                let lx = (dx - dst_rect.left) as usize;
-                let sx0 = (lx * sw) / dw_u;
-                let sx1 = (((lx + 1) * sw) / dw_u).max(sx0 + 1).min(sw);
-                let x_step = ((sx1 - sx0) / 3).max(1);
-
+            for (i, &(sx0, sx1, x_step)) in x_spans.iter().enumerate() {
+                let dx = x0 + i as i32;
                 let mut sb = 0u32;
                 let mut sg = 0u32;
                 let mut sr = 0u32;
@@ -1844,12 +1902,22 @@ fn blit_scaled_image(
                         blend_over_backdrop(fg_r, fg_g, fg_b, avg_a, dx, tile_y, show_checkerboard);
                 }
             }
-        } else {
+        }
+    } else {
+        let mut x_src: Vec<usize> = Vec::with_capacity(vis_w);
+        for dx in x0..x1 {
+            let lx = (dx - dst_rect.left) as usize;
+            x_src.push(((lx * sw) / dw_u).min(sw - 1));
+        }
+
+        for dy in y0..y1 {
+            let ly = (dy - dst_rect.top) as usize;
+            let dst_row = (dy as usize) * cw_u;
+            let tile_y = (dy / 10) & 1;
             let sy = ((ly * sh) / dh_u).min(sh - 1);
             let srow = sy * sw;
-            for dx in x0..x1 {
-                let lx = (dx - dst_rect.left) as usize;
-                let sx = ((lx * sw) / dw_u).min(sw - 1);
+            for (i, &sx) in x_src.iter().enumerate() {
+                let dx = x0 + i as i32;
                 let px = src_pixels[srow + sx];
                 let a = (px >> 24) & 0xFF;
                 if a == 255 {
@@ -1864,6 +1932,12 @@ fn blit_scaled_image(
             }
         }
     }
+}
+
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
 }
 
 #[inline]
@@ -1892,9 +1966,9 @@ fn blend_over_backdrop(
         return 0xFF00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b;
     }
     let inv = 255 - alpha;
-    let r = (fg_r * alpha + bg_r * inv + 127) / 255;
-    let g = (fg_g * alpha + bg_g * inv + 127) / 255;
-    let b = (fg_b * alpha + bg_b * inv + 127) / 255;
+    let r = div255(fg_r * alpha + bg_r * inv);
+    let g = div255(fg_g * alpha + bg_g * inv);
+    let b = div255(fg_b * alpha + bg_b * inv);
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
@@ -2635,19 +2709,27 @@ fn draw_crop_overlay(canvas: &mut Canvas, fit_rect: RECT, crop_vr: RECT, dpi: i3
     let cb = crop_vr.bottom.clamp(ct, fb);
 
     // 55% dark scrim on the regions of `fit_rect` outside `crop_vr`
+    #[inline(always)]
+    fn dim_crop_span(pixels: &mut [u32]) {
+        for p in pixels {
+            let v = *p;
+            let b = ((v & 0xFF) * 108) >> 8;
+            let g = (((v >> 8) & 0xFF) * 108) >> 8;
+            let r = (((v >> 16) & 0xFF) * 108) >> 8;
+            *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+    let fl_u = fl as usize;
+    let fr_u = fr as usize;
+    let cl_u = cl as usize;
+    let cr_u = cr as usize;
     for py in ft..fb {
         let row = (py as usize) * (cw as usize);
-        let in_y = py >= ct && py < cb;
-        for px in fl..fr {
-            if in_y && px >= cl && px < cr {
-                continue;
-            }
-            let idx = row + px as usize;
-            let p = canvas.pixels[idx];
-            let b = ((p & 0xFF) * 42) / 100;
-            let g = (((p >> 8) & 0xFF) * 42) / 100;
-            let r = (((p >> 16) & 0xFF) * 42) / 100;
-            canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        if py >= ct && py < cb {
+            dim_crop_span(&mut canvas.pixels[row + fl_u..row + cl_u]);
+            dim_crop_span(&mut canvas.pixels[row + cr_u..row + fr_u]);
+        } else {
+            dim_crop_span(&mut canvas.pixels[row + fl_u..row + fr_u]);
         }
     }
 

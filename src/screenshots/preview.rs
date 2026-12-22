@@ -519,7 +519,18 @@ fn run_preview_window(
     let x = (monitor_work_rect.right - win_w - margin).max(monitor_work_rect.left + margin);
     let y = (monitor_work_rect.bottom - win_h - margin).max(monitor_work_rect.top + margin);
 
-    let mut boxed = Box::new(PreviewState::new(
+    struct RawPreviewGuard(*mut PreviewState);
+    impl Drop for RawPreviewGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.0));
+                }
+            }
+        }
+    }
+
+    let mut state_guard = RawPreviewGuard(Box::into_raw(Box::new(PreviewState::new(
         win_w,
         win_h,
         dpi,
@@ -530,8 +541,8 @@ fn run_preview_window(
         orig_h,
         file_path,
         cfg,
-    ));
-    let state_ptr: *mut PreviewState = &mut *boxed;
+    ))));
+    let state_ptr = state_guard.0;
 
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
@@ -595,6 +606,12 @@ fn run_preview_window(
             DispatchMessageW(&msg);
         }
     }
+
+    let boxed = unsafe {
+        let p = state_guard.0;
+        state_guard.0 = std::ptr::null_mut();
+        Box::from_raw(p)
+    };
 
     match boxed.close_action {
         PreviewCloseAction::OpenEditor => {
@@ -672,9 +689,11 @@ unsafe extern "system" fn preview_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let state = &mut *ptr;
-            let (mx, my) = unpack_lparam_coords(lparam);
-            state.pressed_target = Some(state.hit_test(mx, my));
+            {
+                let state = &mut *ptr;
+                let (mx, my) = unpack_lparam_coords(lparam);
+                state.pressed_target = Some(state.hit_test(mx, my));
+            }
             SetCapture(hwnd);
             LRESULT(0)
         }

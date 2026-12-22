@@ -21,6 +21,17 @@ impl AppIconKind {
 /// Renders the requested Easilith icon variant as RGBA8 pixels (`size * size * 4` bytes)
 /// using 4x4 supersampled signed-distance geometry for crisp anti-aliasing at all DPI scales.
 pub fn render_rgba_for(kind: AppIconKind, size: u32) -> Vec<u8> {
+    render_rgba_internal(kind, size, false)
+}
+
+/// Renders the primary Easilith icon with an optional green update notification badge
+/// in the top-right corner.
+#[allow(dead_code)]
+pub fn render_rgba_with_badge(size: u32, show_badge: bool) -> Vec<u8> {
+    render_rgba_internal(AppIconKind::Main, size, show_badge)
+}
+
+fn render_rgba_internal(kind: AppIconKind, size: u32, show_badge: bool) -> Vec<u8> {
     let w = size.max(1) as usize;
     let mut rgba = vec![0u8; w * w * 4];
     let inv_size = 1.0 / (w as f32);
@@ -40,10 +51,15 @@ pub fn render_rgba_for(kind: AppIconKind, size: u32) -> Vec<u8> {
                 let v = (py as f32 + sy) * inv_size;
                 for &sx in &SAMPLES {
                     let u = (px as f32 + sx) * inv_size;
-                    let [r, g, b, a] = match kind {
+                    let base = match kind {
                         AppIconKind::Main => sample_main_icon_pixel(u, v),
                         AppIconKind::Editor => sample_editor_icon_pixel(u, v),
                         AppIconKind::Viewer => sample_viewer_icon_pixel(u, v),
+                    };
+                    let [r, g, b, a] = if show_badge && kind == AppIconKind::Main {
+                        composite_update_badge(base, u, v)
+                    } else {
+                        base
                     };
                     // Accumulate premultiplied color for accurate edge anti-aliasing
                     acc_r += r * a;
@@ -66,6 +82,29 @@ pub fn render_rgba_for(kind: AppIconKind, size: u32) -> Vec<u8> {
     }
 
     rgba
+}
+
+#[inline]
+fn composite_update_badge(base: [f32; 4], u: f32, v: f32) -> [f32; 4] {
+    let dx = u - 0.785;
+    let dy = v - 0.215;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let outer_a = 1.0 - smoothstep(0.185, 0.215, dist);
+    if outer_a <= 1e-4 {
+        return base;
+    }
+    let inner_a = 1.0 - smoothstep(0.125, 0.152, dist);
+    // Dark outline ring for contrast against both light and dark Windows taskbars,
+    // plus bright emerald green notification center.
+    let badge_rgb = blend_rgb([0.075, 0.085, 0.105], [0.24, 0.86, 0.48], inner_a);
+    let out_a = outer_a + base[3] * (1.0 - outer_a);
+    if out_a <= 1e-4 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let premul_r = badge_rgb[0] * outer_a + base[0] * base[3] * (1.0 - outer_a);
+    let premul_g = badge_rgb[1] * outer_a + base[1] * base[3] * (1.0 - outer_a);
+    let premul_b = badge_rgb[2] * outer_a + base[2] * base[3] * (1.0 - outer_a);
+    [premul_r / out_a, premul_g / out_a, premul_b / out_a, out_a]
 }
 
 /// Renders the primary Easilith application icon as RGBA8 pixels (`size * size * 4` bytes).

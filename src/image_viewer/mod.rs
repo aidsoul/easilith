@@ -368,7 +368,6 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
     if fresh_ptr.is_null() {
         return;
     }
-    let st = &mut *fresh_ptr;
     match outcome {
         convert::ConvertOutcome::Saved {
             path,
@@ -384,7 +383,7 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
             let size_str = format_file_size(bytes);
             let overwrote_current = canonical_eq(&src_path, &path);
             if overwrote_current {
-                let changed = st.open_new_file(hwnd, path.clone());
+                let changed = (&mut *fresh_ptr).open_new_file(hwnd, path.clone());
                 if changed {
                     sync_viewer_window_title(hwnd, fresh_ptr);
                 }
@@ -397,6 +396,7 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
                     (&mut *fp).set_status(hwnd, msg, false);
                 }
             } else if opts.open_in_compare {
+                let st = &mut *fresh_ptr;
                 if st.load_compare_file(hwnd, path, CompareMode::Split) {
                     let msg = match delta {
                         Some(d) => format!("Сохранено: {fmt_name} • {size_str} ({d}) — открыто в B"),
@@ -419,12 +419,12 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
                     Some(d) => format!("Сохранено: {fmt_name} • {size_str} ({d})"),
                     None => format!("Сохранено: {fmt_name} • {size_str}"),
                 };
-                st.set_status(hwnd, msg, false);
+                (&mut *fresh_ptr).set_status(hwnd, msg, false);
             }
         }
         convert::ConvertOutcome::Canceled => {}
         convert::ConvertOutcome::Failed(msg) => {
-            st.set_status(hwnd, msg, true);
+            (&mut *fresh_ptr).set_status(hwnd, msg, true);
         }
     }
 }

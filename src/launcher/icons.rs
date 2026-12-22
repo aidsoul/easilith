@@ -203,10 +203,11 @@ unsafe fn hbitmap_to_rgba(
     }
 
     let w = bm.bmWidth;
-    let h = bm.bmHeight.abs();
-    if w <= 0 || h <= 0 || w > 256 || h > 256 {
+    let h_u = bm.bmHeight.unsigned_abs();
+    if w <= 0 || h_u == 0 || w > 256 || h_u > 256 {
         return None;
     }
+    let h = h_u as i32;
 
     let hdc = CreateCompatibleDC(HDC::default());
     if hdc.0.is_null() {

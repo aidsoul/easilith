@@ -130,4 +130,21 @@ free_cursor_interval_ms = 24
         cfg.chord_bindings
             .insert("Ctrl+Alt+Space".into(), CommandAction::CenterWindow);
         assert!(!cfg.has_active_chord_hotkeys());
+
+        let mut upd_cfg = AppConfig::default();
+        assert!(upd_cfg.auto_check_updates);
+        assert_eq!(upd_cfg.last_update_check_unix, 0);
+        assert!(upd_cfg.skipped_update_version.is_empty());
+        upd_cfg.auto_check_updates = false;
+        upd_cfg.last_update_check_unix = 1_750_000_000;
+        upd_cfg.skipped_update_version = "  v0.2.0  ".into();
+        upd_cfg.sanitize();
+        assert_eq!(upd_cfg.skipped_update_version, "v0.2.0");
+        let serialized = toml::to_string_pretty(&upd_cfg).expect("updater config TOML roundtrip");
+        let parsed: AppConfig = toml::from_str(&serialized).expect("updater config deserialize");
+        assert_eq!(parsed, upd_cfg);
+
+        upd_cfg.skipped_update_version = "bad\nver".into();
+        upd_cfg.sanitize();
+        assert!(upd_cfg.skipped_update_version.is_empty());
     }

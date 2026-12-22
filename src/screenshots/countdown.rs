@@ -181,8 +181,20 @@ pub(crate) fn run_capture_delay_countdown(delay_sec: u8) -> bool {
     let x = work_rect.left + ((work_rect.right - work_rect.left - win_w) / 2).max(0);
     let y = work_rect.top + s(18, dpi);
 
-    let mut boxed = Box::new(CountdownState::new(win_w, win_h, dpi, delay_sec));
-    let state_ptr: *mut CountdownState = &mut *boxed;
+    struct RawCountdownGuard(*mut CountdownState);
+    impl Drop for RawCountdownGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.0));
+                }
+            }
+        }
+    }
+
+    let mut state_guard =
+        RawCountdownGuard(Box::into_raw(Box::new(CountdownState::new(win_w, win_h, dpi, delay_sec))));
+    let state_ptr = state_guard.0;
 
     unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
@@ -247,6 +259,11 @@ pub(crate) fn run_capture_delay_countdown(delay_sec: u8) -> bool {
         }
     }
 
+    let boxed = unsafe {
+        let p = state_guard.0;
+        state_guard.0 = std::ptr::null_mut();
+        Box::from_raw(p)
+    };
     let ok = !boxed.cancelled;
     drop(boxed);
     if ok {
@@ -292,18 +309,30 @@ unsafe extern "system" fn countdown_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                let state = &mut *ptr;
-                let elapsed = state.started_at.elapsed();
-                let total = Duration::from_secs(state.total_sec as u64);
-                if elapsed >= total {
-                    state.cancelled = false;
+                let (expired, should_repaint) = {
+                    let state = &mut *ptr;
+                    let elapsed = state.started_at.elapsed();
+                    let total = Duration::from_secs(state.total_sec as u64);
+                    if elapsed >= total {
+                        state.cancelled = false;
+                        (true, false)
+                    } else {
+                        let remaining_ms = total.saturating_sub(elapsed).as_millis();
+                        let rem_sec =
+                            ((remaining_ms + 999) / 1000).clamp(1, state.total_sec as u128) as u8;
+                        if rem_sec != state.shown_sec {
+                            state.shown_sec = rem_sec;
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                };
+                if expired {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                let remaining_ms = total.saturating_sub(elapsed).as_millis();
-                let rem_sec = ((remaining_ms + 999) / 1000).clamp(1, state.total_sec as u128) as u8;
-                if rem_sec != state.shown_sec {
-                    state.shown_sec = rem_sec;
+                if should_repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }

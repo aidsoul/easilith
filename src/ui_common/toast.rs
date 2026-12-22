@@ -1,9 +1,9 @@
 use super::{
-    create_ui_font, draw_close_x, draw_icon_error, draw_icon_info, draw_icon_warning,
-    draw_text_line, measure_wrapped_text_height, pt_in_rect, ui_font_face, unpack_lparam_coords,
-    Canvas, OwnedFont, COL_ACCENT, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER, COL_ERROR_TEXT,
-    COL_MENU_BORDER, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
-    COL_WARNING_TEXT, DT_EDITCONTROL_FLAG,
+    create_ui_font, draw_close_x, draw_icon_error, draw_icon_info, draw_icon_update,
+    draw_icon_warning, draw_text_line, measure_wrapped_text_height, pt_in_rect, ui_font_face,
+    unpack_lparam_coords, Canvas, OwnedFont, COL_ACCENT, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER,
+    COL_ERROR_TEXT, COL_MENU_BORDER, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY, COL_WARNING_TEXT, DT_EDITCONTROL_FLAG,
 };
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_primary_monitor};
@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const TOAST_CLASS: PCWSTR = w!("EasilithNotificationToast");
+pub const WM_APP_OPEN_SYSTEM_TAB: u32 = 0x8026;
 const TOAST_TIMER_ID: usize = 1;
 const TOAST_TICK_MS: u32 = 50;
 const MA_NOACTIVATE_VAL: isize = 3;
@@ -89,6 +90,7 @@ impl ToastSeverity {
 pub enum ToastAction {
     None,
     OpenSettings,
+    OpenUpdates,
 }
 
 impl ToastAction {
@@ -96,12 +98,14 @@ impl ToastAction {
         match self {
             Self::None => "none",
             Self::OpenSettings => "open_settings",
+            Self::OpenUpdates => "open_updates",
         }
     }
 
     pub fn from_arg(s: &str) -> Self {
         match s {
             "open_settings" => Self::OpenSettings,
+            "open_updates" => Self::OpenUpdates,
             _ => Self::None,
         }
     }
@@ -124,7 +128,7 @@ impl ToastSpec {
 
     #[allow(dead_code)]
     pub fn with_duration_ms(mut self, duration_ms: u32) -> Self {
-        self.duration_ms = duration_ms.clamp(2000, 12_000);
+        self.duration_ms = duration_ms.clamp(2000, 15_000);
         self
     }
 }
@@ -166,7 +170,7 @@ pub fn toast_update(version: &str, details: impl Into<String>) -> ToastSpec {
         title: format!("Доступно обновление {}", version),
         message: details.into(),
         severity: ToastSeverity::Update,
-        duration_ms: 5000,
+        duration_ms: 9500,
         action: ToastAction::OpenSettings,
     }
 }
@@ -226,7 +230,7 @@ pub fn notify_background_toast(spec: &ToastSpec) {
     if title.is_empty() && message.is_empty() {
         return;
     }
-    let duration_str = spec.duration_ms.clamp(2000, 12_000).to_string();
+    let duration_str = spec.duration_ms.clamp(2000, 15_000).to_string();
     let mut cmd = Command::new(exe_path);
     cmd.args([
         OsStr::new("--toast"),
@@ -332,7 +336,7 @@ impl ToastState {
             message: spec.message,
             severity: spec.severity,
             action: spec.action,
-            duration_ms: spec.duration_ms.clamp(2000, 12_000),
+            duration_ms: spec.duration_ms.clamp(2000, 15_000),
             elapsed_ms: 0,
             hovered: false,
             tracking_mouse: false,
@@ -375,7 +379,13 @@ impl ToastState {
 
         self.canvas.reset(w, h, COL_CARD);
 
-        // Subtle outer 1px border
+        // Subtle outer 1px border (accent-tinted when hovering a clickable toast)
+        let card_border = if self.action != ToastAction::None && self.hover_target == ToastHit::Body
+        {
+            accent
+        } else {
+            COL_MENU_BORDER
+        };
         self.canvas.draw_rounded_box(
             RECT {
                 left: 0,
@@ -385,7 +395,7 @@ impl ToastState {
             },
             scale_px(8, dpi) as f32,
             COL_CARD,
-            Some((COL_MENU_BORDER, border_w)),
+            Some((card_border, border_w)),
         );
 
         // Left severity accent strip
@@ -404,12 +414,21 @@ impl ToastState {
 
         // Semantic icon
         match self.severity {
-            ToastSeverity::Info | ToastSeverity::Update => {
+            ToastSeverity::Info => {
                 draw_icon_info(
                     &mut self.canvas,
                     self.icon_cx,
                     self.icon_cy,
                     scale * 0.9,
+                    accent,
+                );
+            }
+            ToastSeverity::Update => {
+                draw_icon_update(
+                    &mut self.canvas,
+                    self.icon_cx,
+                    self.icon_cy,
+                    scale * 0.95,
                     accent,
                 );
             }
@@ -545,7 +564,7 @@ impl ToastState {
 pub fn run_toast_blocking(mut spec: ToastSpec) {
     spec.title = sanitize_arg_text(&spec.title, 120, false);
     spec.message = sanitize_arg_text(&spec.message, 360, true);
-    spec.duration_ms = spec.duration_ms.clamp(2000, 12_000);
+    spec.duration_ms = spec.duration_ms.clamp(2000, 15_000);
     if spec.title.is_empty() && spec.message.is_empty() {
         return;
     }
@@ -672,12 +691,19 @@ pub fn run_toast_blocking(mut spec: ToastSpec) {
     };
     ipc::trim_process_working_set();
 
-    if action_to_run == ToastAction::OpenSettings {
+    if matches!(
+        action_to_run,
+        ToastAction::OpenSettings | ToastAction::OpenUpdates
+    ) {
+        let open_updates = action_to_run == ToastAction::OpenUpdates;
         let focused_existing = unsafe {
             if let Ok(existing) = FindWindowW(w!("EasilithSettingsWindow"), PCWSTR::null()) {
                 if !existing.0.is_null() && IsWindow(existing).as_bool() {
                     let _ = ShowWindow(existing, SW_RESTORE);
                     let _ = SetForegroundWindow(existing);
+                    if open_updates {
+                        let _ = PostMessageW(existing, WM_APP_OPEN_SYSTEM_TAB, WPARAM(0), LPARAM(0));
+                    }
                     true
                 } else {
                     false
@@ -688,8 +714,12 @@ pub fn run_toast_blocking(mut spec: ToastSpec) {
         };
         if !focused_existing {
             if let Ok(exe_path) = std::env::current_exe() {
-                if let Ok(child) = Command::new(exe_path)
-                    .arg("--settings")
+                let mut cmd = Command::new(exe_path);
+                cmd.arg("--settings");
+                if open_updates {
+                    cmd.arg("--system");
+                }
+                if let Ok(child) = cmd
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

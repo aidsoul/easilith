@@ -1,3 +1,4 @@
+use crate::ipc::UpdatePhase;
 use crate::settings_ui::layout::{
     shift_rect_y, ACTIVE_MODULE_COUNT, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT,
     CONTENT_RIGHT,
@@ -7,9 +8,10 @@ use crate::settings_ui::state::{
 };
 use crate::shortcuts::{ShortcutLocation, ShortcutStatus, ShortcutTarget};
 use crate::ui_common::{
-    draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes, measure_text_width, Canvas,
-    COL_ACCENT, COL_ACCENT_HOVER, COL_CARD, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DIVIDER,
-    COL_ERROR_TEXT, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_action_button_shape, draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes,
+    measure_text_width, Canvas, COL_ACCENT, COL_ACCENT_HOVER, COL_CARD, COL_CARD_BORDER,
+    COL_CARD_ROW_HOVER, COL_DIVIDER, COL_ERROR_TEXT, COL_SEGMENT_WELL, COL_SUCCESS_TEXT,
+    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
@@ -32,6 +34,26 @@ fn shortcut_status_word(st: ShortcutStatus) -> &'static str {
         ShortcutStatus::Installed => "создан",
         ShortcutStatus::OutdatedPath => "обновить",
         ShortcutStatus::NotInstalled => "нет",
+    }
+}
+
+fn format_last_check_relative(checked_at_unix: u64) -> String {
+    if checked_at_unix == 0 {
+        return "Автопроверка раз в 24 ч · ещё не проверялось".into();
+    }
+    let now = crate::updater::unix_secs_now();
+    if now < checked_at_unix {
+        return "Последняя проверка: недавно".into();
+    }
+    let diff = now - checked_at_unix;
+    if diff < 60 {
+        "Последняя проверка: только что".into()
+    } else if diff < 3600 {
+        format!("Последняя проверка: {} мин назад", diff / 60)
+    } else if diff < 86_400 {
+        format!("Последняя проверка: {} ч назад", diff / 3600)
+    } else {
+        format!("Последняя проверка: {} дн назад", diff / 86_400)
     }
 }
 
@@ -96,7 +118,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_header_text(
                 right: s(CONTENT_RIGHT),
                 bottom: s(54),
             },
-            "Автозапуск, ярлыки Windows, ресурсы процесса и сведения о программе",
+            "Автозапуск, обновления, ярлыки Windows, ресурсы процесса и о программе",
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
     }
@@ -148,7 +170,114 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
         border_w,
     );
 
-    // Card 2: Shortcuts (open layout, no accordion)
+    // Card 2: Updates (GitHub Releases)
+    canvas.draw_rounded_box(
+        sr(lay.card_updates),
+        sf(8.0),
+        COL_CARD,
+        Some((COL_CARD_BORDER, border_w)),
+    );
+    let row_auto_upd = sr(lay.row_auto_updates);
+    draw_toggle_row_shapes(
+        canvas,
+        dpi,
+        row_auto_upd,
+        core.draft_cfg.auto_check_updates,
+        state.hovered == Some(ShellHitTarget::ToggleAutoUpdates),
+        border_w,
+    );
+    canvas.draw_hline(
+        s(CARD_INNER_LEFT),
+        s(CARD_INNER_RIGHT),
+        row_auto_upd.bottom + s(2),
+        COL_DIVIDER,
+    );
+    match core.update_status.phase {
+        UpdatePhase::Available => {
+            draw_bind_button_shape(
+                canvas,
+                sr(lay.btn_skip_update),
+                sf(4.0),
+                border_w,
+                true,
+                false,
+                state.hovered == Some(ShellHitTarget::SkipUpdate),
+                state.pressed == Some(ShellHitTarget::SkipUpdate),
+            );
+            draw_action_button_shape(
+                canvas,
+                sr(lay.btn_install_update),
+                sf(4.0),
+                border_w,
+                true,
+                state.hovered == Some(ShellHitTarget::InstallUpdate),
+                state.pressed == Some(ShellHitTarget::InstallUpdate),
+            );
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
+            draw_bind_button_shape(
+                canvas,
+                sr(lay.btn_check_updates),
+                sf(4.0),
+                border_w,
+                true,
+                false,
+                state.hovered == Some(ShellHitTarget::CheckUpdates),
+                state.pressed == Some(ShellHitTarget::CheckUpdates),
+            );
+        }
+        UpdatePhase::Checking => {
+            draw_bind_button_shape(
+                canvas,
+                sr(lay.btn_check_updates),
+                sf(4.0),
+                border_w,
+                false,
+                false,
+                false,
+                false,
+            );
+        }
+        UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::ReadyToApply => {
+            let bar = sr(lay.progress_bar_updates);
+            canvas.draw_rounded_box(bar, sf(3.0), COL_SEGMENT_WELL, None);
+            let bar_w = (bar.right - bar.left).max(0);
+            let fill_w = if core.update_status.phase == UpdatePhase::Downloading {
+                let total = core.update_status.total_bytes;
+                let done = core.update_status.downloaded_bytes;
+                if total > 0 && done > 0 {
+                    let ratio = (done.min(total) as f64) / (total as f64);
+                    ((ratio * bar_w as f64).round() as i32).clamp(s(6).min(bar_w), bar_w)
+                } else if done > 0 {
+                    (bar_w / 3).max(s(8)).min(bar_w)
+                } else {
+                    0
+                }
+            } else {
+                bar_w
+            };
+            if fill_w > 0 {
+                let fill_col = if core.update_status.phase == UpdatePhase::ReadyToApply {
+                    COL_SUCCESS_TEXT
+                } else {
+                    COL_ACCENT
+                };
+                canvas.draw_rounded_box(
+                    RECT {
+                        left: bar.left,
+                        top: bar.top,
+                        right: bar.left + fill_w,
+                        bottom: bar.bottom,
+                    },
+                    sf(3.0),
+                    fill_col,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Card 3: Shortcuts (open layout, no accordion)
     canvas.draw_rounded_box(
         sr(lay.card_shortcuts),
         sf(8.0),
@@ -325,17 +454,20 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
     let s = |px: i32| lay.scale(px);
     let sr = |r: RECT| shift_rect_y(r, dy);
 
+    let card_auto = sr(lay.card_autostart);
+    let sec_rect = |card: RECT, left_px: i32, right_px: i32| RECT {
+        left: s(left_px),
+        top: card.top - s(20),
+        right: s(right_px),
+        bottom: card.top - s(4),
+    };
+
     // Section 1: Autostart
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(80),
-            right: s(CONTENT_RIGHT),
-            bottom: s(96),
-        }),
+        sec_rect(card_auto, CONTENT_LEFT, CONTENT_RIGHT),
         "Запуск",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -358,17 +490,277 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    // Section 2: Shortcuts
+    // Section 2: Updates
+    let card_upd = sr(lay.card_updates);
+    let upd = &core.update_status;
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(162),
-            right: s(CONTENT_RIGHT),
-            bottom: s(178),
-        }),
+        sec_rect(card_upd, CONTENT_LEFT, 520),
+        "Обновления",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let (upd_badge, upd_badge_col): (String, COLORREF) = match upd.phase {
+        UpdatePhase::Idle => (format!("v{}", env!("CARGO_PKG_VERSION")), COL_TEXT_MUTED),
+        UpdatePhase::Checking => ("Проверка…".into(), COL_ACCENT),
+        UpdatePhase::UpToDate => ("Актуальная версия".into(), COL_SUCCESS_TEXT),
+        UpdatePhase::Available => (format!("Доступна v{}", upd.available_version), COL_SUCCESS_TEXT),
+        UpdatePhase::Downloading => ("Загрузка…".into(), COL_ACCENT),
+        UpdatePhase::Verifying => ("Проверка SHA-256…".into(), COL_ACCENT),
+        UpdatePhase::ReadyToApply => ("Установка…".into(), COL_SUCCESS_TEXT),
+        UpdatePhase::Error => ("Ошибка обновления".into(), COL_ERROR_TEXT),
+    };
+    draw_text_line(
+        mem_dc,
+        state.fonts.small,
+        upd_badge_col,
+        sec_rect(card_upd, 520, CONTENT_RIGHT),
+        &upd_badge,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    let row_auto_upd = sr(lay.row_auto_updates);
+    draw_text_line(
+        mem_dc,
+        state.fonts.body,
+        if core.draft_cfg.auto_check_updates {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_auto_upd.top,
+            right: row_auto_upd.right - s(54),
+            bottom: row_auto_upd.bottom,
+        },
+        "Проверять обновления раз в сутки (GitHub)",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    let last_check = core.draft_cfg.last_update_check_unix.max(upd.checked_at_unix);
+    let btn_chk = sr(lay.btn_check_updates);
+    let btn_skip = sr(lay.btn_skip_update);
+    let btn_inst = sr(lay.btn_install_update);
+
+    let (title_line, title_col, sub_line, sub_col, text_right) = match upd.phase {
+        UpdatePhase::Idle | UpdatePhase::UpToDate => (
+            if upd.phase == UpdatePhase::UpToDate {
+                format!("Установлена актуальная версия v{}", env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("Текущая версия: v{}", env!("CARGO_PKG_VERSION"))
+            },
+            COL_TEXT_PRIMARY,
+            format_last_check_relative(last_check),
+            COL_TEXT_MUTED,
+            btn_chk.left - s(12),
+        ),
+        UpdatePhase::Checking => (
+            "Поиск нового релиза на GitHub...".into(),
+            COL_TEXT_PRIMARY,
+            "Учитываются только стабильные релизы aidsoul/easilith".into(),
+            COL_TEXT_MUTED,
+            btn_chk.left - s(12),
+        ),
+        UpdatePhase::Available => {
+            let size_label = if upd.exe_size > 0 {
+                format!(" · {}", SharedSettingsCore::format_size_bytes(upd.exe_size, false))
+            } else {
+                String::new()
+            };
+            let sha_label = if upd.has_sha256 {
+                " · SHA-256"
+            } else {
+                ""
+            };
+            let date_part = upd
+                .published_at
+                .split('T')
+                .next()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" · {}", d))
+                .unwrap_or_default();
+            let exe_part = if !upd.exe_name.is_empty() {
+                upd.exe_name.as_str()
+            } else {
+                "easilith.exe"
+            };
+            (
+                format!("Доступна v{}{}", upd.available_version, size_label),
+                COL_TEXT_PRIMARY,
+                format!("{}{}{}", exe_part, sha_label, date_part),
+                COL_TEXT_SECONDARY,
+                btn_skip.left - s(12),
+            )
+        }
+        UpdatePhase::Downloading => {
+            let pct = if upd.total_bytes > 0 {
+                ((upd.downloaded_bytes.min(upd.total_bytes) * 100) / upd.total_bytes).min(100)
+            } else {
+                0
+            };
+            let progress_sub = if upd.total_bytes > 0 {
+                format!(
+                    "{} из {} ({}%)",
+                    SharedSettingsCore::format_size_bytes(upd.downloaded_bytes, false),
+                    SharedSettingsCore::format_size_bytes(upd.total_bytes, false),
+                    pct
+                )
+            } else {
+                SharedSettingsCore::format_size_bytes(upd.downloaded_bytes, false)
+            };
+            (
+                format!("Загрузка обновления v{}...", upd.available_version),
+                COL_TEXT_PRIMARY,
+                progress_sub,
+                COL_TEXT_SECONDARY,
+                s(CARD_INNER_RIGHT),
+            )
+        }
+        UpdatePhase::Verifying => (
+            format!("Проверка файла v{}...", upd.available_version),
+            COL_TEXT_PRIMARY,
+            if upd.has_sha256 {
+                "Проверка контрольной суммы SHA-256 и заголовка PE64".into()
+            } else {
+                "Проверка заголовка PE64".into()
+            },
+            COL_TEXT_SECONDARY,
+            s(CARD_INNER_RIGHT),
+        ),
+        UpdatePhase::ReadyToApply => (
+            format!("Обновление v{} готово", upd.available_version),
+            COL_SUCCESS_TEXT,
+            "Перезапуск Easilith и замена исполняемого файла...".into(),
+            COL_TEXT_SECONDARY,
+            s(CARD_INNER_RIGHT),
+        ),
+        UpdatePhase::Error => (
+            "Не удалось выполнить обновление".into(),
+            COL_ERROR_TEXT,
+            if upd.error.is_empty() {
+                "Проверьте подключение к сети и попробуйте снова.".into()
+            } else {
+                upd.error.clone()
+            },
+            COL_TEXT_MUTED,
+            btn_chk.left - s(12),
+        ),
+    };
+
+    let info_top = row_auto_upd.bottom + s(4);
+    draw_text_line(
+        mem_dc,
+        state.fonts.body,
+        title_col,
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: info_top,
+            right: text_right,
+            bottom: info_top + s(19),
+        },
+        &title_line,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    draw_text_line(
+        mem_dc,
+        state.fonts.small,
+        sub_col,
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: info_top + s(19),
+            right: text_right,
+            bottom: info_top + s(37),
+        },
+        &sub_line,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    match upd.phase {
+        UpdatePhase::Available => {
+            let link_active = state.hovered == Some(ShellHitTarget::OpenReleaseNotes)
+                || state.pressed == Some(ShellHitTarget::OpenReleaseNotes);
+            draw_text_line(
+                mem_dc,
+                if link_active {
+                    state.fonts.small_underline
+                } else {
+                    state.fonts.small
+                },
+                if link_active {
+                    COL_ACCENT_HOVER
+                } else {
+                    COL_ACCENT
+                },
+                sr(lay.link_release_notes),
+                "Страница релиза →",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let skip_active = state.hovered == Some(ShellHitTarget::SkipUpdate)
+                || state.pressed == Some(ShellHitTarget::SkipUpdate);
+            draw_text_line(
+                mem_dc,
+                state.fonts.small,
+                if skip_active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                },
+                btn_skip,
+                "Пропустить",
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_text_line(
+                mem_dc,
+                state.fonts.small,
+                COL_TEXT_PRIMARY,
+                btn_inst,
+                "Обновить",
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
+            let chk_active = state.hovered == Some(ShellHitTarget::CheckUpdates)
+                || state.pressed == Some(ShellHitTarget::CheckUpdates);
+            let chk_label = if upd.phase == UpdatePhase::Error {
+                "Повторить"
+            } else {
+                "Проверить"
+            };
+            draw_text_line(
+                mem_dc,
+                state.fonts.small,
+                if chk_active {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                },
+                btn_chk,
+                chk_label,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        UpdatePhase::Checking => {
+            draw_text_line(
+                mem_dc,
+                state.fonts.small,
+                COL_TEXT_DIM,
+                btn_chk,
+                "Проверка…",
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::ReadyToApply => {}
+    }
+
+    // Section 3: Shortcuts
+    let card_sc = sr(lay.card_shortcuts);
+    draw_text_line(
+        mem_dc,
+        state.fonts.section,
+        COL_TEXT_SECONDARY,
+        sec_rect(card_sc, CONTENT_LEFT, CONTENT_RIGHT),
         "Ярлыки Windows",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -468,17 +860,13 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         );
     }
 
-    // Section 3: Process Resources (always open, live-updated while System page is open)
+    // Section 4: Process Resources (always open, live-updated while System page is open)
+    let card_res = sr(lay.card_resources);
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(332),
-            right: s(480),
-            bottom: s(348),
-        }),
+        sec_rect(card_res, CONTENT_LEFT, 480),
         "Ресурсы процесса",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -495,12 +883,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         } else {
             COL_TEXT_MUTED
         },
-        sr(RECT {
-            left: s(480),
-            top: s(332),
-            right: s(CONTENT_RIGHT),
-            bottom: s(348),
-        }),
+        sec_rect(card_res, 480, CONTENT_RIGHT),
         daemon_badge,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -590,17 +973,13 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         );
     }
 
-    // Section 4: Configuration (export / import / reset)
+    // Section 5: Configuration (export / import / reset)
+    let card_cfg = sr(lay.card_reset);
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(472),
-            right: s(CONTENT_RIGHT),
-            bottom: s(488),
-        }),
+        sec_rect(card_cfg, CONTENT_LEFT, CONTENT_RIGHT),
         "Конфигурация",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -713,18 +1092,14 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
-    // Section 5: Hotkey audit
+    // Section 6: Hotkey audit
     let hotkey_issues = core.merged_hotkey_issues();
+    let card_hk = sr(lay.card_hotkeys_audit);
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(610),
-            right: s(560),
-            bottom: s(626),
-        }),
+        sec_rect(card_hk, CONTENT_LEFT, 560),
         "Проверка горячих клавиш",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -741,16 +1116,10 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         } else {
             COL_ERROR_TEXT
         },
-        sr(RECT {
-            left: s(560),
-            top: s(610),
-            right: s(CONTENT_RIGHT),
-            bottom: s(626),
-        }),
+        sec_rect(card_hk, 560, CONTENT_RIGHT),
         &hk_badge,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let card_hk = sr(lay.card_hotkeys_audit);
     if hotkey_issues.is_empty() {
         draw_text_line(
             mem_dc,
@@ -801,18 +1170,14 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         }
     }
 
-    // Section 6: In-memory diagnostic log viewer
+    // Section 7: In-memory diagnostic log viewer
     let diag_entries = core.merged_diag_logs();
+    let card_diag = sr(lay.card_diag);
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(754),
-            right: s(560),
-            bottom: s(770),
-        }),
+        sec_rect(card_diag, CONTENT_LEFT, 560),
         "Журнал диагностики (в памяти)",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
@@ -820,16 +1185,10 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         mem_dc,
         state.fonts.small,
         COL_TEXT_MUTED,
-        sr(RECT {
-            left: s(560),
-            top: s(754),
-            right: s(CONTENT_RIGHT),
-            bottom: s(770),
-        }),
+        sec_rect(card_diag, 560, CONTENT_RIGHT),
         "0 байт записи на диск",
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let card_diag = sr(lay.card_diag);
     let diag_summary = if diag_entries.is_empty() {
         "Записей: 0".to_string()
     } else {
@@ -908,21 +1267,16 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         }
     }
 
-    // Section 7: About
+    // Section 8: About
+    let card_about = sr(lay.card_about);
     draw_text_line(
         mem_dc,
         state.fonts.section,
         COL_TEXT_SECONDARY,
-        sr(RECT {
-            left: s(CONTENT_LEFT),
-            top: s(938),
-            right: s(CONTENT_RIGHT),
-            bottom: s(954),
-        }),
+        sec_rect(card_about, CONTENT_LEFT, CONTENT_RIGHT),
         "О программе",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let card_about = sr(lay.card_about);
     let version = format!("Easilith v{}", env!("CARGO_PKG_VERSION"));
     draw_text_line(
         mem_dc,

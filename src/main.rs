@@ -23,6 +23,7 @@ mod shortcuts;
 mod storage;
 mod tray;
 mod ui_common;
+mod updater;
 mod window_filter;
 mod window_memory;
 mod window_ops;
@@ -46,7 +47,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use tray::{WM_APP_OPEN_HISTORY, WM_APP_OPEN_SETTINGS};
+use tray::{WM_APP_OPEN_HISTORY, WM_APP_OPEN_SETTINGS, WM_APP_OPEN_UPDATES};
 use windows::core::{w, Error, HRESULT};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -66,10 +67,14 @@ const TIMER_RETRY_TRAY: usize = 1;
 const TIMER_POST_SHELL_HOOK_REFRESH: usize = 2;
 const TIMER_TOPOLOGY_SETTLE: usize = 3;
 const TIMER_CHORD_TIMEOUT: usize = 4;
+const TIMER_UPDATE_INITIAL_CHECK: usize = 5;
+const TIMER_UPDATE_HOURLY_CHECK: usize = 6;
 const TRAY_RETRY_FAST_MS: u32 = 1_000;
 const TRAY_RETRY_SLOW_MS: u32 = 3_000;
 const TRAY_RETRY_SLOWDOWN_AFTER: u32 = 15;
 const POST_SHELL_HOOK_SETTLE_MS: u32 = 4_000;
+const UPDATE_INITIAL_DELAY_MS: u32 = 20_000;
+const UPDATE_HOURLY_TICK_MS: u32 = 3_600_000;
 const BROADCAST_HOOK_SETTLE_MS: u32 = 1_000;
 const DISPLAY_TOPOLOGY_SETTLE_MS: u32 = 1_200;
 const POWER_RESUME_SETTLE_MS: u32 = 2_200;
@@ -104,20 +109,30 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static END_SESSION_PENDING: AtomicBool = AtomicBool::new(false);
 
 enum LaunchMode {
-    Daemon { autostart: bool },
-    Settings,
+    Daemon {
+        autostart: bool,
+        post_update: bool,
+        open_settings_system: bool,
+    },
+    Settings {
+        open_system: bool,
+    },
     History,
     ImageViewer(Option<std::path::PathBuf>),
     Shot(screenshots::ShotCommand),
     KillPicker,
     Toast(ui_common::toast::ToastSpec),
+    ApplyUpdate(updater::ApplyUpdateArgs),
     InvalidArgs,
 }
 
 fn is_known_cli_flag(s: &str) -> bool {
     s.eq_ignore_ascii_case("--log")
         || s.eq_ignore_ascii_case("--autostart")
+        || s.eq_ignore_ascii_case("--post-update")
+        || s.eq_ignore_ascii_case("--post-update-settings")
         || s.eq_ignore_ascii_case("--settings")
+        || s.eq_ignore_ascii_case("--system")
         || s.eq_ignore_ascii_case("--history")
         || s.eq_ignore_ascii_case("--shot-region")
         || s.eq_ignore_ascii_case("--shot-screen")
@@ -132,11 +147,18 @@ fn is_known_cli_flag(s: &str) -> bool {
         || s.eq_ignore_ascii_case("--shot-viewer")
         || s.eq_ignore_ascii_case("--kill-pick")
         || s.eq_ignore_ascii_case("--toast")
+        || s.eq_ignore_ascii_case("--apply-update")
+        || s.eq_ignore_ascii_case("--wait-pid")
+        || s.eq_ignore_ascii_case("--target")
+        || s.eq_ignore_ascii_case("--relaunch-settings")
         || s == "--"
 }
 
 fn parse_launch_mode() -> LaunchMode {
     let mut autostart = false;
+    let mut post_update = false;
+    let mut post_update_settings = false;
+    let mut settings_open_system = false;
     let mut log_enabled = false;
     let mut mode: Option<LaunchMode> = None;
     let mut after_double_dash = false;
@@ -171,9 +193,59 @@ fn parse_launch_mode() -> LaunchMode {
                     autostart = true;
                     continue;
                 }
+                if s.eq_ignore_ascii_case("--post-update") {
+                    post_update = true;
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--post-update-settings") {
+                    post_update = true;
+                    post_update_settings = true;
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--system") {
+                    settings_open_system = true;
+                    if let Some(LaunchMode::Settings { open_system }) = mode.as_mut() {
+                        *open_system = true;
+                    }
+                    continue;
+                }
                 if mode.is_none() {
                     if s.eq_ignore_ascii_case("--settings") {
-                        mode = Some(LaunchMode::Settings);
+                        mode = Some(LaunchMode::Settings {
+                            open_system: settings_open_system,
+                        });
+                        continue;
+                    }
+                    if s.eq_ignore_ascii_case("--apply-update") {
+                        let mut wait_pid: u32 = 0;
+                        let mut target_exe: Option<std::path::PathBuf> = None;
+                        let mut relaunch_settings = false;
+                        while let Some(sub) = args.next() {
+                            if let Some(flag) = sub.to_str() {
+                                if flag.eq_ignore_ascii_case("--wait-pid") {
+                                    wait_pid = args
+                                        .next()
+                                        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                                        .unwrap_or(0);
+                                } else if flag.eq_ignore_ascii_case("--target") {
+                                    target_exe = args
+                                        .next()
+                                        .filter(|v| !v.is_empty())
+                                        .map(std::path::PathBuf::from);
+                                } else if flag.eq_ignore_ascii_case("--relaunch-settings") {
+                                    relaunch_settings = true;
+                                }
+                            }
+                        }
+                        if let Some(target_exe) = target_exe {
+                            mode = Some(LaunchMode::ApplyUpdate(updater::ApplyUpdateArgs {
+                                wait_pid,
+                                target_exe,
+                                relaunch_settings,
+                            }));
+                        } else {
+                            mode = Some(LaunchMode::InvalidArgs);
+                        }
                         continue;
                     }
                     if s.eq_ignore_ascii_case("--history") {
@@ -310,7 +382,11 @@ fn parse_launch_mode() -> LaunchMode {
     if log_enabled {
         diag_log::enable_file_logging();
     }
-    mode.unwrap_or(LaunchMode::Daemon { autostart })
+    mode.unwrap_or(LaunchMode::Daemon {
+        autostart,
+        post_update,
+        open_settings_system: post_update_settings,
+    })
 }
 
 fn is_early_boot_session() -> bool {
@@ -392,6 +468,7 @@ struct DaemonRuntime {
     tray: RefCell<Option<tray::TrayController>>,
     ipc_server: RefCell<Option<IpcServer>>,
     modules: RefCell<Option<ModuleRegistry>>,
+    updater: updater::UpdateManager,
     worker_handle: RefCell<Option<thread::JoinHandle<()>>>,
     running: Arc<AtomicBool>,
     hook_tx: Sender<HookEvent>,
@@ -410,6 +487,8 @@ impl DaemonRuntime {
                 let _ = KillTimer(self.daemon_hwnd, TIMER_POST_SHELL_HOOK_REFRESH);
                 let _ = KillTimer(self.daemon_hwnd, TIMER_TOPOLOGY_SETTLE);
                 let _ = KillTimer(self.daemon_hwnd, TIMER_CHORD_TIMEOUT);
+                let _ = KillTimer(self.daemon_hwnd, TIMER_UPDATE_INITIAL_CHECK);
+                let _ = KillTimer(self.daemon_hwnd, TIMER_UPDATE_HOURLY_CHECK);
             }
             chord_hud::hide();
             hooks::disarm_chord();
@@ -511,11 +590,11 @@ fn main() -> windows::core::Result<()> {
     // - `Easilith.exe --shot-*`: Ephemeral screenshot capture/overlay/editor/viewer process so
     //   D3D11/DXGI/WinRT/GPU driver DLLs and GDI+ never stay loaded in the background daemon.
     // - `Easilith.exe`: Ultra-lightweight pure Win32 background daemon (target 3–6 MB RAM, 0% CPU).
-    let autostart_launch = match parse_launch_mode() {
-        LaunchMode::Settings => {
+    let (autostart_launch, post_update_launch, post_update_open_settings) = match parse_launch_mode() {
+        LaunchMode::Settings { open_system } => {
             ui_common::set_current_process_app_user_model_id("Easilith.App");
             ui_common::enable_dark_menus_for_process();
-            return settings_ui::run_settings_process();
+            return settings_ui::run_settings_process_with_options(open_system);
         }
         LaunchMode::History => {
             ui_common::enable_dark_menus_for_process();
@@ -540,11 +619,20 @@ fn main() -> windows::core::Result<()> {
             ui_common::toast::run_toast_blocking(spec);
             return Ok(());
         }
+        LaunchMode::ApplyUpdate(args) => {
+            ui_common::set_current_process_app_user_model_id("Easilith.App");
+            ui_common::enable_dark_menus_for_process();
+            return updater::run_apply_update_process(args);
+        }
         LaunchMode::InvalidArgs => {
             diag_log::log_warn("cli", "Missing required path argument for viewer/editor mode");
             return Ok(());
         }
-        LaunchMode::Daemon { autostart } => autostart,
+        LaunchMode::Daemon {
+            autostart,
+            post_update,
+            open_settings_system,
+        } => (autostart, post_update, open_settings_system),
     };
     ui_common::set_current_process_app_user_model_id("Easilith.App");
     let launched_at_logon = autostart_launch || is_early_boot_session();
@@ -553,6 +641,8 @@ fn main() -> windows::core::Result<()> {
     else {
         return Ok(());
     };
+
+    updater::cleanup_stale_update_artifacts();
 
     let (initial_cfg, config_warning) =
         config::AppConfig::load_or_default_with_warning("config.toml");
@@ -640,6 +730,8 @@ fn main() -> windows::core::Result<()> {
     let mut last_hook_recovery: Option<Instant> = None;
     let mut pending_topology_restore = false;
 
+    let updater = updater::UpdateManager::new(daemon_hwnd);
+
     END_SESSION_PENDING.store(false, Ordering::SeqCst);
     DAEMON_RUNTIME.with(|cell| {
         *cell.borrow_mut() = Some(DaemonRuntime {
@@ -647,6 +739,7 @@ fn main() -> windows::core::Result<()> {
             tray: RefCell::new(tray),
             ipc_server: RefCell::new(Some(ipc_server)),
             modules: RefCell::new(Some(modules)),
+            updater,
             worker_handle: RefCell::new(Some(worker_handle)),
             running: Arc::clone(&running),
             hook_tx: hook_tx.clone(),
@@ -665,6 +758,42 @@ fn main() -> windows::core::Result<()> {
                 None,
             );
         }
+        let _ = SetTimer(
+            daemon_hwnd,
+            TIMER_UPDATE_INITIAL_CHECK,
+            UPDATE_INITIAL_DELAY_MS,
+            None,
+        );
+        let _ = SetTimer(
+            daemon_hwnd,
+            TIMER_UPDATE_HOURLY_CHECK,
+            UPDATE_HOURLY_TICK_MS,
+            None,
+        );
+    }
+
+    if post_update_launch {
+        ui_common::toast::notify_background_toast(
+            &ui_common::toast::toast_info(
+                "Easilith обновлён",
+                format!("Установлена версия v{}.", env!("CARGO_PKG_VERSION")),
+            )
+            .with_action(ui_common::toast::ToastAction::OpenUpdates)
+            .with_duration_ms(4_500),
+        );
+        if post_update_open_settings {
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Ok(child) = std::process::Command::new(exe_path)
+                    .args(["--settings", "--system"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    ipc::allow_foreground_for_pid(child.id());
+                }
+            }
+        }
     }
 
     // Trim startup initialization pages once all active modules are settled.
@@ -679,6 +808,11 @@ fn main() -> windows::core::Result<()> {
                     WM_APP_OPEN_TRAY_MENU => {
                         let anchor_x = msg.wParam.0 as isize as i32;
                         let anchor_y = msg.lParam.0 as i32;
+                        let avail_ver = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow().as_ref().and_then(|rt| {
+                                available_update_version_for_ui(&rt.updater, &shared_cfg)
+                            })
+                        });
                         tray::open_tray_menu(
                             anchor_x,
                             anchor_y,
@@ -689,6 +823,7 @@ fn main() -> windows::core::Result<()> {
                             &hidden_window_count,
                             &hidden_windows,
                             &hook_tx,
+                            avail_ver.as_deref(),
                         );
                     }
                     WM_APP_OPEN_SETTINGS => {
@@ -696,6 +831,15 @@ fn main() -> windows::core::Result<()> {
                             if let Some(rt) = cell.borrow().as_ref() {
                                 if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
                                     tray::open_or_spawn_settings(ipc_server);
+                                }
+                            }
+                        });
+                    }
+                    WM_APP_OPEN_UPDATES => {
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
+                                    tray::open_or_spawn_updates(ipc_server);
                                 }
                             }
                         });
@@ -721,6 +865,7 @@ fn main() -> windows::core::Result<()> {
                                     handle_ipc_requests(
                                         ipc_server,
                                         modules,
+                                        &rt.updater,
                                         &shared_cfg,
                                         &free_cursor_active,
                                         &hidden_window_count,
@@ -730,6 +875,74 @@ fn main() -> windows::core::Result<()> {
                                 }
                             }
                         });
+                        sync_tray_update_indicator(&shared_cfg);
+                    }
+                    updater::WM_APP_UPDATE_STATE => {
+                        let pending_ts = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| rt.updater.take_pending_check_timestamp())
+                        });
+                        if let Some(ts) = pending_ts {
+                            let mut saved_cfg = None;
+                            if let Ok(mut guard) = shared_cfg.write() {
+                                guard.last_update_check_unix = ts;
+                                saved_cfg = Some(guard.clone());
+                            }
+                            if let Some(cfg) = saved_cfg {
+                                let _ = cfg.save("config.toml");
+                            }
+                        }
+                        DAEMON_RUNTIME.with(|cell| {
+                            if let Some(rt) = cell.borrow().as_ref() {
+                                if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
+                                    if ipc_server.is_client_connected() {
+                                        let _ = ipc_server.send(IpcResponse::UpdateStatus(
+                                            rt.updater.snapshot(),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                        sync_tray_update_indicator(&shared_cfg);
+                        ipc::trim_process_working_set();
+                    }
+                    updater::WM_APP_UPDATE_APPLY_NOW => {
+                        let ready = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| rt.updater.take_ready_to_apply())
+                        });
+                        if let Some((staged_path, relaunch_settings)) = ready {
+                            let apply_res = std::env::current_exe()
+                                .map_err(|e| format!("Не удалось определить путь программы: {}", e))
+                                .and_then(|target_exe| {
+                                    updater::spawn_apply_update(
+                                        &staged_path,
+                                        &target_exe,
+                                        std::process::id(),
+                                        relaunch_settings,
+                                    )
+                                });
+                            match apply_res {
+                                Ok(()) => {
+                                    DAEMON_RUNTIME.with(|cell| {
+                                        if let Some(rt) = cell.borrow().as_ref() {
+                                            rt.shutdown_all();
+                                        }
+                                    });
+                                    PostQuitMessage(0);
+                                    break;
+                                }
+                                Err(err) => {
+                                    DAEMON_RUNTIME.with(|cell| {
+                                        if let Some(rt) = cell.borrow().as_ref() {
+                                            rt.updater.revert_apply_error(err);
+                                        }
+                                    });
+                                }
+                            }
+                        }
                     }
                     WM_APP_CAPTURED_HOTKEY => {
                         let modifiers = (msg.wParam.0 & 0xFF) as u8;
@@ -977,6 +1190,7 @@ fn main() -> windows::core::Result<()> {
                         if tray_ok {
                             let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
                             tray_retry_attempts = 0;
+                            sync_tray_update_indicator(&shared_cfg);
                         } else {
                             tray_retry_attempts = 0;
                             let _ = SetTimer(
@@ -1107,6 +1321,7 @@ fn main() -> windows::core::Result<()> {
                                         let _ = KillTimer(daemon_hwnd, TIMER_RETRY_TRAY);
                                         tray_retry_attempts = 0;
                                         hook_refresh_retries = 0;
+                                        sync_tray_update_indicator(&shared_cfg);
                                         let _ = SetTimer(
                                             daemon_hwnd,
                                             TIMER_POST_SHELL_HOOK_REFRESH,
@@ -1177,6 +1392,7 @@ fn main() -> windows::core::Result<()> {
                             });
                             if do_restore {
                                 window_memory::notify_topology_restore();
+                                trigger_scheduled_update_check_if_due(&shared_cfg);
                             } else {
                                 window_memory::notify_topology_changed();
                             }
@@ -1186,6 +1402,13 @@ fn main() -> windows::core::Result<()> {
                             let _ = KillTimer(daemon_hwnd, TIMER_CHORD_TIMEOUT);
                             hooks::disarm_chord();
                             chord_hud::hide();
+                        }
+                        TIMER_UPDATE_INITIAL_CHECK | TIMER_UPDATE_HOURLY_CHECK => {
+                            if msg.wParam.0 == TIMER_UPDATE_INITIAL_CHECK {
+                                let _ = KillTimer(daemon_hwnd, TIMER_UPDATE_INITIAL_CHECK);
+                                updater::cleanup_stale_update_artifacts();
+                            }
+                            trigger_scheduled_update_check_if_due(&shared_cfg);
                         }
                         _ => {}
                     },
@@ -1233,9 +1456,73 @@ fn main() -> windows::core::Result<()> {
     Ok(())
 }
 
+fn available_update_version_for_ui(
+    updater: &updater::UpdateManager,
+    shared_cfg: &Arc<RwLock<config::AppConfig>>,
+) -> Option<String> {
+    let snap = updater.snapshot();
+    if !matches!(
+        snap.phase,
+        ipc::UpdatePhase::Available | ipc::UpdatePhase::ReadyToApply
+    ) {
+        return None;
+    }
+    let ver = snap
+        .available_version
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if ver.is_empty() {
+        return None;
+    }
+    let skipped = shared_cfg
+        .read()
+        .map(|c| c.skipped_update_version.trim().trim_start_matches(['v', 'V']).to_string())
+        .unwrap_or_default();
+    if !skipped.is_empty() && ver.eq_ignore_ascii_case(&skipped) {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
+fn sync_tray_update_indicator(shared_cfg: &Arc<RwLock<config::AppConfig>>) {
+    DAEMON_RUNTIME.with(|cell| {
+        if let Some(rt) = cell.borrow().as_ref() {
+            let ver = available_update_version_for_ui(&rt.updater, shared_cfg);
+            if let Some(tray_ctrl) = rt.tray.borrow_mut().as_mut() {
+                tray_ctrl.set_update_available(ver.as_deref());
+            }
+        }
+    });
+}
+
+fn trigger_scheduled_update_check_if_due(shared_cfg: &Arc<RwLock<config::AppConfig>>) {
+    let (auto_check, last_check, skipped) = shared_cfg
+        .read()
+        .map(|c| {
+            (
+                c.auto_check_updates,
+                c.last_update_check_unix,
+                c.skipped_update_version.clone(),
+            )
+        })
+        .unwrap_or((false, 0, String::new()));
+
+    let now = updater::unix_secs_now();
+    if updater::should_run_daily_check(auto_check, last_check, now) {
+        DAEMON_RUNTIME.with(|cell| {
+            if let Some(rt) = cell.borrow().as_ref() {
+                rt.updater
+                    .start_check(env!("CARGO_PKG_VERSION"), &skipped, true);
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_ipc_requests(
     ipc_server: &IpcServer,
     modules: &mut ModuleRegistry,
+    updater: &updater::UpdateManager,
     shared_cfg: &Arc<RwLock<config::AppConfig>>,
     free_cursor_active: &Arc<AtomicBool>,
     hidden_window_count: &Arc<AtomicUsize>,
@@ -1271,6 +1558,9 @@ fn handle_ipc_requests(
                     .read()
                     .map(|c| c.clone())
                     .unwrap_or_default();
+                new_cfg.last_update_check_unix = new_cfg
+                    .last_update_check_unix
+                    .max(prev_cfg.last_update_check_unix);
 
                 let autostart_changed = new_cfg.run_at_startup != prev_cfg.run_at_startup;
                 let elevated = ipc::is_process_elevated();
@@ -1478,6 +1768,38 @@ fn handle_ipc_requests(
                     config: cfg,
                     modules: snapshot,
                 });
+            }
+            IpcRequest::GetUpdateStatus => {
+                let _ = ipc_server.send(IpcResponse::UpdateStatus(updater.snapshot()));
+            }
+            IpcRequest::CheckForUpdates => {
+                let skipped = shared_cfg
+                    .read()
+                    .map(|c| c.skipped_update_version.clone())
+                    .unwrap_or_default();
+                updater.start_check(env!("CARGO_PKG_VERSION"), &skipped, false);
+            }
+            IpcRequest::InstallUpdate => {
+                updater.start_install(true);
+            }
+            IpcRequest::SkipUpdateVersion(ver) => {
+                let trimmed = ver.trim().trim_start_matches(['v', 'V']).to_string();
+                let mut saved_cfg = None;
+                if let Ok(mut guard) = shared_cfg.write() {
+                    guard.skipped_update_version = trimmed.clone();
+                    guard.sanitize();
+                    saved_cfg = Some(guard.clone());
+                }
+                if let Some(cfg) = saved_cfg {
+                    let _ = cfg.save("config.toml");
+                    let snapshot = take_snapshot(modules, &cfg);
+                    let _ = ipc_server.send(IpcResponse::RuntimeState {
+                        config: cfg,
+                        modules: snapshot,
+                    });
+                }
+                let upd_snap = updater.mark_skip_version(&trimmed);
+                let _ = ipc_server.send(IpcResponse::UpdateStatus(upd_snap));
             }
         }
     }

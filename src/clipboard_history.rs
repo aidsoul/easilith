@@ -497,21 +497,23 @@ mod win32_listener {
                     let hmem = HGLOBAL(handle.0);
                     let max_bytes = store.max_entry_bytes();
                     let alloc_bytes = GlobalSize(hmem);
-                    let ptr = GlobalLock(hmem) as *const u16;
-                    if !ptr.is_null() && alloc_bytes >= 2 {
-                        let max_u16 = (alloc_bytes / 2).min(max_bytes + 1);
-                        let mut len = 0usize;
-                        while len < max_u16 && *ptr.add(len) != 0 {
-                            len += 1;
-                        }
-                        if len > 0 && len < max_u16 {
-                            let slice = std::slice::from_raw_parts(ptr, len);
-                            let s = String::from_utf16_lossy(slice);
-                            if s.len() <= max_bytes {
-                                captured = Some(s);
+                    if alloc_bytes >= 2 {
+                        let ptr = GlobalLock(hmem) as *const u16;
+                        if !ptr.is_null() {
+                            let max_u16 = (alloc_bytes / 2).min(max_bytes + 1);
+                            let mut len = 0usize;
+                            while len < max_u16 && *ptr.add(len) != 0 {
+                                len += 1;
                             }
+                            if len > 0 && len < max_u16 {
+                                let slice = std::slice::from_raw_parts(ptr, len);
+                                let s = String::from_utf16_lossy(slice);
+                                if s.len() <= max_bytes {
+                                    captured = Some(s);
+                                }
+                            }
+                            let _ = GlobalUnlock(hmem);
                         }
-                        let _ = GlobalUnlock(hmem);
                     }
                 }
             }

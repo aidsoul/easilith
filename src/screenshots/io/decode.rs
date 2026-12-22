@@ -1085,8 +1085,11 @@ pub(super) fn decode_with_gdiplus_surface(path: &Path, target: DecodeTarget) -> 
                 GP_PIXEL_FORMAT_32BPP_ARGB,
                 &mut bmp_data,
             ) != 0
-                || bmp_data.scan0.is_null()
             {
+                return None;
+            }
+            if bmp_data.scan0.is_null() {
+                let _ = GdipBitmapUnlockBits(bitmap, &mut bmp_data);
                 return None;
             }
 

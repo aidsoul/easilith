@@ -1,20 +1,50 @@
-use crate::settings_ui::state::{ModuleCategory, SettingsDialogState, ShellHitTarget};
+use crate::ipc::UpdatePhase;
+use crate::settings_ui::state::{
+    ModuleCategory, SettingsDialogState, SharedSettingsCore, ShellHitTarget,
+};
 use crate::ui_common::{
-    draw_close_x, draw_icon_gear, draw_icon_grid, draw_icon_history, draw_icon_search,
-    draw_icon_windows, draw_text_line, measure_text_width, Canvas, COL_ACCENT, COL_BTN_BORDER_HOVER,
-    COL_BTN_HOVER, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DIVIDER, COL_ROW_HOVER,
-    COL_SEGMENT_WELL, COL_SIDEBAR_BG, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    color, draw_close_x, draw_icon_gear, draw_icon_grid, draw_icon_history, draw_icon_search,
+    draw_icon_windows, draw_text_line, measure_text_width, Canvas, COL_ACCENT,
+    COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DIVIDER,
+    COL_ROW_HOVER, COL_SEGMENT_WELL, COL_SIDEBAR_BG, COL_SUCCESS_TEXT, COL_TEXT_DIM,
+    COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, HDC,
+    CreateSolidBrush, DeleteObject, FillRect, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
 };
+
+fn active_update_badge_label(core: &SharedSettingsCore) -> Option<String> {
+    if !matches!(
+        core.update_status.phase,
+        UpdatePhase::Available | UpdatePhase::ReadyToApply
+    ) {
+        return None;
+    }
+    let ver = core
+        .update_status
+        .available_version
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if ver.is_empty() {
+        return None;
+    }
+    let skipped = core
+        .draft_cfg
+        .skipped_update_version
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if !skipped.is_empty() && ver.eq_ignore_ascii_case(skipped) {
+        return None;
+    }
+    Some(format!("v{}", ver))
+}
 
 pub(in crate::settings_ui) fn draw_sidebar_shapes(
     canvas: &mut Canvas,
     state: &SettingsDialogState,
+    core: &SharedSettingsCore,
     border_w: f32,
 ) {
     let sh = &state.shell;
@@ -162,11 +192,26 @@ pub(in crate::settings_ui) fn draw_sidebar_shapes(
         sf(0.9),
         gear_col,
     );
+    if active_update_badge_label(core).is_some() {
+        let badge_r = RECT {
+            left: sys_r.right - s(68),
+            top: sys_r.top + s(7),
+            right: sys_r.right - s(8),
+            bottom: sys_r.bottom - s(7),
+        };
+        canvas.draw_rounded_box(
+            badge_r,
+            sf(5.0),
+            color(24, 46, 34),
+            Some((color(48, 96, 68), border_w)),
+        );
+    }
 }
 
 pub(in crate::settings_ui) unsafe fn draw_sidebar_text(
     mem_dc: HDC,
     state: &SettingsDialogState,
+    core: &SharedSettingsCore,
 ) {
     let sh = &state.shell;
     let s = |px: i32| sh.scale(px);
@@ -310,10 +355,16 @@ pub(in crate::settings_ui) unsafe fn draw_sidebar_text(
         );
     }
 
-    // Pinned bottom "Система" label
+    // Pinned bottom "Система" label + optional new-version badge
     let sys_r = sh.nav_system;
     let sys_active = state.active_page.is_system();
     let sys_hovered = state.hovered == Some(ShellHitTarget::NavSystem);
+    let badge_label = active_update_badge_label(core);
+    let sys_text_right = if badge_label.is_some() {
+        sys_r.right - s(72)
+    } else {
+        sys_r.right - s(12)
+    };
     draw_text_line(
         mem_dc,
         if sys_active {
@@ -329,10 +380,26 @@ pub(in crate::settings_ui) unsafe fn draw_sidebar_text(
         RECT {
             left: sys_r.left + s(34),
             top: sys_r.top,
-            right: sys_r.right - s(10),
+            right: sys_text_right,
             bottom: sys_r.bottom,
         },
         "Система",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
+    if let Some(badge) = badge_label {
+        let badge_r = RECT {
+            left: sys_r.right - s(68),
+            top: sys_r.top + s(7),
+            right: sys_r.right - s(8),
+            bottom: sys_r.bottom - s(7),
+        };
+        draw_text_line(
+            mem_dc,
+            state.fonts.small,
+            COL_SUCCESS_TEXT,
+            badge_r,
+            &badge,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
 }

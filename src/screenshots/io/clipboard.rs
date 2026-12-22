@@ -428,12 +428,11 @@ pub(super) unsafe fn read_clipboard_cf_bitmap() -> Option<PixelSurface> {
         return None;
     }
     let w = bmp.bmWidth;
-    let h = bmp.bmHeight.abs();
-    if w <= 0 || h <= 0 {
+    let height = bmp.bmHeight.unsigned_abs();
+    if w <= 0 || height == 0 {
         return None;
     }
     let width = w as u32;
-    let height = h as u32;
     if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
         return None;
     }
@@ -445,7 +444,7 @@ pub(super) unsafe fn read_clipboard_cf_bitmap() -> Option<PixelSurface> {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: w,
-            biHeight: -h,
+            biHeight: -(height as i32),
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,

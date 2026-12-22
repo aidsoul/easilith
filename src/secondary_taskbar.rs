@@ -579,11 +579,15 @@ impl ControllerState {
                 initial_hover_idx = next_list.len() as i8;
             }
 
-            let fullscreen = is_monitor_fullscreen(hmon, monitor_rect, work_rect);
             let mouse_engaged = existing
                 .map(|t| t.mouse_engaged && is_any_mouse_button_down())
                 .unwrap_or(false);
             let interacting = is_taskbar_interaction_active(hwnd, hmon, mouse_engaged);
+            let fullscreen = if is_hovered && !interacting {
+                is_monitor_fullscreen(hmon, monitor_rect, work_rect)
+            } else {
+                false
+            };
 
             let desired_alpha = if (is_hovered && !fullscreen) || interacting {
                 255
@@ -1114,6 +1118,27 @@ unsafe extern "system" fn controller_wnd_proc(
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<ControllerState>;
 
     if !state_ptr.is_null() {
+        if msg == WM_DESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(state_ptr);
+            if let Ok(mut st) = boxed.try_borrow_mut() {
+                st.restore_all_and_cleanup();
+            }
+            drop(boxed);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        if msg == WM_APP_SHUTDOWN {
+            {
+                let state_cell = &*state_ptr;
+                if let Ok(mut st) = state_cell.try_borrow_mut() {
+                    st.restore_all_and_cleanup();
+                }
+            }
+            // Drop both RefMut and &RefCell before DestroyWindow synchronously dispatches WM_DESTROY.
+            let _ = DestroyWindow(hwnd);
+            return LRESULT(0);
+        }
         let state_cell = &*state_ptr;
         let taskbar_created = state_cell
             .try_borrow()
@@ -1212,24 +1237,6 @@ unsafe extern "system" fn controller_wnd_proc(
                         st.restore_all_and_cleanup();
                     }
                 }
-                return LRESULT(0);
-            }
-            WM_APP_SHUTDOWN => {
-                if let Ok(mut st) = state_cell.try_borrow_mut() {
-                    st.restore_all_and_cleanup();
-                }
-                // Drop borrow before DestroyWindow synchronously dispatches WM_DESTROY.
-                let _ = DestroyWindow(hwnd);
-                return LRESULT(0);
-            }
-            WM_DESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let boxed = Box::from_raw(state_ptr);
-                if let Ok(mut st) = boxed.try_borrow_mut() {
-                    st.restore_all_and_cleanup();
-                }
-                drop(boxed);
-                PostQuitMessage(0);
                 return LRESULT(0);
             }
             _ => {}
@@ -1652,6 +1659,23 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
         return BOOL::from(true);
     };
 
+    let m = search.monitor_rect;
+    let covers_monitor = wr.left <= m.left + 2
+        && wr.top <= m.top + 2
+        && wr.right >= m.right - 2
+        && wr.bottom >= m.bottom - 2;
+
+    // Z-order occlusion: if a substantial normal (non-topmost) application window is above
+    // everything else on this monitor and does NOT cover the full monitor, any fullscreen window
+    // underneath is occluded and should not block hovering the taskbar.
+    let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
+    let occludes_below =
+        !is_topmost && (wr.right - wr.left) >= 120 && (wr.bottom - wr.top) >= 80;
+
+    if !covers_monitor && !occludes_below {
+        return BOOL::from(true);
+    }
+
     if let Some(exe) = query_window_exe_name(hwnd) {
         if exe.eq_ignore_ascii_case("explorer.exe")
             || exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
@@ -1664,12 +1688,6 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
         }
     }
 
-    let m = search.monitor_rect;
-    let covers_monitor = wr.left <= m.left + 2
-        && wr.top <= m.top + 2
-        && wr.right >= m.right - 2
-        && wr.bottom >= m.bottom - 2;
-
     if covers_monitor {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let has_caption = (style & (WS_CAPTION.0 as isize)) == (WS_CAPTION.0 as isize);
@@ -1680,11 +1698,7 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
         }
     }
 
-    // Z-order occlusion: if a substantial normal (non-topmost) application window is above
-    // everything else on this monitor and does NOT cover the full monitor, any fullscreen window
-    // underneath is occluded and should not block hovering the taskbar.
-    let is_topmost = (ex & (WS_EX_TOPMOST.0 as isize)) != 0;
-    if !is_topmost && (wr.right - wr.left) >= 120 && (wr.bottom - wr.top) >= 80 {
+    if occludes_below {
         return BOOL::from(false);
     }
 

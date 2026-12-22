@@ -359,23 +359,26 @@ pub(super) unsafe fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
         if !handle.0.is_null() {
             let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
-            let ptr = GlobalLock(hmem) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while len < MAX_QUERY_CHARS * 2 && *ptr.add(len) != 0 {
-                    len += 1;
+            let max_u16 = (GlobalSize(hmem) / size_of::<u16>()).min(MAX_QUERY_CHARS * 2);
+            if max_u16 > 0 {
+                let ptr = GlobalLock(hmem) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < max_u16 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let raw = String::from_utf16_lossy(slice);
+                    let clean: String = raw
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_QUERY_CHARS)
+                        .collect();
+                    if !clean.is_empty() {
+                        out = Some(clean);
+                    }
+                    let _ = GlobalUnlock(hmem);
                 }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                let raw = String::from_utf16_lossy(slice);
-                let clean: String = raw
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(MAX_QUERY_CHARS)
-                    .collect();
-                if !clean.is_empty() {
-                    out = Some(clean);
-                }
-                let _ = GlobalUnlock(hmem);
             }
         }
     }

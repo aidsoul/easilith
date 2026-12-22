@@ -518,6 +518,35 @@ impl RamIndex {
         }
     }
 
+    fn remove_hash_mapping(&mut self, hash: u64, idx: u32) {
+        if self.hash_to_idx.get(&hash).copied() == Some(idx) {
+            if let Some(pos) = self.hash_overflow.iter().position(|&(h, _)| h == hash) {
+                let (_, promoted) = self.hash_overflow.swap_remove(pos);
+                self.hash_to_idx.insert(hash, promoted);
+            } else {
+                self.hash_to_idx.remove(&hash);
+            }
+        } else if let Some(pos) = self
+            .hash_overflow
+            .iter()
+            .position(|&(h, i)| h == hash && i == idx)
+        {
+            self.hash_overflow.swap_remove(pos);
+        }
+    }
+
+    fn update_hash_mapping(&mut self, hash: u64, old_idx: u32, new_idx: u32) {
+        if self.hash_to_idx.get(&hash).copied() == Some(old_idx) {
+            self.hash_to_idx.insert(hash, new_idx);
+        } else if let Some(slot) = self
+            .hash_overflow
+            .iter_mut()
+            .find(|&&mut (h, i)| h == hash && i == old_idx)
+        {
+            slot.1 = new_idx;
+        }
+    }
+
     fn rebuild_lookups(&mut self) {
         self.hash_to_idx.clear();
         self.hash_overflow.clear();
@@ -680,10 +709,18 @@ impl RamIndex {
         self.upsert_row_internal(row, true);
     }
 
-    pub fn update_mtime(&mut self, path_key: &str, mtime_unix: u64) {
+    /// Updates an entry's modification timestamp in RAM. Returns `true` if the entry
+    /// existed and its timestamp actually changed (avoiding redundant SQLite writes).
+    pub fn update_mtime(&mut self, path_key: &str, mtime_unix: u64) -> bool {
         if let Some(idx) = self.find_idx_by_path_key(path_key) {
-            self.entries[idx].mtime_unix = mtime_unix;
+            let entry = &mut self.entries[idx];
+            if entry.mtime_unix != mtime_unix {
+                entry.mtime_unix = mtime_unix;
+                return true;
+            }
+            return false;
         }
+        false
     }
 
     /// Removes an exact path AND any descendants if the path was a directory.
@@ -712,14 +749,30 @@ impl RamIndex {
                 }
                 entry.reconstruct_path_key(dirs_ref) != path_key
             });
+            if self.entries.len() < before {
+                self.rebuild_lookups();
+            }
         } else if let Some(idx) = self.find_idx_by_path_key(path_key) {
-            self.entries.swap_remove(idx);
+            let removed_entry = self.entries.swap_remove(idx);
+            let idx_u32 = idx as u32;
+            self.remove_hash_mapping(removed_entry.path_hash, idx_u32);
+            if removed_entry.id != 0
+                && self.id_to_idx.get(&removed_entry.id).copied() == Some(idx_u32)
+            {
+                self.id_to_idx.remove(&removed_entry.id);
+            }
+            if idx < self.entries.len() {
+                let old_last_idx = self.entries.len() as u32;
+                let swapped_hash = self.entries[idx].path_hash;
+                let swapped_id = self.entries[idx].id;
+                self.update_hash_mapping(swapped_hash, old_last_idx, idx_u32);
+                if swapped_id != 0 {
+                    self.id_to_idx.insert(swapped_id, idx_u32);
+                }
+            }
         }
 
         let removed = before - self.entries.len();
-        if removed > 0 {
-            self.rebuild_lookups();
-        }
         // Also evict from recent_files cache if present.
         self.recent_files
             .retain(|r| r.path_key != path_key && !r.path_key.starts_with(&prefix));
@@ -859,19 +912,8 @@ impl RamIndex {
             0
         };
 
-        // 1. Top frequent apps (sorted by live frecency, then launch_count, then alphabetical fallback).
-        let mut app_candidates: Vec<(usize, f64)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.kind.is_app())
-            .map(|(i, e)| {
-                let f = compute_live_frecency(e.frecency_score, e.last_launched, now_secs);
-                (i, f)
-            })
-            .collect();
-
-        app_candidates.sort_unstable_by(|a, b| {
+        // 1. Top frequent apps via bounded top-K selection (zero full-index alloc or sort).
+        let cmp_app = |a: (usize, f64), b: (usize, f64)| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| {
@@ -880,12 +922,37 @@ impl RamIndex {
                         .cmp(&self.entries[a.0].launch_count)
                 })
                 .then_with(|| self.entries[a.0].name_fold.cmp(&self.entries[b.0].name_fold))
-        });
+        };
+        let mut app_candidates: Vec<(usize, f64)> = Vec::with_capacity(max_apps + 1);
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.kind.is_app() {
+                continue;
+            }
+            let cand = (
+                i,
+                compute_live_frecency(e.frecency_score, e.last_launched, now_secs),
+            );
+            if app_candidates.len() == max_apps
+                && cmp_app(cand, app_candidates[max_apps - 1]) != std::cmp::Ordering::Less
+            {
+                continue;
+            }
+            let pos = app_candidates
+                .iter()
+                .position(|&existing| cmp_app(cand, existing) == std::cmp::Ordering::Less)
+                .unwrap_or(app_candidates.len());
+            if pos < max_apps {
+                app_candidates.insert(pos, cand);
+                if app_candidates.len() > max_apps {
+                    app_candidates.pop();
+                }
+            }
+        }
 
         let mut results = Vec::with_capacity(max_total);
         let mut seen_keys: HashSet<String> = HashSet::with_capacity(max_total * 2);
 
-        for (idx, score) in app_candidates.into_iter().take(max_apps) {
+        for (idx, score) in app_candidates {
             let e = &self.entries[idx];
             let pk = e.reconstruct_path_key(&self.dirs);
             seen_keys.insert(pk.clone());
@@ -1024,12 +1091,12 @@ impl RamIndex {
         if q_chars.is_empty() {
             return Vec::new();
         }
+        let swapped_q_str = swap_ru_en_layout(&q_fold);
         let q_swapped_chars: Option<Vec<char>> =
-            swap_ru_en_layout(&q_fold).map(|s| s.chars().collect());
+            swapped_q_str.as_deref().map(|s| s.chars().collect());
 
         // Pre-lookup aliases for both raw and swapped layout queries.
         let direct_aliases = self.aliases.get(q_fold.as_str());
-        let swapped_q_str = swap_ru_en_layout(&q_fold);
         let swapped_aliases = swapped_q_str
             .as_deref()
             .and_then(|s| self.aliases.get(s));
@@ -1045,7 +1112,15 @@ impl RamIndex {
             if !filter.matches_index_kind(entry.kind) {
                 continue;
             }
-            // Fast char-level match against folded display name.
+            // Fast UTF-8 subsequence pre-filter before decoding chars into `name_chars_buf`.
+            let direct_hit = contains_chars_in_order(&entry.name_fold, &q_chars);
+            let swap_hit = q_swapped_chars
+                .as_deref()
+                .is_some_and(|sw| contains_chars_in_order(&entry.name_fold, sw));
+            if !direct_hit && !swap_hit {
+                continue;
+            }
+
             name_chars_buf.clear();
             name_chars_buf.extend(entry.name_fold.chars());
             if name_chars_buf.len() < q_chars.len() {
@@ -1053,19 +1128,24 @@ impl RamIndex {
             }
 
             let mut best_match: Option<(i32, bool)> = None;
-            pos_buf_a.clear();
-            if let Some(sc) = fuzzy_score(&q_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_a)
-            {
-                best_match = Some((sc, false));
-            }
-            if let Some(ref sw_chars) = q_swapped_chars {
-                pos_buf_b.clear();
-                if let Some(sc_sw) =
-                    fuzzy_score(sw_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_b)
+            if direct_hit {
+                pos_buf_a.clear();
+                if let Some(sc) =
+                    fuzzy_score(&q_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_a)
                 {
-                    let adjusted = sc_sw - 15;
-                    if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
-                        best_match = Some((adjusted, true));
+                    best_match = Some((sc, false));
+                }
+            }
+            if swap_hit {
+                if let Some(ref sw_chars) = q_swapped_chars {
+                    pos_buf_b.clear();
+                    if let Some(sc_sw) =
+                        fuzzy_score(sw_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_b)
+                    {
+                        let adjusted = sc_sw - 15;
+                        if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
+                            best_match = Some((adjusted, true));
+                        }
                     }
                 }
             }
@@ -1239,28 +1319,43 @@ impl RamIndex {
         max_out: usize,
         now_secs: u64,
     ) -> Vec<SearchResult> {
-        let mut candidates: Vec<(usize, f64, u64)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| filter.matches_index_kind(e.kind))
-            .map(|(i, e)| {
-                let f = compute_live_frecency(e.frecency_score, e.last_launched, now_secs);
-                (i, f, e.mtime_unix)
-            })
-            .collect();
-
-        candidates.sort_unstable_by(|a, b| {
+        let cmp_cand = |a: (usize, f64, u64), b: (usize, f64, u64)| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| self.entries[a.0].name_fold.cmp(&self.entries[b.0].name_fold))
-        });
+        };
+        let mut candidates: Vec<(usize, f64, u64)> = Vec::with_capacity(max_out + 1);
+        for (i, e) in self.entries.iter().enumerate() {
+            if !filter.matches_index_kind(e.kind) {
+                continue;
+            }
+            let cand = (
+                i,
+                compute_live_frecency(e.frecency_score, e.last_launched, now_secs),
+                e.mtime_unix,
+            );
+            if candidates.len() == max_out
+                && cmp_cand(cand, candidates[max_out - 1]) != std::cmp::Ordering::Less
+            {
+                continue;
+            }
+            let pos = candidates
+                .iter()
+                .position(|&existing| cmp_cand(cand, existing) == std::cmp::Ordering::Less)
+                .unwrap_or(candidates.len());
+            if pos < max_out {
+                candidates.insert(pos, cand);
+                if candidates.len() > max_out {
+                    candidates.pop();
+                }
+            }
+        }
 
         let mut results = Vec::with_capacity(max_out);
         let mut seen: HashSet<String> = HashSet::with_capacity(max_out * 2);
 
-        for (idx, score, _) in candidates.into_iter().take(max_out) {
+        for (idx, score, _) in candidates {
             let e = &self.entries[idx];
             let pk = e.reconstruct_path_key(&self.dirs);
             if seen.insert(pk.clone()) {
@@ -1338,6 +1433,18 @@ impl RamIndex {
                 .sum::<usize>();
         (dir_bytes + entry_bytes + map_bytes + recent_bytes) as u64
     }
+}
+
+#[inline]
+fn contains_chars_in_order(mut haystack: &str, needle: &[char]) -> bool {
+    for &ch in needle {
+        if let Some(pos) = haystack.find(ch) {
+            haystack = &haystack[pos + ch.len_utf8()..];
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Zero-allocation fuzzy subsequence scorer prioritizing:

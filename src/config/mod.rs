@@ -832,6 +832,12 @@ pub struct AppConfig {
     pub run_at_startup: bool,
     #[serde(default = "default_true")]
     pub auto_create_start_menu_shortcuts: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub last_update_check_unix: u64,
+    #[serde(default)]
+    pub skipped_update_version: String,
     #[serde(default = "default_alt_tab_mode")]
     pub alt_tab_mode: AltTabPositionMode,
     #[serde(default)]
@@ -938,6 +944,9 @@ impl Default for AppConfig {
             free_cursor_interval_ms: default_free_cursor_interval_ms(),
             run_at_startup: true,
             auto_create_start_menu_shortcuts: true,
+            auto_check_updates: true,
+            last_update_check_unix: 0,
+            skipped_update_version: String::new(),
             alt_tab_mode: default_alt_tab_mode(),
             alt_tab_monitor_id: String::new(),
             remember_window_positions: true,
@@ -1317,6 +1326,13 @@ impl AppConfig {
             self.screenshots_dir.clear();
         } else if trimmed_shots_dir.len() != self.screenshots_dir.len() {
             self.screenshots_dir = trimmed_shots_dir.to_string();
+        }
+
+        let trimmed_skip_ver = self.skipped_update_version.trim();
+        if trimmed_skip_ver.len() > 64 || trimmed_skip_ver.chars().any(|c| c.is_control()) {
+            self.skipped_update_version.clear();
+        } else if trimmed_skip_ver.len() != self.skipped_update_version.len() {
+            self.skipped_update_version = trimmed_skip_ver.to_string();
         }
 
         self.transfer_trigger = TitlebarTrigger::parse(&self.transfer_trigger)

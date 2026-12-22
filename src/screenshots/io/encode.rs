@@ -276,6 +276,9 @@ pub(crate) fn encode_surface(
             let needed = pixel_count.checked_mul(4)?;
             let slice = data.get(..needed)?;
             if format == ScreenshotFormat::WebP && slice.chunks_exact(4).any(|px| px[3] < 255) {
+                if width > 16_383 || height > 16_383 {
+                    return None;
+                }
                 let rgba = bgra_to_rgba(slice);
                 let encoder = webp::Encoder::from_rgba(&rgba, width, height);
                 let mem = if quality >= 100 {

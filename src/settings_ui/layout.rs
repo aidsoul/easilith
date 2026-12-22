@@ -349,31 +349,39 @@ pub(super) struct SystemPageLayout {
     // Card 1: Autostart
     pub(super) card_autostart: RECT,
     pub(super) row_autostart: RECT,
-    // Card 2: Shortcuts
+    // Card 2: Updates (GitHub Releases)
+    pub(super) card_updates: RECT,
+    pub(super) row_auto_updates: RECT,
+    pub(super) btn_check_updates: RECT,
+    pub(super) btn_install_update: RECT,
+    pub(super) btn_skip_update: RECT,
+    pub(super) link_release_notes: RECT,
+    pub(super) progress_bar_updates: RECT,
+    // Card 3: Shortcuts
     pub(super) card_shortcuts: RECT,
     pub(super) row_auto_shortcuts: RECT,
     pub(super) row_shortcut_start: RECT,
     pub(super) btn_shortcut_start: RECT,
     pub(super) row_shortcut_desktop: RECT,
     pub(super) btn_shortcut_desktop: RECT,
-    // Card 3: Process Resources (always open)
+    // Card 4: Process Resources (always open)
     pub(super) card_resources: RECT,
     pub(super) summary_rows: [RECT; 3],
-    // Card 4: Configuration (export / import / reset)
+    // Card 5: Configuration (export / import / reset)
     pub(super) card_reset: RECT,
     pub(super) row_backup: RECT,
     pub(super) btn_export_config: RECT,
     pub(super) btn_import_config: RECT,
     pub(super) row_reset: RECT,
     pub(super) btn_reset_all: RECT,
-    // Card 5: Hotkey audit
+    // Card 6: Hotkey audit
     pub(super) card_hotkeys_audit: RECT,
-    // Card 6: In-memory diagnostic log viewer
+    // Card 7: In-memory diagnostic log viewer
     pub(super) card_diag: RECT,
     pub(super) btn_diag_refresh: RECT,
     pub(super) btn_diag_copy: RECT,
     pub(super) btn_diag_clear: RECT,
-    // Card 7: About
+    // Card 8: About
     pub(super) card_about: RECT,
     pub(super) link_github: RECT,
     pub(super) link_email: RECT,
@@ -391,38 +399,45 @@ impl SystemPageLayout {
         };
 
         let summary_rows = [
-            rect(MODULE_ROW_LEFT, 358, 544, 30),
-            rect(MODULE_ROW_LEFT, 390, 544, 30),
-            rect(MODULE_ROW_LEFT, 422, 544, 30),
+            rect(MODULE_ROW_LEFT, 502, 544, 30),
+            rect(MODULE_ROW_LEFT, 534, 544, 30),
+            rect(MODULE_ROW_LEFT, 566, 544, 30),
         ];
 
         Self {
             dpi,
-            total_content_h: s(1014 + BOTTOM_SCROLL_PAD - HEADER_LOGICAL_H),
+            total_content_h: s(1158 + BOTTOM_SCROLL_PAD - HEADER_LOGICAL_H),
             card_autostart: rect(CONTENT_LEFT, 100, CONTENT_W, 46),
             row_autostart: rect(MODULE_ROW_LEFT, 105, 544, 36),
-            card_shortcuts: rect(CONTENT_LEFT, 182, CONTENT_W, 134),
-            row_auto_shortcuts: rect(MODULE_ROW_LEFT, 188, 544, 38),
-            row_shortcut_start: rect(MODULE_ROW_LEFT, 230, 544, 40),
-            btn_shortcut_start: rect(662, 238, 118, 24),
-            row_shortcut_desktop: rect(MODULE_ROW_LEFT, 274, 544, 40),
-            btn_shortcut_desktop: rect(662, 282, 118, 24),
-            card_resources: rect(CONTENT_LEFT, 352, CONTENT_W, 104),
+            card_updates: rect(CONTENT_LEFT, 182, CONTENT_W, 108),
+            row_auto_updates: rect(MODULE_ROW_LEFT, 187, 544, 36),
+            btn_check_updates: rect(662, 237, 118, 26),
+            btn_install_update: rect(662, 237, 118, 26),
+            btn_skip_update: rect(544, 237, 110, 26),
+            link_release_notes: rect(CARD_INNER_LEFT, 267, 150, 18),
+            progress_bar_updates: rect(CARD_INNER_LEFT, 272, 524, 6),
+            card_shortcuts: rect(CONTENT_LEFT, 326, CONTENT_W, 134),
+            row_auto_shortcuts: rect(MODULE_ROW_LEFT, 332, 544, 38),
+            row_shortcut_start: rect(MODULE_ROW_LEFT, 374, 544, 40),
+            btn_shortcut_start: rect(662, 382, 118, 24),
+            row_shortcut_desktop: rect(MODULE_ROW_LEFT, 418, 544, 40),
+            btn_shortcut_desktop: rect(662, 426, 118, 24),
+            card_resources: rect(CONTENT_LEFT, 496, CONTENT_W, 104),
             summary_rows,
-            card_reset: rect(CONTENT_LEFT, 492, CONTENT_W, 102),
-            row_backup: rect(MODULE_ROW_LEFT, 498, 544, 44),
-            btn_export_config: rect(576, 507, 98, 26),
-            btn_import_config: rect(682, 507, 98, 26),
-            row_reset: rect(MODULE_ROW_LEFT, 546, 544, 44),
-            btn_reset_all: rect(662, 555, 118, 26),
-            card_hotkeys_audit: rect(CONTENT_LEFT, 630, CONTENT_W, 108),
-            card_diag: rect(CONTENT_LEFT, 774, CONTENT_W, 148),
-            btn_diag_refresh: rect(490, 781, 88, 24),
-            btn_diag_copy: rect(586, 781, 96, 24),
-            btn_diag_clear: rect(690, 781, 90, 24),
-            card_about: rect(CONTENT_LEFT, 958, CONTENT_W, 56),
-            link_github: rect(668, 974, 50, 24),
-            link_email: rect(734, 974, 46, 24),
+            card_reset: rect(CONTENT_LEFT, 636, CONTENT_W, 102),
+            row_backup: rect(MODULE_ROW_LEFT, 642, 544, 44),
+            btn_export_config: rect(576, 651, 98, 26),
+            btn_import_config: rect(682, 651, 98, 26),
+            row_reset: rect(MODULE_ROW_LEFT, 690, 544, 44),
+            btn_reset_all: rect(662, 699, 118, 26),
+            card_hotkeys_audit: rect(CONTENT_LEFT, 774, CONTENT_W, 108),
+            card_diag: rect(CONTENT_LEFT, 918, CONTENT_W, 148),
+            btn_diag_refresh: rect(490, 925, 88, 24),
+            btn_diag_copy: rect(586, 925, 96, 24),
+            btn_diag_clear: rect(690, 925, 90, 24),
+            card_about: rect(CONTENT_LEFT, 1102, CONTENT_W, 56),
+            link_github: rect(668, 1118, 50, 24),
+            link_email: rect(734, 1118, 46, 24),
         }
     }
 

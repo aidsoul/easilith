@@ -624,6 +624,47 @@ pub struct DiagLogEntryWire {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    ReadyToApply,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpdateStatusSnapshot {
+    #[serde(default)]
+    pub phase: UpdatePhase,
+    #[serde(default)]
+    pub checked_at_unix: u64,
+    #[serde(default)]
+    pub available_version: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub release_url: String,
+    #[serde(default)]
+    pub exe_name: String,
+    #[serde(default)]
+    pub exe_size: u64,
+    #[serde(default)]
+    pub has_sha256: bool,
+    #[serde(default)]
+    pub sha256_verified: bool,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum IpcRequest {
     GetRuntimeState,
@@ -641,6 +682,10 @@ pub enum IpcRequest {
     OpenScreenshotEditor(String),
     OpenScreenshotViewer(String),
     OpenImageEditor(Option<String>),
+    GetUpdateStatus,
+    CheckForUpdates,
+    InstallUpdate,
+    SkipUpdateVersion(String),
     ClientDisconnected,
 }
 
@@ -670,6 +715,7 @@ pub enum IpcResponse {
     AppProfiles {
         profiles: Vec<AppProfileRecord>,
     },
+    UpdateStatus(UpdateStatusSnapshot),
     InputCapturedHotkey {
         modifiers: u8,
         vk: u16,
@@ -679,6 +725,7 @@ pub enum IpcResponse {
     },
     ScreenshotsHistoryChanged,
     FocusWindow,
+    FocusSystemTab,
     DaemonExiting,
 }
 
@@ -700,6 +747,8 @@ struct WireEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exe_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cleared_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     indexed_count: Option<usize>,
@@ -715,6 +764,8 @@ struct WireEnvelope {
     config: Option<AppConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<AppProfileRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_status: Option<UpdateStatusSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diag_entries: Vec<DiagLogEntryWire>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -731,6 +782,7 @@ impl WireEnvelope {
             error: None,
             path: None,
             exe_name: None,
+            update_version: None,
             cleared_count: None,
             indexed_count: None,
             modifiers: None,
@@ -739,6 +791,7 @@ impl WireEnvelope {
             modules: None,
             config: None,
             profile: None,
+            update_status: None,
             diag_entries: Vec::new(),
             app_profiles: Vec::new(),
         }
@@ -789,6 +842,14 @@ impl WireEnvelope {
                 e.path = path.clone();
                 e
             }
+            IpcRequest::GetUpdateStatus => Self::empty("get_update_status"),
+            IpcRequest::CheckForUpdates => Self::empty("check_for_updates"),
+            IpcRequest::InstallUpdate => Self::empty("install_update"),
+            IpcRequest::SkipUpdateVersion(ver) => {
+                let mut e = Self::empty("skip_update_version");
+                e.update_version = Some(ver.clone());
+                e
+            }
             IpcRequest::ClientDisconnected => return None,
         };
         env.version = IPC_PROTOCOL_VERSION;
@@ -815,6 +876,10 @@ impl WireEnvelope {
             "open_screenshot_editor" => self.path.map(IpcRequest::OpenScreenshotEditor),
             "open_screenshot_viewer" => self.path.map(IpcRequest::OpenScreenshotViewer),
             "open_image_editor" => Some(IpcRequest::OpenImageEditor(self.path)),
+            "get_update_status" => Some(IpcRequest::GetUpdateStatus),
+            "check_for_updates" => Some(IpcRequest::CheckForUpdates),
+            "install_update" => Some(IpcRequest::InstallUpdate),
+            "skip_update_version" => self.update_version.map(IpcRequest::SkipUpdateVersion),
             _ => None,
         }
     }
@@ -859,6 +924,11 @@ impl WireEnvelope {
                 e.app_profiles = profiles.clone();
                 e
             }
+            IpcResponse::UpdateStatus(status) => {
+                let mut e = Self::empty("update_status");
+                e.update_status = Some(status.clone());
+                e
+            }
             IpcResponse::InputCapturedHotkey { modifiers, vk } => {
                 let mut e = Self::empty("captured_hotkey");
                 e.modifiers = Some(*modifiers);
@@ -872,6 +942,7 @@ impl WireEnvelope {
             }
             IpcResponse::ScreenshotsHistoryChanged => Self::empty("screenshots_history_changed"),
             IpcResponse::FocusWindow => Self::empty("focus_window"),
+            IpcResponse::FocusSystemTab => Self::empty("focus_system_tab"),
             IpcResponse::DaemonExiting => Self::empty("daemon_exiting"),
         }
     }
@@ -905,6 +976,7 @@ impl WireEnvelope {
             "app_profiles" => Some(IpcResponse::AppProfiles {
                 profiles: self.app_profiles,
             }),
+            "update_status" => Some(IpcResponse::UpdateStatus(self.update_status?)),
             "captured_hotkey" => Some(IpcResponse::InputCapturedHotkey {
                 modifiers: self.modifiers?,
                 vk: self.vk?,
@@ -914,6 +986,7 @@ impl WireEnvelope {
             }),
             "screenshots_history_changed" => Some(IpcResponse::ScreenshotsHistoryChanged),
             "focus_window" => Some(IpcResponse::FocusWindow),
+            "focus_system_tab" => Some(IpcResponse::FocusSystemTab),
             "daemon_exiting" => Some(IpcResponse::DaemonExiting),
             _ => None,
         }
@@ -1949,6 +2022,10 @@ mod tests {
             IpcRequest::OpenScreenshotViewer(r"C:\shot.webp".into()),
             IpcRequest::OpenImageEditor(None),
             IpcRequest::OpenImageEditor(Some(r"C:\edit.png".into())),
+            IpcRequest::GetUpdateStatus,
+            IpcRequest::CheckForUpdates,
+            IpcRequest::InstallUpdate,
+            IpcRequest::SkipUpdateVersion("0.2.0".into()),
         ];
         for req in &requests {
             let env = WireEnvelope::from_request(req).expect("request serializes");
@@ -1982,6 +2059,20 @@ mod tests {
                     message: "sample error".into(),
                 }],
             },
+            IpcResponse::UpdateStatus(UpdateStatusSnapshot {
+                phase: UpdatePhase::Available,
+                checked_at_unix: 1_750_000_000,
+                available_version: "0.2.0".into(),
+                published_at: "2026-12-22T10:00:00Z".into(),
+                release_url: "https://github.com/aidsoul/easilith/releases/tag/v0.2.0".into(),
+                exe_name: "easilith.exe".into(),
+                exe_size: 2_500_000,
+                has_sha256: true,
+                sha256_verified: false,
+                downloaded_bytes: 0,
+                total_bytes: 2_500_000,
+                error: String::new(),
+            }),
             IpcResponse::InputCapturedHotkey {
                 modifiers: 5,
                 vk: 0x46,
@@ -1989,6 +2080,7 @@ mod tests {
             IpcResponse::InputCapturedTrigger { packed: 0x0104_0000 },
             IpcResponse::ScreenshotsHistoryChanged,
             IpcResponse::FocusWindow,
+            IpcResponse::FocusSystemTab,
             IpcResponse::DaemonExiting,
         ];
         for resp in &responses {

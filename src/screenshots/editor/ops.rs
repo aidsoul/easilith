@@ -610,7 +610,9 @@ pub(super) fn smooth_polyline_points(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
             next.push((x0 * 0.75 + x1 * 0.25, y0 * 0.75 + y1 * 0.25));
             next.push((x0 * 0.25 + x1 * 0.75, y0 * 0.25 + y1 * 0.75));
         }
-        next.push(*cur.last().unwrap());
+        if let Some(&last) = cur.last() {
+            next.push(last);
+        }
         cur = next;
     }
     cur

@@ -257,7 +257,7 @@ pub fn sync_edge_smoothing_config(enabled: bool) {
 /// Refreshes the lock-free monitor rectangle snapshot off the hook thread
 /// (call at daemon start, config toggle, display change, or power resume).
 pub fn refresh_monitor_edges() {
-    let monitors = crate::monitors::enumerate_monitors_with_ids();
+    let monitors = crate::monitors::enumerate_monitors_fast();
     let count = monitors.len().min(MAX_EDGE_MONITORS);
 
     let g = EDGE_GEN.load(Ordering::Relaxed);
@@ -293,29 +293,42 @@ pub fn edge_smoothing_needs_mouse_hook() -> bool {
 
 #[inline]
 fn reset_edge_push() {
-    EDGE_PUSH_STREAK.store(0, Ordering::Relaxed);
-    EDGE_PUSH_DIR.store(0, Ordering::Relaxed);
+    if EDGE_PUSH_STREAK.load(Ordering::Relaxed) != 0 {
+        EDGE_PUSH_STREAK.store(0, Ordering::Relaxed);
+    }
+    if EDGE_PUSH_DIR.load(Ordering::Relaxed) != 0 {
+        EDGE_PUSH_DIR.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Zero-allocation, lock-free mixed-DPI monitor seam smoother called from `WH_MOUSE_LL`.
 /// Detects when the pointer hits or pushes against a non-overlapping overhang on a shared
 /// monitor boundary and returns target physical coordinates on the adjacent monitor.
 #[inline]
-pub fn check_edge_warp(x: i32, y: i32, now_ms: u64) -> Option<(i32, i32)> {
-    if !EDGE_SMOOTH_ENABLED.load(Ordering::Relaxed) {
+pub fn check_edge_warp(x: i32, y: i32, mut get_now_ms: impl FnMut() -> u64) -> Option<(i32, i32)> {
+    if !EDGE_SMOOTH_ENABLED.load(Ordering::Relaxed) || EDGE_MON_COUNT.load(Ordering::Relaxed) < 2 {
         return None;
     }
 
-    let have_last = EDGE_HAVE_LAST_POS.swap(true, Ordering::Relaxed);
-    let prev_x = EDGE_LAST_X.swap(x, Ordering::Relaxed);
-    let prev_y = EDGE_LAST_Y.swap(y, Ordering::Relaxed);
+    let have_last = EDGE_HAVE_LAST_POS.load(Ordering::Relaxed);
+    let prev_x = EDGE_LAST_X.load(Ordering::Relaxed);
+    let prev_y = EDGE_LAST_Y.load(Ordering::Relaxed);
+    EDGE_HAVE_LAST_POS.store(true, Ordering::Relaxed);
+    EDGE_LAST_X.store(x, Ordering::Relaxed);
+    EDGE_LAST_Y.store(y, Ordering::Relaxed);
     if !have_last {
         return None;
     }
 
+    let mut cached_now: Option<u64> = None;
+    let mut now_ms = || *cached_now.get_or_insert_with(&mut get_now_ms);
+
     let last_warp = EDGE_LAST_WARP_MS.load(Ordering::Relaxed);
-    if last_warp != 0 && now_ms.saturating_sub(last_warp) < EDGE_PUSH_COOLDOWN_MS {
-        return None;
+    if last_warp != 0 {
+        if now_ms().saturating_sub(last_warp) < EDGE_PUSH_COOLDOWN_MS {
+            return None;
+        }
+        EDGE_LAST_WARP_MS.store(0, Ordering::Relaxed);
     }
 
     // Seqlock read into stack array (zero heap allocation).
@@ -402,9 +415,12 @@ pub fn check_edge_warp(x: i32, y: i32, now_ms: u64) -> Option<(i32, i32)> {
     let ready_to_warp = if overshoot {
         true
     } else {
-        let last_push = EDGE_LAST_PUSH_MS.swap(now_ms, Ordering::Relaxed);
-        let prev_dir = EDGE_PUSH_DIR.swap(dir, Ordering::Relaxed);
-        let next_streak = if prev_dir == dir && now_ms.saturating_sub(last_push) <= EDGE_PUSH_STREAK_WINDOW_MS {
+        let t = now_ms();
+        let last_push = EDGE_LAST_PUSH_MS.load(Ordering::Relaxed);
+        let prev_dir = EDGE_PUSH_DIR.load(Ordering::Relaxed);
+        EDGE_LAST_PUSH_MS.store(t, Ordering::Relaxed);
+        EDGE_PUSH_DIR.store(dir, Ordering::Relaxed);
+        let next_streak = if prev_dir == dir && t.saturating_sub(last_push) <= EDGE_PUSH_STREAK_WINDOW_MS {
             EDGE_PUSH_STREAK.load(Ordering::Relaxed).saturating_add(1)
         } else {
             1
@@ -521,7 +537,7 @@ pub fn check_edge_warp(x: i32, y: i32, now_ms: u64) -> Option<(i32, i32)> {
     }
 
     if let Some((_, tx, ty)) = best_target {
-        EDGE_LAST_WARP_MS.store(now_ms, Ordering::Relaxed);
+        EDGE_LAST_WARP_MS.store(now_ms(), Ordering::Relaxed);
         reset_edge_push();
         return Some((tx, ty));
     }

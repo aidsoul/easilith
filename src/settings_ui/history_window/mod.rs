@@ -104,6 +104,7 @@ struct ScreenshotsHistoryView {
     search_focused: bool,
     scroll_y: i32,
     generation: u64,
+    filter_epoch: u64,
     scroll_epoch: u64,
     synced_epoch: u64,
     use_clock: u64,
@@ -122,6 +123,7 @@ impl ScreenshotsHistoryView {
             search_focused: false,
             scroll_y: 0,
             generation: 1,
+            filter_epoch: 1,
             scroll_epoch: 1,
             synced_epoch: 0,
             use_clock: 1,
@@ -170,6 +172,7 @@ impl ScreenshotsHistoryView {
         if reset_scroll {
             self.scroll_y = 0;
         }
+        self.filter_epoch = self.filter_epoch.wrapping_add(1).max(1);
         self.bump_scroll_epoch();
     }
 
@@ -385,47 +388,16 @@ fn compute_history_grid(
     (headers, cards, y)
 }
 
-/// Zero-allocation content height calculation matching `compute_history_grid` exactly.
-fn compute_history_content_height(
-    all_entries: &[HistoryEntry],
-    filtered_indices: &[usize],
-    lay: &HistoryWindowLayout,
-) -> i32 {
-    let s = |px: i32| lay.scale(px);
-    let gap_y = s(10);
-    let card_h = s(178);
-    let header_h = s(24);
-    let mut y = 0i32;
-
-    let mut pos = 0usize;
-    while pos < filtered_indices.len() {
-        let first_idx = filtered_indices[pos];
-        let Some(first_entry) = all_entries.get(first_idx) else {
-            pos += 1;
-            continue;
-        };
-        let group_key = first_entry.date_key;
-        y += header_h + s(4);
-
-        let mut count = 0i32;
-        while pos < filtered_indices.len() {
-            let entry_idx = filtered_indices[pos];
-            let Some(entry) = all_entries.get(entry_idx) else {
-                pos += 1;
-                continue;
-            };
-            if entry.date_key != group_key {
-                break;
-            }
-            count += 1;
-            pos += 1;
-        }
-        let rows = (count + 1) / 2;
-        y += rows * (card_h + gap_y);
-        y += s(4);
-    }
-
-    y
+#[derive(Default)]
+struct CachedHistoryGrid {
+    headers: Vec<HistoryGroupHeader>,
+    cards: Vec<HistoryCardLayout>,
+    total_h: i32,
+    dpi: i32,
+    editor_enabled: bool,
+    generation: u64,
+    filter_epoch: u64,
+    valid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -441,6 +413,7 @@ struct HistoryWindowState {
     layout: HistoryWindowLayout,
     canvas: Canvas,
     history: ScreenshotsHistoryView,
+    grid_cache: CachedHistoryGrid,
     hovered: Option<HistoryHitTarget>,
     pressed: Option<HistoryHitTarget>,
     dragging_scrollbar: bool,
@@ -477,6 +450,7 @@ impl HistoryWindowState {
             layout,
             canvas: Canvas::empty(),
             history,
+            grid_cache: CachedHistoryGrid::default(),
             hovered: None,
             pressed: None,
             dragging_scrollbar: false,
@@ -534,16 +508,44 @@ impl HistoryWindowState {
         self.history.bump_scroll_epoch();
     }
 
+    fn ensure_grid_cache(&mut self) {
+        let dpi = self.layout.dpi;
+        let editor_enabled = self.cfg.enable_image_editor_module;
+        let generation = self.history.generation;
+        let filter_epoch = self.history.filter_epoch;
+        if self.grid_cache.valid
+            && self.grid_cache.dpi == dpi
+            && self.grid_cache.editor_enabled == editor_enabled
+            && self.grid_cache.generation == generation
+            && self.grid_cache.filter_epoch == filter_epoch
+        {
+            return;
+        }
+        let (headers, cards, total_h) = compute_history_grid(
+            &self.history.all_entries,
+            &self.history.filtered_indices,
+            &self.layout,
+            editor_enabled,
+        );
+        self.grid_cache = CachedHistoryGrid {
+            headers,
+            cards,
+            total_h,
+            dpi,
+            editor_enabled,
+            generation,
+            filter_epoch,
+            valid: true,
+        };
+    }
+
     fn reload_from_disk(&mut self) {
         self.cfg = AppConfig::load_or_default("config.toml");
         let root_dir = self.cfg.effective_screenshots_dir();
         self.history.reload(&root_dir);
         self.prune_selection();
-        let content_h = compute_history_content_height(
-            &self.history.all_entries,
-            &self.history.filtered_indices,
-            &self.layout,
-        );
+        self.ensure_grid_cache();
+        let content_h = self.grid_cache.total_h;
         let vp_h = (self.layout.viewport.bottom - self.layout.viewport.top).max(1);
         self.history.scroll_y = self.history.scroll_y.min((content_h - vp_h).max(0));
     }
@@ -597,19 +599,14 @@ impl HistoryWindowState {
             .collect()
     }
 
-    fn card_index_at(&self, x: i32, y: i32) -> Option<usize> {
+    fn card_index_at(&mut self, x: i32, y: i32) -> Option<usize> {
         let vp = self.layout.viewport;
         if !pt_in_rect(vp, x, y) {
             return None;
         }
-        let (_, cards, _) = compute_history_grid(
-            &self.history.all_entries,
-            &self.history.filtered_indices,
-            &self.layout,
-            self.cfg.enable_image_editor_module,
-        );
+        self.ensure_grid_cache();
         let dy = vp.top - self.history.scroll_y;
-        for c in cards {
+        for c in &self.grid_cache.cards {
             let card_r = shift_rect_y(c.card, dy);
             if card_r.bottom <= vp.top || card_r.top >= vp.bottom {
                 continue;
@@ -621,13 +618,9 @@ impl HistoryWindowState {
         None
     }
 
-    fn scrollbar_metrics(&self) -> Option<HistoryScrollbarMetrics> {
-        let total_h = compute_history_content_height(
-            &self.history.all_entries,
-            &self.history.filtered_indices,
-            &self.layout,
-        );
-        self.scrollbar_metrics_for_height(total_h)
+    fn scrollbar_metrics(&mut self) -> Option<HistoryScrollbarMetrics> {
+        self.ensure_grid_cache();
+        self.scrollbar_metrics_for_height(self.grid_cache.total_h)
     }
 
     fn scrollbar_metrics_for_height(&self, total_h: i32) -> Option<HistoryScrollbarMetrics> {
@@ -680,40 +673,36 @@ impl HistoryWindowState {
         }
     }
 
-    fn hit_test(&self, x: i32, y: i32) -> Option<HistoryHitTarget> {
-        let lay = &self.layout;
-        if !self.selected_paths.is_empty() && pt_in_rect(lay.btn_bulk_delete, x, y) {
+    fn hit_test(&mut self, x: i32, y: i32) -> Option<HistoryHitTarget> {
+        if !self.selected_paths.is_empty() && pt_in_rect(self.layout.btn_bulk_delete, x, y) {
             return Some(HistoryHitTarget::BulkDelete);
         }
-        if !self.history.search_query.is_empty() && pt_in_rect(lay.btn_search_clear, x, y) {
+        if !self.history.search_query.is_empty() && pt_in_rect(self.layout.btn_search_clear, x, y)
+        {
             return Some(HistoryHitTarget::SearchClear);
         }
-        if pt_in_rect(lay.search_box, x, y) {
+        if pt_in_rect(self.layout.search_box, x, y) {
             return Some(HistoryHitTarget::SearchBox);
         }
-        if pt_in_rect(lay.btn_refresh, x, y) {
+        if pt_in_rect(self.layout.btn_refresh, x, y) {
             return Some(HistoryHitTarget::Refresh);
         }
-        if pt_in_rect(lay.btn_open_dir, x, y) {
+        if pt_in_rect(self.layout.btn_open_dir, x, y) {
             return Some(HistoryHitTarget::OpenFolder);
         }
 
-        if let Some(sb) = self.scrollbar_metrics() {
+        self.ensure_grid_cache();
+        if let Some(sb) = self.scrollbar_metrics_for_height(self.grid_cache.total_h) {
             if pt_in_rect(sb.track_hit, x, y) {
                 return Some(HistoryHitTarget::Scrollbar);
             }
         }
 
-        let vp = lay.viewport;
+        let vp = self.layout.viewport;
         if pt_in_rect(vp, x, y) {
-            let (_, cards, _) = compute_history_grid(
-                &self.history.all_entries,
-                &self.history.filtered_indices,
-                lay,
-                self.cfg.enable_image_editor_module,
-            );
             let dy = vp.top - self.history.scroll_y;
-            for c in cards {
+            let editor_enabled = self.cfg.enable_image_editor_module;
+            for c in &self.grid_cache.cards {
                 let card_r = shift_rect_y(c.card, dy);
                 if card_r.bottom <= vp.top || card_r.top >= vp.bottom {
                     continue;
@@ -721,9 +710,7 @@ impl HistoryWindowState {
                 if !pt_in_rect(card_r, x, y) {
                     continue;
                 }
-                if self.cfg.enable_image_editor_module
-                    && pt_in_rect(shift_rect_y(c.btn_edit, dy), x, y)
-                {
+                if editor_enabled && pt_in_rect(shift_rect_y(c.btn_edit, dy), x, y) {
                     return Some(HistoryHitTarget::CardEdit(c.entry_idx));
                 }
                 if pt_in_rect(shift_rect_y(c.btn_copy, dy), x, y) {
@@ -745,26 +732,22 @@ impl HistoryWindowState {
         None
     }
 
-    fn tooltip_at(&self, x: i32, y: i32) -> Option<(&'static str, RECT)> {
-        let lay = &self.layout;
-        if !self.history.search_query.is_empty() && pt_in_rect(lay.btn_search_clear, x, y) {
-            return Some(("Очистить поиск", lay.btn_search_clear));
+    fn tooltip_at(&mut self, x: i32, y: i32) -> Option<(&'static str, RECT)> {
+        if !self.history.search_query.is_empty() && pt_in_rect(self.layout.btn_search_clear, x, y)
+        {
+            return Some(("Очистить поиск", self.layout.btn_search_clear));
         }
-        if let Some(sb) = self.scrollbar_metrics() {
+        self.ensure_grid_cache();
+        if let Some(sb) = self.scrollbar_metrics_for_height(self.grid_cache.total_h) {
             if pt_in_rect(sb.track_hit, x, y) {
                 return None;
             }
         }
-        let vp = lay.viewport;
+        let vp = self.layout.viewport;
         if pt_in_rect(vp, x, y) {
-            let (_, cards, _) = compute_history_grid(
-                &self.history.all_entries,
-                &self.history.filtered_indices,
-                lay,
-                self.cfg.enable_image_editor_module,
-            );
             let dy = vp.top - self.history.scroll_y;
-            for c in cards {
+            let editor_enabled = self.cfg.enable_image_editor_module;
+            for c in &self.grid_cache.cards {
                 let card_r = shift_rect_y(c.card, dy);
                 if card_r.bottom <= vp.top || card_r.top >= vp.bottom {
                     continue;
@@ -773,7 +756,7 @@ impl HistoryWindowState {
                     continue;
                 }
                 let btn_edit = shift_rect_y(c.btn_edit, dy);
-                if self.cfg.enable_image_editor_module && pt_in_rect(btn_edit, x, y) {
+                if editor_enabled && pt_in_rect(btn_edit, x, y) {
                     return Some(("Открыть в редакторе изображений", btn_edit));
                 }
                 let btn_copy = shift_rect_y(c.btn_copy, dy);
@@ -1221,11 +1204,8 @@ unsafe extern "system" fn history_wnd_proc(
                 state.pending_tooltip = None;
                 state.tooltip_text = None;
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
-                let content_h = compute_history_content_height(
-                    &state.history.all_entries,
-                    &state.history.filtered_indices,
-                    &state.layout,
-                );
+                state.ensure_grid_cache();
+                let content_h = state.grid_cache.total_h;
                 let vp_h = (state.layout.viewport.bottom - state.layout.viewport.top).max(1);
                 let max_scroll = (content_h - vp_h).max(0);
                 let step = state.layout.scale(54);
@@ -1417,7 +1397,7 @@ unsafe extern "system" fn history_wnd_proc(
             if !state_ptr.is_null() {
                 let (x, y) = unpack_lparam_coords(lparam);
                 let path = {
-                    let state = &*state_ptr;
+                    let state = &mut *state_ptr;
                     state
                         .card_index_at(x, y)
                         .and_then(|idx| state.history.all_entries.get(idx))

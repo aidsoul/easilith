@@ -441,7 +441,8 @@ fn parse_notify_events(buf: &[u32], bytes_returned: usize) -> Vec<(u32, String)>
         )
     };
     let mut offset = 0usize;
-    while offset + 12 <= byte_slice.len() {
+    let mut wide: Vec<u16> = Vec::with_capacity(260);
+    while offset.checked_add(12).is_some_and(|end| end <= byte_slice.len()) {
         let next_offset = u32::from_le_bytes([
             byte_slice[offset],
             byte_slice[offset + 1],
@@ -465,7 +466,8 @@ fn parse_notify_events(buf: &[u32], bytes_returned: usize) -> Vec<(u32, String)>
         let name_end = name_start.saturating_add(name_bytes).min(byte_slice.len());
         let units = (name_end - name_start) / 2;
         if units > 0 {
-            let mut wide = Vec::with_capacity(units);
+            wide.clear();
+            wide.reserve(units);
             for i in 0..units {
                 let lo = byte_slice[name_start + i * 2];
                 let hi = byte_slice[name_start + i * 2 + 1];
@@ -477,7 +479,10 @@ fn parse_notify_events(buf: &[u32], bytes_returned: usize) -> Vec<(u32, String)>
         if next_offset == 0 {
             break;
         }
-        offset = offset.saturating_add(next_offset);
+        let Some(next) = offset.checked_add(next_offset) else {
+            break;
+        };
+        offset = next;
     }
     events
 }
@@ -830,13 +835,16 @@ fn process_fs_delta_events(
                     if meta.is_file() {
                         let mtime = file_mtime_unix(&meta);
                         let path_key = normalize_path_key(&full_path.to_string_lossy());
-                        if let Ok(mut guard) = ram_index.write() {
-                            guard.update_mtime(&path_key, mtime);
+                        let mtime_changed = ram_index
+                            .write()
+                            .map(|mut guard| guard.update_mtime(&path_key, mtime))
+                            .unwrap_or(true);
+                        if mtime_changed {
+                            db_worker.try_send(LauncherDbCmd::UpdateMtime {
+                                path_key,
+                                mtime_unix: mtime,
+                            });
                         }
-                        db_worker.try_send(LauncherDbCmd::UpdateMtime {
-                            path_key,
-                            mtime_unix: mtime,
-                        });
                     }
                 }
             }

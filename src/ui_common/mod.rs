@@ -18,7 +18,7 @@ pub use icons::{
     draw_chevron_down, draw_chevron_left, draw_chevron_right, draw_close_x, draw_icon_copy,
     draw_icon_error, draw_icon_folder, draw_icon_gear, draw_icon_grid, draw_icon_history,
     draw_icon_info, draw_icon_ocr, draw_icon_pencil, draw_icon_pin, draw_icon_plus,
-    draw_icon_search, draw_icon_warning, draw_icon_windows,
+    draw_icon_search, draw_icon_update, draw_icon_warning, draw_icon_windows,
 };
 pub use popup_menu::{show_dark_popup_menu, PopupMenuItem};
 pub use theme::{

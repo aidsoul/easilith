@@ -12,7 +12,7 @@ use crate::window_filter::{
     IGNORED_CLASSES, SUB_WINDOW_MEMORY,
 };
 use crate::window_ops::{get_shadow_border_margins, is_window_responsive};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -48,7 +48,9 @@ static CLEAR_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub fn sync_window_memory_config(cfg: &AppConfig) {
     WINDOW_MEMORY_ENABLED.store(cfg.remember_window_positions, Ordering::SeqCst);
     WINDOW_MEMORY_RESTORE_AFTER_WAKE.store(cfg.window_memory_restore_after_wake, Ordering::SeqCst);
-    let _ = post_dispatcher_message(WM_APP_WINMEM_SYNC_EXCLUSIONS, WPARAM(0), LPARAM(0));
+    if WINDOW_MEMORY_RUNNING.load(Ordering::Acquire) {
+        let _ = post_dispatcher_message(WM_APP_WINMEM_SYNC_EXCLUSIONS, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// Requests an asynchronous re-evaluation of cached window exclusion flags (e.g. after
@@ -322,6 +324,8 @@ struct WindowMemoryState {
     shared_cfg: Arc<RwLock<AppConfig>>,
     last_config_exclusions: Vec<String>,
     cache: HashMap<CacheKey, SavedWindowEntry>,
+    /// Lowercased `app_key` set for O(1) excluded-entry checks without scanning `cache`.
+    excluded_app_keys: HashSet<String>,
     storage: Option<StorageWorker>,
     hydration_slot: Arc<Mutex<Option<HydrationUpdate>>>,
     /// Tracks already-restored HWNDs tagged with PID to prevent HWND ABA reuse
@@ -365,6 +369,7 @@ impl WindowMemoryState {
             shared_cfg,
             last_config_exclusions,
             cache: HashMap::new(),
+            excluded_app_keys: HashSet::new(),
             storage,
             hydration_slot,
             restored_hwnds,
@@ -395,6 +400,8 @@ impl WindowMemoryState {
         }
         self.cache.clear();
         self.cache.shrink_to_fit();
+        self.excluded_app_keys.clear();
+        self.excluded_app_keys.shrink_to_fit();
         self.tracked_hwnds.clear();
         self.tracked_hwnds.shrink_to_fit();
         self.restored_hwnds.clear();
@@ -407,6 +414,19 @@ impl WindowMemoryState {
         self.last_config_exclusions.shrink_to_fit();
         SAVED_ENTRY_COUNT.store(0, Ordering::Relaxed);
         WINDOW_MEMORY_HEAP_BYTES.store(0, Ordering::Relaxed);
+    }
+
+    fn rebuild_excluded_app_keys(&mut self) {
+        self.excluded_app_keys.clear();
+        for entry in self.cache.values() {
+            if entry.is_excluded {
+                self.excluded_app_keys
+                    .insert(entry.app_key.to_ascii_lowercase());
+            }
+        }
+        if self.excluded_app_keys.is_empty() && self.excluded_app_keys.capacity() > 0 {
+            self.excluded_app_keys.shrink_to_fit();
+        }
     }
 
     fn active_entry_count(&self) -> usize {
@@ -503,6 +523,7 @@ impl WindowMemoryState {
         }
 
         self.hydrated_once = true;
+        self.rebuild_excluded_app_keys();
         self.refresh_saved_count();
 
         if !self.pending_restore_hwnds.is_empty() {
@@ -534,18 +555,39 @@ impl WindowMemoryState {
             .filter(|prev| !current.iter().any(|cur| cur.eq_ignore_ascii_case(prev)))
             .cloned()
             .collect();
-        self.last_config_exclusions = current.clone();
+        let config_changed = !removed.is_empty()
+            || current.len() != self.last_config_exclusions.len()
+            || !current.iter().all(|cur| {
+                self.last_config_exclusions
+                    .iter()
+                    .any(|prev| prev.eq_ignore_ascii_case(cur))
+            });
+        if config_changed {
+            self.last_config_exclusions = current.clone();
+        }
 
+        let mut any_entry_changed = false;
         for entry in self.cache.values_mut() {
-            entry.is_excluded =
+            let next_excluded =
                 matches_exclusion_list(&current, &entry.exe_name, &entry.class_name)
                     || crate::app_profiles::is_exe_memory_excluded(&entry.exe_name);
+            if entry.is_excluded != next_excluded {
+                entry.is_excluded = next_excluded;
+                any_entry_changed = true;
+            }
         }
-        self.refresh_saved_count();
-        self.send_storage(StorageCommand::SyncWindowExclusions {
-            added_or_current: current,
-            removed,
-        });
+        if any_entry_changed {
+            self.rebuild_excluded_app_keys();
+        }
+        if config_changed || any_entry_changed {
+            self.refresh_saved_count();
+        }
+        if config_changed {
+            self.send_storage(StorageCommand::SyncWindowExclusions {
+                added_or_current: current,
+                removed,
+            });
+        }
     }
 
     fn clear_all(&mut self) {
@@ -554,6 +596,7 @@ impl WindowMemoryState {
         }
         self.cache.retain(|_, entry| entry.is_excluded);
         self.cache.shrink_to_fit();
+        self.rebuild_excluded_app_keys();
         self.tracked_hwnds.clear();
         self.tracked_hwnds.shrink_to_fit();
         self.pending_restore_hwnds.clear();
@@ -573,9 +616,10 @@ impl WindowMemoryState {
         if excluded_in_cfg || crate::app_profiles::is_exe_memory_excluded(exe_name) {
             return true;
         }
-        self.cache
-            .values()
-            .any(|e| e.is_excluded && e.app_key.eq_ignore_ascii_case(app_key))
+        if self.excluded_app_keys.is_empty() {
+            return false;
+        }
+        self.excluded_app_keys.contains(&app_key.to_ascii_lowercase())
     }
 
     fn upsert_cache_and_persist(&mut self, entry: SavedWindowEntry) {
@@ -635,9 +679,12 @@ impl WindowMemoryState {
                 }
             }
         }
+        let was_present = self.tracked_hwnds.contains_key(&raw_hwnd);
         self.tracked_hwnds
             .insert(raw_hwnd, TrackedWindow { pid, entry });
-        WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+        if !was_present {
+            WINDOW_MEMORY_HEAP_BYTES.store(self.compute_heap_bytes(), Ordering::Relaxed);
+        }
     }
 
     fn has_other_live_window_for_app_key(&self, exclude_raw: isize, app_key: &str) -> bool {
@@ -675,30 +722,67 @@ impl WindowMemoryState {
                         cur_pid != 0 && cur_pid == prev_pid
                     };
                     if valid_prev && is_candidate_main_window(prev_hwnd, true) {
-                        if let Some((exe_name, class_name)) = identify_window(prev_hwnd) {
-                            let app_key = build_app_key(&exe_name, &class_name);
-                            if !self.is_excluded(&exe_name, &class_name, &app_key) {
-                                let monitors = enumerate_monitors_with_ids();
-                                let topology = compute_monitor_topology(&monitors);
-                                if let Some(entry) = capture_window_entry_with_info(
-                                    prev_hwnd,
-                                    exe_name,
-                                    class_name,
-                                    &monitors,
-                                    topology,
-                                ) {
-                                    let changed = match self.tracked_hwnds.get(&prev_raw) {
-                                        Some(prev) if prev.pid == prev_pid => {
-                                            prev.entry.normal_screen_rect != entry.normal_screen_rect
-                                                || prev.entry.is_maximized != entry.is_maximized
-                                                || prev.entry.monitor_id != entry.monitor_id
-                                                || prev.entry.monitor_topology != entry.monitor_topology
+                        // Fast path: if this window is already tracked and its placement/state
+                        // has not changed under the current monitor topology, skip OpenProcess and
+                        // monitor enumeration completely.
+                        let unchanged_tracked = self
+                            .tracked_hwnds
+                            .get(&prev_raw)
+                            .filter(|prev| {
+                                prev.pid == prev_pid
+                                    && prev.entry.monitor_topology == self.last_topology
+                            })
+                            .map(|prev| {
+                                let mut wp = WINDOWPLACEMENT {
+                                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                                    ..Default::default()
+                                };
+                                if GetWindowPlacement(prev_hwnd, &mut wp).is_err() {
+                                    return false;
+                                }
+                                let (off_x, off_y) = get_primary_workspace_offset();
+                                let normal_saved = SavedRect::from(RECT {
+                                    left: wp.rcNormalPosition.left.saturating_add(off_x),
+                                    top: wp.rcNormalPosition.top.saturating_add(off_y),
+                                    right: wp.rcNormalPosition.right.saturating_add(off_x),
+                                    bottom: wp.rcNormalPosition.bottom.saturating_add(off_y),
+                                });
+                                let is_max = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                                    || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32
+                                        && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+                                prev.entry.normal_screen_rect == normal_saved
+                                    && prev.entry.is_maximized == is_max
+                            })
+                            .unwrap_or(false);
+
+                        if !unchanged_tracked {
+                            if let Some((exe_name, class_name)) = identify_window(prev_hwnd) {
+                                let app_key = build_app_key(&exe_name, &class_name);
+                                if !self.is_excluded(&exe_name, &class_name, &app_key) {
+                                    let monitors = enumerate_monitors_with_ids();
+                                    let topology = compute_monitor_topology(&monitors);
+                                    if let Some(entry) = capture_window_entry_with_info(
+                                        prev_hwnd,
+                                        exe_name,
+                                        class_name,
+                                        &monitors,
+                                        topology,
+                                    ) {
+                                        let changed = match self.tracked_hwnds.get(&prev_raw) {
+                                            Some(prev) if prev.pid == prev_pid => {
+                                                prev.entry.normal_screen_rect
+                                                    != entry.normal_screen_rect
+                                                    || prev.entry.is_maximized != entry.is_maximized
+                                                    || prev.entry.monitor_id != entry.monitor_id
+                                                    || prev.entry.monitor_topology
+                                                        != entry.monitor_topology
+                                            }
+                                            _ => false,
+                                        };
+                                        self.track_window(prev_raw, prev_pid, entry.clone());
+                                        if changed {
+                                            self.upsert_cache_and_persist(entry);
                                         }
-                                        _ => false,
-                                    };
-                                    self.track_window(prev_raw, prev_pid, entry.clone());
-                                    if changed {
-                                        self.upsert_cache_and_persist(entry);
                                     }
                                 }
                             }

@@ -561,28 +561,32 @@ pub fn is_ignored_dir_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('.') {
         return true;
     }
-    let lower = name.to_lowercase();
-    IGNORED_DIR_NAMES.iter().any(|&ig| ig == lower)
+    IGNORED_DIR_NAMES
+        .iter()
+        .any(|&ig| ig.eq_ignore_ascii_case(name))
 }
 
 pub fn is_ignored_file_name(name: &str) -> bool {
     if name.is_empty() || name.ends_with('~') {
         return true;
     }
-    let lower = name.to_lowercase();
-    if IGNORED_FILE_PREFIXES
+    let name_bytes = name.as_bytes();
+    if IGNORED_FILE_PREFIXES.iter().any(|&prefix| {
+        let pb = prefix.as_bytes();
+        name_bytes.len() >= pb.len() && name_bytes[..pb.len()].eq_ignore_ascii_case(pb)
+    }) {
+        return true;
+    }
+    if IGNORED_FILE_NAMES
         .iter()
-        .any(|&prefix| lower.starts_with(prefix))
+        .any(|&ig| ig.eq_ignore_ascii_case(name))
     {
         return true;
     }
-    if IGNORED_FILE_NAMES.iter().any(|&ig| ig == lower) {
-        return true;
-    }
-    if Path::new(&lower)
+    if Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| IGNORED_EXTENSIONS.iter().any(|&ig| ig == ext))
+        .is_some_and(|ext| IGNORED_EXTENSIONS.iter().any(|&ig| ig.eq_ignore_ascii_case(ext)))
     {
         return true;
     }
@@ -1100,6 +1104,18 @@ pub fn build_item_from_path(
     filter: &LauncherIgnoreFilter,
 ) -> Option<DbItemRow> {
     let meta = fs::symlink_metadata(path).ok()?;
+    build_item_from_path_with_meta(path, &meta, source_root, is_start_menu, resolve_lnk_target, filter)
+}
+
+/// Constructs a `DbItemRow` reusing already-fetched `fs::symlink_metadata` to avoid duplicate stat syscalls.
+fn build_item_from_path_with_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    source_root: u32,
+    is_start_menu: bool,
+    resolve_lnk_target: bool,
+    filter: &LauncherIgnoreFilter,
+) -> Option<DbItemRow> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1381,7 +1397,9 @@ fn crawl_dir_bfs_capped(
                     continue;
                 }
                 if !root.is_start_menu {
-                    if let Some(row) = build_item_from_path(&path, root.id, false, false, filter) {
+                    if let Some(row) =
+                        build_item_from_path_with_meta(&path, &meta, root.id, false, false, filter)
+                    {
                         if seen.insert(row.path_key.clone()) {
                             out.push(row);
                         }
@@ -1401,9 +1419,14 @@ fn crawl_dir_bfs_capped(
                 {
                     continue;
                 }
-                if let Some(row) =
-                    build_item_from_path(&path, root.id, root.is_start_menu, true, filter)
-                {
+                if let Some(row) = build_item_from_path_with_meta(
+                    &path,
+                    &meta,
+                    root.id,
+                    root.is_start_menu,
+                    true,
+                    filter,
+                ) {
                     if seen.insert(row.path_key.clone()) {
                         out.push(row);
                     }

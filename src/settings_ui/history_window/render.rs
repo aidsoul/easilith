@@ -1,16 +1,13 @@
 use super::*;
 
 pub(super) fn ensure_visible_history_thumbs(state: &mut HistoryWindowState) {
+    state.ensure_grid_cache();
     let hist = &mut state.history;
     let lay = &state.layout;
     let vp = lay.viewport;
     let vp_h = (vp.bottom - vp.top).max(1);
-    let (_, cards, total_h) = compute_history_grid(
-        &hist.all_entries,
-        &hist.filtered_indices,
-        lay,
-        state.cfg.enable_image_editor_module,
-    );
+    let cards = &state.grid_cache.cards;
+    let total_h = state.grid_cache.total_h;
     let max_scroll = (total_h - vp_h).max(0);
     let clamped_scroll = hist.scroll_y.clamp(0, max_scroll);
     if clamped_scroll != hist.scroll_y {
@@ -25,7 +22,7 @@ pub(super) fn ensure_visible_history_thumbs(state: &mut HistoryWindowState) {
     let prefetch = lay.scale(200);
     let dy = vp.top - hist.scroll_y;
     let mut requests = Vec::new();
-    for card in &cards {
+    for card in cards {
         let card_top = card.card.top + dy;
         let card_bot = card.card.bottom + dy;
         if card_bot < vp.top - prefetch || card_top > vp.bottom + prefetch {
@@ -447,15 +444,11 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
         return;
     }
 
-    let (_, cards, total_h) = compute_history_grid(
-        &hist.all_entries,
-        &hist.filtered_indices,
-        lay,
-        state.cfg.enable_image_editor_module,
-    );
+    let cards = &state.grid_cache.cards;
+    let total_h = state.grid_cache.total_h;
     let dy = vp.top - hist.scroll_y;
 
-    for c in &cards {
+    for c in cards {
         let card = shift_rect_y(c.card, dy);
         if card.bottom <= vp.top || card.top >= vp.bottom {
             continue;
@@ -760,18 +753,14 @@ pub(super) unsafe fn draw_history_body_text(mem_dc: HDC, state: &HistoryWindowSt
         return;
     }
 
-    let (headers, cards, _) = compute_history_grid(
-        &hist.all_entries,
-        &hist.filtered_indices,
-        lay,
-        state.cfg.enable_image_editor_module,
-    );
+    let headers = &state.grid_cache.headers;
+    let cards = &state.grid_cache.cards;
     let dy = vp.top - hist.scroll_y;
 
     let saved = SaveDC(mem_dc);
     let _ = IntersectClipRect(mem_dc, vp.left, vp.top, vp.right, vp.bottom);
 
-    for hdr in &headers {
+    for hdr in headers {
         let r = RECT {
             left: vp.left + s(2),
             top: hdr.y + dy,
@@ -791,7 +780,7 @@ pub(super) unsafe fn draw_history_body_text(mem_dc: HDC, state: &HistoryWindowSt
         );
     }
 
-    for c in &cards {
+    for c in cards {
         let card = shift_rect_y(c.card, dy);
         if card.bottom <= vp.top || card.top >= vp.bottom {
             continue;

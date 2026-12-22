@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -113,7 +113,7 @@ pub fn enumerate_monitors_fast() -> Vec<MonitorDescriptor> {
 
 struct CachedHwIds {
     signature: Vec<(isize, String)>,
-    entries: HashMap<String, (String, String)>,
+    entries: Arc<HashMap<String, (String, String)>>,
 }
 
 fn hw_id_cache() -> &'static Mutex<Option<CachedHwIds>> {
@@ -146,7 +146,7 @@ pub fn enumerate_monitors_with_ids() -> Vec<MonitorDescriptor> {
             guard
                 .as_ref()
                 .filter(|c| c.signature == signature)
-                .map(|c| c.entries.clone())
+                .map(|c| Arc::clone(&c.entries))
         });
 
     let entries = match cached_map {
@@ -157,10 +157,11 @@ pub fn enumerate_monitors_with_ids() -> Vec<MonitorDescriptor> {
                 let hw = query_monitor_hardware_id(&raw.gdi_wide);
                 fresh.insert(raw.gdi_name.clone(), hw);
             }
+            let fresh = Arc::new(fresh);
             if let Ok(mut guard) = hw_id_cache().lock() {
                 *guard = Some(CachedHwIds {
                     signature,
-                    entries: fresh.clone(),
+                    entries: Arc::clone(&fresh),
                 });
             }
             fresh

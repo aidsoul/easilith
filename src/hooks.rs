@@ -132,6 +132,23 @@ static HOTKEY_TABLE: [AtomicU32; CommandAction::ALL.len()] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// 256-bit presence bitmap of active virtual-key codes in `HOTKEY_TABLE` for O(1) rejection on typing.
+static HOTKEY_VK_MASK: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[inline(always)]
+fn hotkey_vk_mask_contains(vk: u16) -> bool {
+    if vk >= 256 {
+        return true;
+    }
+    let word = (vk >> 6) as usize;
+    let bit = 1u64 << (vk & 63);
+    (HOTKEY_VK_MASK[word].load(Ordering::Acquire) & bit) != 0
+}
 /// Lock-free prefix-hotkey chord state machine (`CHORD_TABLE` holds packed second-step keys).
 static CHORD_ENABLED: AtomicBool = AtomicBool::new(false);
 static CHORD_PREFIX_PACKED: AtomicU32 = AtomicU32::new(0);
@@ -270,6 +287,7 @@ pub fn apply_config_to_hooks(cfg: &AppConfig) {
     }
 
     let native_shot_mask = SCREENSHOT_NATIVE_HOTKEY_MASK.load(Ordering::Acquire);
+    let mut vk_mask = [0u64; 4];
     for action in CommandAction::ALL {
         let handled_natively = action
             .screenshot_bit()
@@ -282,7 +300,16 @@ pub fn apply_config_to_hooks(cfg: &AppConfig) {
         } else {
             0
         };
+        if packed != 0 {
+            let vk = (packed & 0xFFFF) as u16;
+            if vk < 256 {
+                vk_mask[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+            }
+        }
         HOTKEY_TABLE[action.index()].store(packed, Ordering::Relaxed);
+    }
+    for (slot, bits) in HOTKEY_VK_MASK.iter().zip(vk_mask.iter()) {
+        slot.store(*bits, Ordering::Release);
     }
 
     let chord_prefix = if cfg.enable_hotkeys && cfg.enable_hotkey_chords {
@@ -724,13 +751,14 @@ unsafe extern "system" fn low_level_mouse_proc(
 
         if msg == WM_MOUSEMOVE
             && (mouse_info.flags & 0x03) == 0
+            && crate::cursor_guard::edge_smoothing_needs_mouse_hook()
             && !SNAP_DRAG_ACTIVE.load(Ordering::Acquire)
             && CAPTURE_MODE.load(Ordering::Acquire) == CAPTURE_MODE_NONE
             && !alt_tab::is_custom_overlay_active()
             && !alt_tab::is_session_armed()
         {
             if let Some((wx, wy)) =
-                crate::cursor_guard::check_edge_warp(mouse_info.pt.x, mouse_info.pt.y, hook_now_ms())
+                crate::cursor_guard::check_edge_warp(mouse_info.pt.x, mouse_info.pt.y, hook_now_ms)
             {
                 if let Some(tx) = HOOK_EVENT_SENDER.get() {
                     let _ = tx.try_send(HookEvent::WarpCursor { x: wx, y: wy });
@@ -743,9 +771,9 @@ unsafe extern "system" fn low_level_mouse_proc(
             if msg == WM_MOUSEMOVE {
                 SNAP_DRAG_LAST_POS
                     .store(pack_point(mouse_info.pt.x, mouse_info.pt.y), Ordering::Release);
-                SNAP_DRAG_DEADLINE_MS
-                    .store(hook_now_ms() + SNAP_DRAG_IDLE_TIMEOUT_MS, Ordering::Relaxed);
                 if !SNAP_DRAG_DIRTY.swap(true, Ordering::AcqRel) {
+                    SNAP_DRAG_DEADLINE_MS
+                        .store(hook_now_ms() + SNAP_DRAG_IDLE_TIMEOUT_MS, Ordering::Relaxed);
                     let sent = HOOK_EVENT_SENDER
                         .get()
                         .map(|tx| tx.try_send(HookEvent::SnapDragUpdate).is_ok())
@@ -897,6 +925,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                     }
                 }
             }
+        }
+
+        if msg == WM_MOUSEMOVE {
+            crate::secondary_taskbar::on_mouse_hook_event(msg, mouse_info.pt.x, mouse_info.pt.y);
+            return CallNextHookEx(HHOOK::default(), ncode, wparam, lparam);
         }
 
         let transfer_on = ENABLE_MIDDLE_CLICK.load(Ordering::Relaxed);
@@ -1260,16 +1293,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             }
 
-            // Fast pre-filter: check L1 atomic slots by VK before calling GetAsyncKeyState.
+            // Fast O(1) VK bitmap pre-filter before calling GetAsyncKeyState or scanning HOTKEY_TABLE.
             let vk_u32 = vk as u32;
-            let mut hotkey_vk_candidate = false;
-            for action in CommandAction::ALL {
-                let slot = HOTKEY_TABLE[action.index()].load(Ordering::Relaxed);
-                if slot != 0 && (slot & 0xFFFF) == vk_u32 {
-                    hotkey_vk_candidate = true;
-                    break;
-                }
-            }
+            let hotkey_vk_candidate = hotkey_vk_mask_contains(vk);
             let chord_prefix_packed = if CHORD_ENABLED.load(Ordering::Acquire) {
                 CHORD_PREFIX_PACKED.load(Ordering::Relaxed)
             } else {

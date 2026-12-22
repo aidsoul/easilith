@@ -70,77 +70,125 @@ impl Canvas {
             let ihy = (hy - bw).max(0.0);
             let ir = (r - bw).max(0.0);
 
-            let inset_x = r.max(bw);
-            let fast_x0 = (rect.left as f32 + inset_x).ceil() as i32;
-            let fast_x1 = (rect.right as f32 - inset_x).floor() as i32;
-            let fast_y0 = (rect.top as f32 + bw + 1.0).ceil() as i32;
-            let fast_y1 = (rect.bottom as f32 - bw - 1.0).floor() as i32;
+            let corner_inset = r.max(bw + 1.0);
+            let edge_inset = bw + 1.0;
+            let corner_x0 = (rect.left as f32 + corner_inset).ceil() as i32;
+            let corner_x1 = (rect.right as f32 - corner_inset).floor() as i32;
+            let mid_x0 = (rect.left as f32 + edge_inset).ceil() as i32;
+            let mid_x1 = (rect.right as f32 - edge_inset).floor() as i32;
+            let fast_y0 = (rect.top as f32 + edge_inset).ceil() as i32;
+            let fast_y1 = (rect.bottom as f32 - edge_inset).floor() as i32;
+            let corner_y0 = (rect.top as f32 + corner_inset).ceil() as i32;
+            let corner_y1 = (rect.bottom as f32 - corner_inset).floor() as i32;
 
             for y in y0..y1 {
                 let py = (y as f32 + 0.5) - cy;
                 let row_off = (y as usize) * stride;
-                let in_fast_y = y >= fast_y0 && y < fast_y1;
+                let (raw_fx0, raw_fx1) = if y >= corner_y0 && y < corner_y1 {
+                    (mid_x0, mid_x1)
+                } else if y >= fast_y0 && y < fast_y1 {
+                    (corner_x0, corner_x1)
+                } else {
+                    (x1, x1)
+                };
+                let (fx0, fx1) = if raw_fx0 < raw_fx1 {
+                    let a = raw_fx0.clamp(x0, x1);
+                    let b = raw_fx1.clamp(a, x1);
+                    (a, b)
+                } else {
+                    (x1, x1)
+                };
 
-                for x in x0..x1 {
-                    if in_fast_y && x >= fast_x0 && x < fast_x1 {
-                        self.pixels[row_off + x as usize] = fill_packed;
-                        continue;
-                    }
+                let shade_px = |pixels: &mut [u32], x: i32| {
                     let px = (x as f32 + 0.5) - cx;
                     let d_out = sd_rounded_box(px, py, hx, hy, r);
                     let outer_cov = (0.5 - d_out).clamp(0.0, 1.0);
                     if outer_cov <= 0.0 {
-                        continue;
+                        return;
                     }
                     let d_in = sd_rounded_box(px, py, ihx, ihy, ir);
                     let inner_cov = (0.5 - d_in).clamp(0.0, 1.0);
 
                     let idx = row_off + x as usize;
                     if inner_cov >= 1.0 {
-                        self.pixels[idx] = fill_packed;
+                        pixels[idx] = fill_packed;
                     } else if outer_cov >= 1.0 && inner_cov <= 0.0 {
-                        self.pixels[idx] = border_packed;
+                        pixels[idx] = border_packed;
                     } else {
                         let mut dst = if outer_cov >= 1.0 {
                             border_packed
                         } else {
-                            blend_bgra(self.pixels[idx], border_rgb, outer_cov)
+                            blend_bgra(pixels[idx], border_rgb, outer_cov)
                         };
                         if inner_cov > 0.0 {
                             dst = blend_bgra(dst, fill_rgb, inner_cov);
                         }
-                        self.pixels[idx] = dst;
+                        pixels[idx] = dst;
                     }
+                };
+
+                for x in x0..fx0 {
+                    shade_px(&mut self.pixels, x);
+                }
+                if fx0 < fx1 {
+                    self.pixels[row_off + fx0 as usize..row_off + fx1 as usize].fill(fill_packed);
+                }
+                for x in fx1..x1 {
+                    shade_px(&mut self.pixels, x);
                 }
             }
         } else {
-            let fast_x0 = (rect.left as f32 + r).ceil() as i32;
-            let fast_x1 = (rect.right as f32 - r).floor() as i32;
+            let corner_inset = r.max(1.0);
+            let corner_x0 = (rect.left as f32 + corner_inset).ceil() as i32;
+            let corner_x1 = (rect.right as f32 - corner_inset).floor() as i32;
+            let mid_x0 = (rect.left as f32 + 1.0).ceil() as i32;
+            let mid_x1 = (rect.right as f32 - 1.0).floor() as i32;
             let fast_y0 = (rect.top as f32 + 1.0).ceil() as i32;
             let fast_y1 = (rect.bottom as f32 - 1.0).floor() as i32;
+            let corner_y0 = (rect.top as f32 + corner_inset).ceil() as i32;
+            let corner_y1 = (rect.bottom as f32 - corner_inset).floor() as i32;
 
             for y in y0..y1 {
                 let py = (y as f32 + 0.5) - cy;
                 let row_off = (y as usize) * stride;
-                let in_fast_y = y >= fast_y0 && y < fast_y1;
+                let (raw_fx0, raw_fx1) = if y >= corner_y0 && y < corner_y1 {
+                    (mid_x0, mid_x1)
+                } else if y >= fast_y0 && y < fast_y1 {
+                    (corner_x0, corner_x1)
+                } else {
+                    (x1, x1)
+                };
+                let (fx0, fx1) = if raw_fx0 < raw_fx1 {
+                    let a = raw_fx0.clamp(x0, x1);
+                    let b = raw_fx1.clamp(a, x1);
+                    (a, b)
+                } else {
+                    (x1, x1)
+                };
 
-                for x in x0..x1 {
-                    if in_fast_y && x >= fast_x0 && x < fast_x1 {
-                        self.pixels[row_off + x as usize] = fill_packed;
-                        continue;
-                    }
+                let shade_px = |pixels: &mut [u32], x: i32| {
                     let px = (x as f32 + 0.5) - cx;
                     let d_out = sd_rounded_box(px, py, hx, hy, r);
                     let cov = (0.5 - d_out).clamp(0.0, 1.0);
                     if cov <= 0.0 {
-                        continue;
+                        return;
                     }
                     let idx = row_off + x as usize;
-                    self.pixels[idx] = if cov >= 1.0 {
+                    pixels[idx] = if cov >= 1.0 {
                         fill_packed
                     } else {
-                        blend_bgra(self.pixels[idx], fill_rgb, cov)
+                        blend_bgra(pixels[idx], fill_rgb, cov)
                     };
+                };
+
+                for x in x0..fx0 {
+                    shade_px(&mut self.pixels, x);
+                }
+                if fx0 < fx1 {
+                    self.pixels[row_off + fx0 as usize..row_off + fx1 as usize].fill(fill_packed);
+                }
+                for x in fx1..x1 {
+                    shade_px(&mut self.pixels, x);
                 }
             }
         }
@@ -418,27 +466,29 @@ impl Canvas {
         if opacity <= 0.0 || w <= 0 || h <= 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
+        let sy0 = (-dst_y).max(0).min(h);
+        let sy1 = (self.height - dst_y).max(sy0).min(h);
+        let sx0 = (-dst_x).max(0).min(w);
+        let sx1 = (self.width - dst_x).max(sx0).min(w);
+        if sy0 >= sy1 || sx0 >= sx1 {
+            return;
+        }
         let full_opacity = opacity >= 0.999;
         let stride = self.width as usize;
-        for sy in 0..h {
-            let dy = dst_y + sy;
-            if dy < 0 || dy >= self.height {
-                continue;
-            }
-            let dst_row = (dy as usize) * stride;
-            let src_row = (sy as usize) * (w as usize) * 4;
-            for sx in 0..w {
-                let dx = dst_x + sx;
-                if dx < 0 || dx >= self.width {
-                    continue;
-                }
+        let src_w = w as usize;
+        for sy in sy0..sy1 {
+            let dy = (dst_y + sy) as usize;
+            let dst_row = dy * stride;
+            let src_row = (sy as usize) * src_w * 4;
+            for sx in sx0..sx1 {
+                let dx = (dst_x + sx) as usize;
                 let si = src_row + (sx as usize) * 4;
                 let a = rgba[si + 3];
                 if a == 0 {
                     continue;
                 }
                 let rgb = (rgba[si], rgba[si + 1], rgba[si + 2]);
-                let di = dst_row + dx as usize;
+                let di = dst_row + dx;
                 if full_opacity && a == 255 {
                     self.pixels[di] = pack_bgra(rgb.0, rgb.1, rgb.2);
                 } else {

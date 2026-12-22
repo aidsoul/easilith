@@ -645,6 +645,10 @@ pub(super) fn apply_rounded_window_mask(
     border_w: f32,
     border_col: COLORREF,
 ) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let w_usize = w as usize;
     let half_w = w as f32 * 0.5;
     let half_h = h as f32 * 0.5;
     let r = radius.min(half_w).min(half_h).max(1.0);
@@ -656,37 +660,90 @@ pub(super) fn apply_rounded_window_mask(
     let bg = ((border_col.0 >> 8) & 0xFF) as f32;
     let bb = ((border_col.0 >> 16) & 0xFF) as f32;
 
+    let blend_edge_px = |px_slot: &mut u32, d: f32| {
+        if d <= inner_solid_thresh {
+            *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
+        } else if d >= 0.5 {
+            *px_slot = 0;
+        } else {
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            let border_t = (d + border_w + 0.5).clamp(0.0, 1.0);
+            let raw = *px_slot;
+            let src_r = ((raw >> 16) & 0xFF) as f32;
+            let src_g = ((raw >> 8) & 0xFF) as f32;
+            let src_b = (raw & 0xFF) as f32;
+
+            let inv_bt = 1.0 - border_t;
+            let r_out = (src_r * inv_bt + br * border_t) * cov;
+            let g_out = (src_g * inv_bt + bg * border_t) * cov;
+            let b_out = (src_b * inv_bt + bb * border_t) * cov;
+            let a_u8 = (cov * 255.0 + 0.5) as u32;
+            let r_u8 = (r_out + 0.5).clamp(0.0, 255.0) as u32;
+            let g_u8 = (g_out + 0.5).clamp(0.0, 255.0) as u32;
+            let b_u8 = (b_out + 0.5).clamp(0.0, 255.0) as u32;
+
+            *px_slot = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
+        }
+    };
+
+    let solid_edge_x = ((border_w + 1.0).ceil() as usize).min(w_usize / 2);
+    let corner_span_x = ((r + border_w + 1.0).ceil() as usize).min(w_usize / 2);
+
     for y in 0..h {
         let py = (y as f32 + 0.5 - half_h).abs() - inner_y;
-        let row = &mut pixels[(y as usize) * (w as usize)..((y + 1) as usize) * (w as usize)];
-        for (x, px_slot) in row.iter_mut().enumerate() {
-            let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
-            let d = (px.max(0.0).hypot(py.max(0.0)) + px.max(py).min(0.0)) - r;
+        let row = &mut pixels[(y as usize) * w_usize..((y + 1) as usize) * w_usize];
 
-            if d <= inner_solid_thresh {
-                // Fast path: opaque interior (also restores alpha byte cleared by GDI DrawTextW).
-                *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
-            } else if d >= 0.5 {
-                // Outside rounded corners: fully transparent and click-through.
-                *px_slot = 0;
+        if py <= 0.0 {
+            // Straight vertical sides: py <= 0, so d = px - r (zero hypotf calls).
+            let mid_start = solid_edge_x;
+            let mid_end = w_usize.saturating_sub(solid_edge_x).max(mid_start);
+
+            for (x, px_slot) in row[..mid_start].iter_mut().enumerate() {
+                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
+                let d = px.max(py) - r;
+                blend_edge_px(px_slot, d);
+            }
+            if py - r <= inner_solid_thresh {
+                for px_slot in &mut row[mid_start..mid_end] {
+                    *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
+                }
             } else {
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                let border_t = (d + border_w + 0.5).clamp(0.0, 1.0);
-                let raw = *px_slot;
-                let src_r = ((raw >> 16) & 0xFF) as f32;
-                let src_g = ((raw >> 8) & 0xFF) as f32;
-                let src_b = (raw & 0xFF) as f32;
+                let d = py - r;
+                for px_slot in &mut row[mid_start..mid_end] {
+                    blend_edge_px(px_slot, d);
+                }
+            }
+            for (offset, px_slot) in row[mid_end..].iter_mut().enumerate() {
+                let x = mid_end + offset;
+                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
+                let d = px.max(py) - r;
+                blend_edge_px(px_slot, d);
+            }
+        } else {
+            // Top / bottom corner bands: only the left/right corner squares need hypotf.
+            let mid_start = corner_span_x;
+            let mid_end = w_usize.saturating_sub(corner_span_x).max(mid_start);
 
-                let inv_bt = 1.0 - border_t;
-                let r_out = (src_r * inv_bt + br * border_t) * cov;
-                let g_out = (src_g * inv_bt + bg * border_t) * cov;
-                let b_out = (src_b * inv_bt + bb * border_t) * cov;
-                let a_u8 = (cov * 255.0 + 0.5) as u32;
-                let r_u8 = (r_out + 0.5).clamp(0.0, 255.0) as u32;
-                let g_u8 = (g_out + 0.5).clamp(0.0, 255.0) as u32;
-                let b_u8 = (b_out + 0.5).clamp(0.0, 255.0) as u32;
-
-                *px_slot = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
+            for (x, px_slot) in row[..mid_start].iter_mut().enumerate() {
+                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
+                let d = (px.max(0.0).hypot(py) + px.max(py).min(0.0)) - r;
+                blend_edge_px(px_slot, d);
+            }
+            let mid_d = py - r;
+            if mid_d <= inner_solid_thresh {
+                for px_slot in &mut row[mid_start..mid_end] {
+                    *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
+                }
+            } else {
+                for px_slot in &mut row[mid_start..mid_end] {
+                    blend_edge_px(px_slot, mid_d);
+                }
+            }
+            for (offset, px_slot) in row[mid_end..].iter_mut().enumerate() {
+                let x = mid_end + offset;
+                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
+                let d = (px.max(0.0).hypot(py) + px.max(py).min(0.0)) - r;
+                blend_edge_px(px_slot, d);
             }
         }
     }

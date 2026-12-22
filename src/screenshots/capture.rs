@@ -3,7 +3,7 @@ use crate::monitors::{get_monitor_for_window, get_window_dpi, MonitorDescriptor}
 use std::mem::size_of;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
+    mpsc, Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
 use windows::core::{factory, IInspectable, Interface};
@@ -555,6 +555,7 @@ fn capture_window_wgc_isolated(hwnd: HWND) -> Option<CapturedFrame> {
         let session: GraphicsCaptureSession = match frame_pool.CreateCaptureSession(&item) {
             Ok(s) => s,
             Err(err) => {
+                let _ = frame_pool.Close();
                 crate::diag_log::log_warn(
                     "screenshots",
                     format!("WGC CreateCaptureSession failed: {}", err),
@@ -581,7 +582,14 @@ fn capture_window_wgc_isolated(hwnd: HWND) -> Option<CapturedFrame> {
                 Ok(())
             },
         );
-        let token = frame_pool.FrameArrived(&handler).ok()?;
+        let token = match frame_pool.FrameArrived(&handler) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return None;
+            }
+        };
 
         let dpi = get_window_dpi(hwnd) as i32;
         let mut win_rect = RECT::default();
@@ -784,6 +792,7 @@ unsafe fn copy_d3d11_texture_to_ram(
     } else if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
         match (width as usize).checked_mul(8) {
             Some(src_row_bytes) if src_pitch >= src_row_bytes => {
+                let lut = f16_scrgb_to_srgb_lut();
                 let mut bgra = vec![0u8; total_bytes];
                 let src_base = mapped.pData as *const u8;
                 for row in 0..(height as usize) {
@@ -791,12 +800,12 @@ unsafe fn copy_d3d11_texture_to_ram(
                         std::slice::from_raw_parts(src_base.add(row * src_pitch), src_row_bytes);
                     let dst_slice = &mut bgra[row * dst_stride..(row + 1) * dst_stride];
                     for (s, d) in src_slice.chunks_exact(8).zip(dst_slice.chunks_exact_mut(4)) {
-                        let r = f16_to_f32(u16::from_le_bytes([s[0], s[1]]));
-                        let g = f16_to_f32(u16::from_le_bytes([s[2], s[3]]));
-                        let b = f16_to_f32(u16::from_le_bytes([s[4], s[5]]));
-                        d[0] = linear_scrgb_to_srgb_u8(b);
-                        d[1] = linear_scrgb_to_srgb_u8(g);
-                        d[2] = linear_scrgb_to_srgb_u8(r);
+                        let r_bits = u16::from_le_bytes([s[0], s[1]]);
+                        let g_bits = u16::from_le_bytes([s[2], s[3]]);
+                        let b_bits = u16::from_le_bytes([s[4], s[5]]);
+                        d[0] = f16_scrgb_bits_to_srgb_u8(lut, b_bits);
+                        d[1] = f16_scrgb_bits_to_srgb_u8(lut, g_bits);
+                        d[2] = f16_scrgb_bits_to_srgb_u8(lut, r_bits);
                         d[3] = 255;
                     }
                 }
@@ -869,6 +878,28 @@ fn linear_scrgb_to_srgb_u8(v: f32) -> u8 {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     };
     (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Lazily initialized 32 KB LUT mapping every positive IEEE-754 half-float bit pattern
+/// (`0x0000..0x8000`) directly to its tone-mapped sRGB `u8` value.
+fn f16_scrgb_to_srgb_lut() -> &'static [u8; 32768] {
+    static LUT: OnceLock<Box<[u8; 32768]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u8; 32768].into_boxed_slice();
+        for bits in 0u16..0x8000 {
+            table[bits as usize] = linear_scrgb_to_srgb_u8(f16_to_f32(bits));
+        }
+        table.try_into().expect("f16 sRGB LUT length is 32768")
+    })
+}
+
+#[inline(always)]
+fn f16_scrgb_bits_to_srgb_u8(lut: &[u8; 32768], bits: u16) -> u8 {
+    if (bits & 0x8000) != 0 {
+        0
+    } else {
+        lut[bits as usize]
+    }
 }
 
 /// Rotates an unrotated DXGI Desktop Duplication texture into upright desktop coordinates

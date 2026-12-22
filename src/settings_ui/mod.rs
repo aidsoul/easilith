@@ -9,7 +9,8 @@ mod virtual_list;
 use crate::config::{AppConfig, MAX_LAUNCHER_FOLDERS, MAX_LAUNCHER_PATTERN_LEN};
 use crate::hotkeys::{CommandAction, HotkeyBinding, TitlebarTrigger};
 use crate::ipc::{
-    ActiveModulesSnapshot, IpcClient, IpcRequest, IpcResponse, SecuredMutexGuard, WM_APP_IPC_EVENT,
+    ActiveModulesSnapshot, IpcClient, IpcRequest, IpcResponse, SecuredMutexGuard, UpdatePhase,
+    WM_APP_IPC_EVENT,
 };
 use crate::shortcuts::{
     create_or_update_shortcut, query_shortcut_status, remove_shortcut, sync_start_menu_shortcuts,
@@ -19,8 +20,8 @@ use crate::icon::AppIconKind;
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, clear_window_app_user_model_id, dialog::confirm_destructive,
     draw_tooltip_overlay, load_app_hicon, load_shared_app_hicon, set_window_app_user_model_id,
-    set_window_app_user_model_relaunch, to_wide, unpack_lparam_coords, Canvas, COL_BG,
-    COL_BTN_BORDER_HOVER, COL_CARD_BORDER, COL_DIVIDER,
+    set_window_app_user_model_relaunch, to_wide, toast::WM_APP_OPEN_SYSTEM_TAB,
+    unpack_lparam_coords, Canvas, COL_BG, COL_BTN_BORDER_HOVER, COL_CARD_BORDER, COL_DIVIDER,
 };
 use crate::window_memory::clear_saved_history_and_count;
 use history_window::read_clipboard_text;
@@ -72,7 +73,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA,
     HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
     SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
@@ -110,10 +112,11 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 static SETTINGS_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// Entry point for the ephemeral Settings UI child process (`Easilith.exe --settings`).
+/// Entry point for the ephemeral Settings UI child process (`Easilith.exe --settings [--system]`).
 /// Runs a single unified two-column Win32 Settings window (single `HWND` + single render context)
 /// and exits completely on close so Windows reclaims 100% of its memory.
-pub fn run_settings_process() -> windows::core::Result<()> {
+/// Optionally jumps straight to the `Система` section when `open_system` is true.
+pub fn run_settings_process_with_options(open_system: bool) -> windows::core::Result<()> {
     let Some(_instance_guard) = SecuredMutexGuard::acquire("Local\\EasilithSettingsInstanceMutex")
     else {
         // Another `--settings` instance is already open: restore and focus it.
@@ -122,6 +125,9 @@ pub fn run_settings_process() -> windows::core::Result<()> {
                 if !existing.0.is_null() && IsWindow(existing).as_bool() {
                     let _ = ShowWindow(existing, SW_RESTORE);
                     let _ = SetForegroundWindow(existing);
+                    if open_system {
+                        let _ = PostMessageW(existing, WM_APP_OPEN_SYSTEM_TAB, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
         }
@@ -271,6 +277,7 @@ pub fn run_settings_process() -> windows::core::Result<()> {
         if let Some(client) = ipc_client.as_ref() {
             client.set_notify_hwnd(hwnd);
             let _ = client.send(IpcRequest::GetRuntimeState);
+            let _ = client.send(IpcRequest::GetUpdateStatus);
         }
 
         let core = Rc::new(RefCell::new(SharedSettingsCore::new(
@@ -280,7 +287,10 @@ pub fn run_settings_process() -> windows::core::Result<()> {
         core.borrow_mut().main_hwnd = hwnd;
 
         // Transfer sole ownership of `core` into `SettingsDialogState` so WM_DESTROY drops it immediately.
-        let state = Box::new(SettingsDialogState::new(win_dpi, core, owned_icons));
+        let mut state = Box::new(SettingsDialogState::new(win_dpi, core, owned_icons));
+        if open_system {
+            state.enter_system();
+        }
         sync_modules_refresh_timer(hwnd, &state);
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -1596,6 +1606,7 @@ unsafe extern "system" fn settings_wnd_proc(
             if !state_ptr.is_null() {
                 let mut should_close = false;
                 let mut should_focus = false;
+                let mut should_open_system = false;
                 let mut needs_repaint = false;
                 let mut lists_need_sync = false;
                 let core_clone = {
@@ -1632,6 +1643,16 @@ unsafe extern "system" fn settings_wnd_proc(
                                     }
                                     if core.pending_applies.is_empty() && core.applied_cfg != config
                                     {
+                                        core.draft_cfg.last_update_check_unix = core
+                                            .draft_cfg
+                                            .last_update_check_unix
+                                            .max(config.last_update_check_unix);
+                                        if core.applied_cfg.skipped_update_version
+                                            != config.skipped_update_version
+                                        {
+                                            core.draft_cfg.skipped_update_version =
+                                                config.skipped_update_version.clone();
+                                        }
                                         core.applied_cfg = config;
                                         needs_repaint = true;
                                     }
@@ -1752,6 +1773,18 @@ unsafe extern "system" fn settings_wnd_proc(
                                         core.set_status(StatusKind::Notice, "Профили обновлены.");
                                     }
                                 }
+                                IpcResponse::UpdateStatus(status) => {
+                                    if core.update_status != status {
+                                        core.update_status = status;
+                                        needs_repaint = true;
+                                    }
+                                }
+                                IpcResponse::FocusSystemTab => {
+                                    let _ = KillTimer(hwnd, TOOLTIP_TIMER_ID);
+                                    should_focus = true;
+                                    should_open_system = true;
+                                    needs_repaint = true;
+                                }
                                 IpcResponse::DaemonExiting => {
                                     should_close = true;
                                 }
@@ -1789,6 +1822,9 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
 
                     if !should_close {
+                        if should_open_system {
+                            state.enter_system();
+                        }
                         if lists_need_sync {
                             if let ActivePage::Module { view, .. } = &mut state.active_page {
                                 let core = state.core.borrow();
@@ -1816,6 +1852,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 if needs_repaint {
                     invalidate_all_windows(&core_clone);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SYSTEM_TAB => {
+            if !state_ptr.is_null() {
+                let core_clone = {
+                    let state = &mut *state_ptr;
+                    let _ = KillTimer(hwnd, TOOLTIP_TIMER_ID);
+                    state.enter_system();
+                    sync_modules_refresh_timer(hwnd, state);
+                    Rc::clone(&state.core)
+                };
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                invalidate_all_windows(&core_clone);
             }
             LRESULT(0)
         }
@@ -2035,6 +2086,109 @@ unsafe fn dispatch_shell_click(
             core.cancel_capture();
             core.draft_cfg.run_at_startup = !core.draft_cfg.run_at_startup;
             core.apply_config_immediately("Обновление автозапуска...", None);
+        }
+        ShellHitTarget::ToggleAutoUpdates => {
+            let mut core = core_clone.borrow_mut();
+            core.cancel_capture();
+            core.draft_cfg.auto_check_updates = !core.draft_cfg.auto_check_updates;
+            core.apply_config_immediately("Сохранение параметров обновлений...", None);
+        }
+        ShellHitTarget::CheckUpdates => {
+            let mut core = core_clone.borrow_mut();
+            core.cancel_capture();
+            if matches!(
+                core.update_status.phase,
+                UpdatePhase::Checking
+                    | UpdatePhase::Downloading
+                    | UpdatePhase::Verifying
+                    | UpdatePhase::ReadyToApply
+            ) {
+                return;
+            }
+            let sent = core
+                .ipc_client
+                .as_ref()
+                .is_some_and(|c| c.is_connected() && c.send(IpcRequest::CheckForUpdates));
+            if sent {
+                core.update_status.phase = UpdatePhase::Checking;
+                core.update_status.error.clear();
+            } else {
+                core.set_status(
+                    StatusKind::Notice,
+                    "Для проверки обновлений запустите фоновый процесс Easilith.",
+                );
+            }
+        }
+        ShellHitTarget::InstallUpdate => {
+            let mut core = core_clone.borrow_mut();
+            core.cancel_capture();
+            if core.update_status.phase != UpdatePhase::Available {
+                return;
+            }
+            let sent = core
+                .ipc_client
+                .as_ref()
+                .is_some_and(|c| c.is_connected() && c.send(IpcRequest::InstallUpdate));
+            if sent {
+                core.update_status.phase = UpdatePhase::Downloading;
+                core.update_status.downloaded_bytes = 0;
+                core.update_status.error.clear();
+            } else {
+                core.set_status(
+                    StatusKind::Notice,
+                    "Для установки обновления запустите фоновый процесс Easilith.",
+                );
+            }
+        }
+        ShellHitTarget::SkipUpdate => {
+            let mut core = core_clone.borrow_mut();
+            core.cancel_capture();
+            let ver = core
+                .update_status
+                .available_version
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            if ver.is_empty() {
+                return;
+            }
+            core.draft_cfg.skipped_update_version = ver.clone();
+            core.update_status.phase = UpdatePhase::UpToDate;
+            core.update_status.available_version.clear();
+            core.update_status.error.clear();
+            let sent = core
+                .ipc_client
+                .as_ref()
+                .is_some_and(|c| c.is_connected() && c.send(IpcRequest::SkipUpdateVersion(ver)));
+            if sent {
+                core.set_status(StatusKind::Notice, "Версия пропущена.");
+            } else {
+                core.apply_config_immediately(
+                    "Пропуск версии...",
+                    Some("Версия пропущена.".into()),
+                );
+            }
+        }
+        ShellHitTarget::OpenReleaseNotes => {
+            let raw_url = {
+                let mut core = core_clone.borrow_mut();
+                core.cancel_capture();
+                core.update_status.release_url.clone()
+            };
+            let url = if crate::updater::parse_allowed_https_url(&raw_url).is_ok() {
+                raw_url
+            } else {
+                crate::updater::GITHUB_RELEASES_URL.to_string()
+            };
+            if !open_external_uri(&url) {
+                let copied = copy_text_to_clipboard(hwnd, &url);
+                let mut core = core_clone.borrow_mut();
+                if copied {
+                    core.set_status(StatusKind::Notice, "Ссылка на релиз скопирована.");
+                } else {
+                    core.set_status(StatusKind::Error, "Не удалось открыть страницу релиза.");
+                }
+            }
         }
         ShellHitTarget::ToggleAutoShortcuts => {
             let enabled = {
@@ -3015,7 +3169,7 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
     }
 
     // 1c. Opaque fixed left sidebar (never scrolled)
-    draw_sidebar_shapes(&mut canvas, state, border_w);
+    draw_sidebar_shapes(&mut canvas, state, &core, border_w);
 
     // 1d. Slim right-edge scrollbar thumb when active page overflows the viewport
     let content_h = state.active_content_height(&core);
@@ -3108,7 +3262,7 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
     }
 
     // 2c. Left sidebar text
-    draw_sidebar_text(mem_dc, state);
+    draw_sidebar_text(mem_dc, state, &core);
 
     // Pass 3: Open dropdown flyout OR contextual hover tooltip
     if let ActivePage::Module { view, .. } = &state.active_page {

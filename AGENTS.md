@@ -57,3 +57,10 @@ When adding or modifying a module, follow the dedicated skill at `.agents/skills
   - Protect Named Pipes, Mutexes, and Shared Memory with Protected DACL + High-Integrity SDDL (`src/ipc.rs`).
   - Validate user-chosen file/folder paths against symlinks/reparse points and TOCTOU races (`src/screenshots/io.rs`, `src/config.rs`).
   - Keep SQLite (`src/storage.rs`) strictly bounded with row quotas/TTL, zero PII, zero image BLOBs, and zero raw telemetry ticks.
+
+---
+
+## 5. Release & Versioning
+- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump both `Cargo.toml` (`version = "X.Y.Z"`) and `build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`) together.
+- Follow `.agents/skills/easilith-release-version/SKILL.md` for SemVer bumps and release checklist verification.
+

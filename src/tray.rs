@@ -3,13 +3,13 @@ use crate::hooks::{
     HookEvent, WM_APP_DAEMON_QUIT, WM_APP_IMAGE_EDITOR_OPEN, WM_APP_OPEN_TRAY_MENU,
 };
 use crate::hotkeys::CommandAction;
-use crate::icon::{render_rgba, render_rgba_for, AppIconKind};
+use crate::icon::{render_rgba, render_rgba_for, render_rgba_with_badge, AppIconKind};
 use crate::ipc::{self, IpcResponse, IpcServer};
 use crate::ui_common::{
-    apply_dark_dwm_frame_colors, create_ui_font, draw_chevron_right, draw_icon_history,
-    draw_icon_pin, draw_text_line, load_app_hicon, pt_in_rect, ui_font_face, unpack_lparam_coords,
-    Canvas, COL_BTN_PRESS, COL_DIVIDER, COL_MENU_BG,
-    COL_MENU_BORDER, COL_ROW_HOVER, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    apply_dark_dwm_frame_colors, color, create_ui_font, draw_chevron_right, draw_icon_history,
+    draw_icon_pin, draw_icon_update, draw_text_line, load_app_hicon, pt_in_rect, ui_font_face,
+    unpack_lparam_coords, Canvas, COL_BTN_PRESS, COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER,
+    COL_ROW_HOVER, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
 };
 use crate::window_ops::{find_topmost_valid_window, is_valid_target_window, HiddenWindowInfo};
 use crossbeam_channel::{Sender, TrySendError};
@@ -54,6 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_OPEN_SETTINGS: u32 = 0x8007;
 /// Posted from the tray popup to launch or focus `--history`.
 pub const WM_APP_OPEN_HISTORY: u32 = 0x8008;
+/// Posted from the tray popup's update item to launch or focus `--settings --system`.
+pub const WM_APP_OPEN_UPDATES: u32 = 0x8027;
 
 static TRAY_MENU_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TRAY_SUBMENU_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -90,6 +92,8 @@ pub fn is_shell_taskbar_ready() -> bool {
 pub struct TrayController {
     _tray_icon: TrayIcon,
     owned_icons: Vec<HICON>,
+    badge_active: bool,
+    last_tooltip_version: Option<String>,
 }
 
 impl Drop for TrayController {
@@ -183,7 +187,36 @@ impl TrayController {
         Ok(Self {
             _tray_icon: tray_icon,
             owned_icons,
+            badge_active: false,
+            last_tooltip_version: None,
         })
+    }
+
+    pub fn set_update_available(&mut self, available_version: Option<&str>) {
+        let clean_ver = available_version
+            .map(|v| v.trim().trim_start_matches(['v', 'V']))
+            .filter(|v| !v.is_empty());
+        let next_ver = clean_ver.map(str::to_string);
+        if next_ver != self.last_tooltip_version {
+            let tooltip = match clean_ver {
+                Some(ver) => format!(
+                    "Easilith — Доступно обновление v{}! (ЛКМ: настройки, ПКМ: меню)",
+                    ver
+                ),
+                None => "Easilith — ЛКМ: настройки, ПКМ: меню".to_string(),
+            };
+            let _ = self._tray_icon.set_tooltip(Some(tooltip));
+            self.last_tooltip_version = next_ver;
+        }
+        let show_badge = clean_ver.is_some();
+        if show_badge != self.badge_active {
+            let rgba = render_rgba_with_badge(32, show_badge);
+            if let Ok(icon) = Icon::from_rgba(rgba, 32, 32) {
+                if self._tray_icon.set_icon(Some(icon)).is_ok() {
+                    self.badge_active = show_badge;
+                }
+            }
+        }
     }
 }
 
@@ -197,6 +230,27 @@ pub fn open_or_spawn_settings(ipc_server: &IpcServer) {
     if let Ok(exe_path) = std::env::current_exe() {
         let mut cmd = Command::new(exe_path);
         cmd.arg("--settings");
+        if crate::diag_log::is_file_logging_enabled() {
+            cmd.arg("--log");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(child) = cmd.spawn() {
+            crate::ipc::allow_foreground_for_pid(child.id());
+        }
+    }
+}
+
+/// Focuses an already-connected `--settings` window straight on the `Система` tab,
+/// or spawns `Easilith.exe --settings --system`.
+pub fn open_or_spawn_updates(ipc_server: &IpcServer) {
+    if ipc_server.is_client_connected() && ipc_server.send(IpcResponse::FocusSystemTab) {
+        return;
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        let mut cmd = Command::new(exe_path);
+        cmd.args(["--settings", "--system"]);
         if crate::diag_log::is_file_logging_enabled() {
             cmd.arg("--log");
         }
@@ -266,6 +320,7 @@ unsafe extern "system" fn apply_icon_to_thread_window(hwnd: HWND, lparam: LPARAM
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrayMenuItemKind {
+    UpdateAvailable,
     Settings,
     ScreenshotHistory,
     ImageEditor,
@@ -293,7 +348,13 @@ struct TrayMenuLayout {
 }
 
 impl TrayMenuLayout {
-    fn new(dpi: i32, has_hidden: bool, has_image_editor: bool, has_pins: bool) -> Self {
+    fn new(
+        dpi: i32,
+        has_update: bool,
+        has_hidden: bool,
+        has_image_editor: bool,
+        has_pins: bool,
+    ) -> Self {
         let s = |px: i32| -> i32 { (px * dpi) / 96 };
         let rect = |x: i32, y: i32, w: i32, h: i32| RECT {
             left: s(x),
@@ -303,9 +364,16 @@ impl TrayMenuLayout {
         };
 
         let mut items = Vec::with_capacity(
-            5 + usize::from(has_hidden) + usize::from(has_image_editor) + usize::from(has_pins),
+            5 + usize::from(has_update)
+                + usize::from(has_hidden)
+                + usize::from(has_image_editor)
+                + usize::from(has_pins),
         );
         let mut y = 42;
+        if has_update {
+            items.push((TrayMenuItemKind::UpdateAvailable, rect(5, y, 226, 30)));
+            y += 32;
+        }
         items.push((TrayMenuItemKind::Settings, rect(5, y, 226, 30)));
         y += 32;
         items.push((TrayMenuItemKind::ScreenshotHistory, rect(5, y, 226, 30)));
@@ -429,6 +497,7 @@ impl TraySubmenuLayout {
 
 struct TrayMenuState {
     daemon_hwnd: HWND,
+    available_update_version: Option<String>,
     free_cursor_module_enabled: bool,
     free_cursor_active: Arc<AtomicBool>,
     borderless_active: bool,
@@ -507,6 +576,7 @@ pub fn open_tray_menu(
     hidden_window_count: &Arc<AtomicUsize>,
     hidden_windows: &Arc<RwLock<Vec<HiddenWindowInfo>>>,
     event_tx: &Sender<HookEvent>,
+    available_update_version: Option<&str>,
 ) {
     // SAFETY: Creates a borderless topmost Win32 popup window on the daemon main UI thread.
     unsafe {
@@ -614,8 +684,13 @@ pub fn open_tray_menu(
             .len()
             .max(hidden_window_count.load(Ordering::Relaxed));
         let (pin_total, pin_click_through) = crate::screenshots::query_pins_status();
+        let clean_update_ver = available_update_version
+            .map(|v| v.trim().trim_start_matches(['v', 'V']))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         let layout = TrayMenuLayout::new(
             target_dpi,
+            clean_update_ver.is_some(),
             hidden_count > 0,
             image_editor_module_enabled,
             pin_total > 0,
@@ -676,6 +751,7 @@ pub fn open_tray_menu(
         let face_text = ui_font_face();
         let state = Box::new(TrayMenuState {
             daemon_hwnd,
+            available_update_version: clean_update_ver,
             free_cursor_module_enabled,
             free_cursor_active: Arc::clone(free_cursor_active),
             borderless_active,
@@ -1015,6 +1091,14 @@ unsafe extern "system" fn tray_menu_wnd_proc(
 
                 if let Some(item) = clicked {
                     match item {
+                        TrayMenuItemKind::UpdateAvailable => {
+                            let _ = PostMessageW(
+                                daemon_hwnd,
+                                WM_APP_OPEN_UPDATES,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                         TrayMenuItemKind::Settings => {
                             let _ = PostMessageW(
                                 daemon_hwnd,
@@ -1205,7 +1289,7 @@ unsafe extern "system" fn tray_submenu_wnd_proc(
         }
         WM_LBUTTONUP => {
             if !state_ptr.is_null() {
-                let (was_pressed, clicked, parent_hwnd, event_tx) = {
+                let (was_pressed, clicked, target_win, parent_hwnd, event_tx) = {
                     let state = &mut *state_ptr;
                     let (x, y) = unpack_lparam_coords(lparam);
                     let released = state.layout.hit_test(x, y);
@@ -1215,9 +1299,17 @@ unsafe extern "system" fn tray_submenu_wnd_proc(
                         None => released,
                         _ => None,
                     };
+                    let target_win = match clicked {
+                        Some(SubmenuHitTarget::RestoreOne(idx)) => state
+                            .hidden_windows
+                            .get(idx)
+                            .map(|w| (w.hwnd_raw, w.pid)),
+                        _ => None,
+                    };
                     (
                         pressed.is_some(),
                         clicked,
+                        target_win,
                         state.parent_menu_hwnd,
                         state.event_tx.clone(),
                     )
@@ -1229,14 +1321,7 @@ unsafe extern "system" fn tray_submenu_wnd_proc(
 
                 if let Some(target) = clicked {
                     match target {
-                        SubmenuHitTarget::RestoreOne(idx) => {
-                            let target_win = {
-                                let state = &*state_ptr;
-                                state
-                                    .hidden_windows
-                                    .get(idx)
-                                    .map(|w| (w.hwnd_raw, w.pid))
-                            };
+                        SubmenuHitTarget::RestoreOne(_) => {
                             if !parent_hwnd.0.is_null() && IsWindow(parent_hwnd).as_bool() {
                                 close_tray_menu(parent_hwnd, false);
                             } else {
@@ -1377,14 +1462,24 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
     for (kind, r) in &lay.items {
         let is_hovered = state.hovered == Some(*kind);
         let is_pressed = state.pressed == Some(*kind);
-        let row_bg = if is_pressed {
+        let row_bg = if *kind == TrayMenuItemKind::UpdateAvailable {
+            if is_pressed {
+                color(20, 40, 29)
+            } else if is_hovered {
+                color(32, 62, 44)
+            } else {
+                color(24, 46, 34)
+            }
+        } else if is_pressed {
             COL_BTN_PRESS
         } else if is_hovered {
             COL_ROW_HOVER
         } else {
             COL_MENU_BG
         };
-        if is_hovered || is_pressed {
+        if *kind == TrayMenuItemKind::UpdateAvailable {
+            canvas.draw_rounded_box(*r, sf(4.0), row_bg, Some((color(48, 96, 68), border_w)));
+        } else if is_hovered || is_pressed {
             canvas.draw_rounded_box(*r, sf(4.0), row_bg, None);
         }
 
@@ -1397,6 +1492,16 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
         };
 
         match kind {
+            TrayMenuItemKind::UpdateAvailable => {
+                draw_icon_update(canvas, glyph_cx, glyph_cy, sf(0.95), COL_SUCCESS_TEXT);
+                draw_chevron_right(
+                    canvas,
+                    (r.right - s(12)) as f32,
+                    glyph_cy,
+                    sf(0.82),
+                    COL_SUCCESS_TEXT,
+                );
+            }
             TrayMenuItemKind::Settings => {
                 draw_menu_settings_icon(canvas, glyph_cx, glyph_cy, sf(1.0), icon_col);
             }
@@ -1500,6 +1605,13 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
 
     for (kind, r) in &lay.items {
         let (label, text_col): (Cow<'static, str>, COLORREF) = match kind {
+            TrayMenuItemKind::UpdateAvailable => (
+                Cow::Owned(format!(
+                    "Доступна v{}",
+                    state.available_update_version.as_deref().unwrap_or("")
+                )),
+                COL_SUCCESS_TEXT,
+            ),
             TrayMenuItemKind::Settings => (Cow::Borrowed("Настройки"), COL_TEXT_PRIMARY),
             TrayMenuItemKind::ScreenshotHistory => {
                 (Cow::Borrowed("История скриншотов"), COL_TEXT_PRIMARY)
@@ -1533,7 +1645,10 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
             TrayMenuItemKind::Quit => (Cow::Borrowed("Выход"), COL_TEXT_PRIMARY),
         };
 
-        let right_pad = if matches!(kind, TrayMenuItemKind::HiddenWindowsSubmenu) {
+        let right_pad = if matches!(
+            kind,
+            TrayMenuItemKind::HiddenWindowsSubmenu | TrayMenuItemKind::UpdateAvailable
+        ) {
             s(24)
         } else {
             s(10)

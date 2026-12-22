@@ -14,7 +14,8 @@ use crate::storage::AppProfileRecord;
 use crate::icon::render_rgba;
 use crate::image_viewer::{query_windows_association_status, AssociationStatus};
 use crate::ipc::{
-    ActiveModulesSnapshot, DiagLogEntryWire, InputCaptureKind, IpcClient, IpcRequest,
+    ActiveModulesSnapshot, DiagLogEntryWire, InputCaptureKind, IpcClient, IpcRequest, UpdatePhase,
+    UpdateStatusSnapshot,
 };
 use crate::monitors::enumerate_monitors;
 use crate::shortcuts::{
@@ -619,6 +620,11 @@ pub(super) enum ShellHitTarget {
     ToggleModule(ModuleId),
     // System page controls
     ToggleAutostart,
+    ToggleAutoUpdates,
+    CheckUpdates,
+    InstallUpdate,
+    SkipUpdate,
+    OpenReleaseNotes,
     ToggleAutoShortcuts,
     ToggleShortcut(ShortcutTarget, ShortcutLocation),
     ExportConfig,
@@ -811,6 +817,7 @@ pub(super) struct SharedSettingsCore {
     pub(super) shortcut_statuses: Option<ShortcutStatusMatrix>,
     pub(super) diag_logs: Vec<DiagLogEntryWire>,
     pub(super) hotkey_audit_issues: Vec<String>,
+    pub(super) update_status: UpdateStatusSnapshot,
     pub(super) capturing: Option<CaptureTarget>,
     pub(super) status_text: String,
     pub(super) status_kind: StatusKind,
@@ -839,6 +846,7 @@ impl SharedSettingsCore {
             shortcut_statuses: None,
             diag_logs: Vec::new(),
             hotkey_audit_issues: Vec::new(),
+            update_status: UpdateStatusSnapshot::default(),
             capturing: None,
             status_text: String::new(),
             status_kind: StatusKind::Idle,
@@ -2138,6 +2146,7 @@ impl SettingsDialogState {
                 if client.is_connected() {
                     let _ = client.send(IpcRequest::GetRuntimeState);
                     let _ = client.send(IpcRequest::GetDiagLogs);
+                    let _ = client.send(IpcRequest::GetUpdateStatus);
                 }
             }
         }
@@ -2334,6 +2343,31 @@ impl SettingsDialogState {
                 if pt_in_rect(lay.row_autostart, x, y_unscrolled) {
                     return Some(ShellHitTarget::ToggleAutostart);
                 }
+                if pt_in_rect(lay.row_auto_updates, x, y_unscrolled) {
+                    return Some(ShellHitTarget::ToggleAutoUpdates);
+                }
+                match core.update_status.phase {
+                    UpdatePhase::Available => {
+                        if pt_in_rect(lay.btn_install_update, x, y_unscrolled) {
+                            return Some(ShellHitTarget::InstallUpdate);
+                        }
+                        if pt_in_rect(lay.btn_skip_update, x, y_unscrolled) {
+                            return Some(ShellHitTarget::SkipUpdate);
+                        }
+                        if pt_in_rect(lay.link_release_notes, x, y_unscrolled) {
+                            return Some(ShellHitTarget::OpenReleaseNotes);
+                        }
+                    }
+                    UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
+                        if pt_in_rect(lay.btn_check_updates, x, y_unscrolled) {
+                            return Some(ShellHitTarget::CheckUpdates);
+                        }
+                    }
+                    UpdatePhase::Checking
+                    | UpdatePhase::Downloading
+                    | UpdatePhase::Verifying
+                    | UpdatePhase::ReadyToApply => {}
+                }
                 if pt_in_rect(lay.row_auto_shortcuts, x, y_unscrolled) {
                     return Some(ShellHitTarget::ToggleAutoShortcuts);
                 }
@@ -2444,6 +2478,14 @@ impl SettingsDialogState {
                     return Some((
                         "Базовая память приложения, значок в трее, канал IPC и системные DLL Windows.",
                         super::layout::shift_rect_y(lay.summary_rows[2], -p.scroll_y),
+                    ));
+                }
+                if core.update_status.phase == UpdatePhase::Available
+                    && pt_in_rect(lay.link_release_notes, x, y_unscrolled)
+                {
+                    return Some((
+                        "Открыть страницу релиза на GitHub в браузере",
+                        super::layout::shift_rect_y(lay.link_release_notes, -p.scroll_y),
                     ));
                 }
                 if pt_in_rect(lay.link_github, x, y_unscrolled) {

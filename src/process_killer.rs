@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{utf16_eq_ascii, AppConfig};
 use crate::diag_log;
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_monitor_for_window, get_primary_monitor};
@@ -221,6 +221,13 @@ fn is_non_target_window_class(class_name: &str) -> bool {
     NON_TARGET_WINDOW_CLASSES
         .iter()
         .any(|&c| class_name.eq_ignore_ascii_case(c))
+}
+
+#[inline]
+fn is_non_target_window_class_utf16(class_utf16: &[u16]) -> bool {
+    NON_TARGET_WINDOW_CLASSES
+        .iter()
+        .any(|&c| utf16_eq_ascii(class_utf16, c))
 }
 
 /// Queries executable file name using least-privilege `PROCESS_QUERY_LIMITED_INFORMATION`.
@@ -658,6 +665,20 @@ unsafe extern "system" fn enum_window_under_point_proc(hwnd: HWND, lparam: LPARA
         return BOOL(1);
     }
 
+    // Cheap outer-rect pre-filter (with 16 px margin for DWM frame differences) so windows
+    // far from the cursor skip GetWindowThreadProcessId, GetClassNameW, GetWindowRgnBox, and DWM.
+    let mut raw_rect = RECT::default();
+    if GetWindowRect(hwnd, &mut raw_rect).is_ok()
+        && (raw_rect.right <= raw_rect.left
+            || raw_rect.bottom <= raw_rect.top
+            || ctx.pt.x < raw_rect.left.saturating_sub(16)
+            || ctx.pt.x >= raw_rect.right.saturating_add(16)
+            || ctx.pt.y < raw_rect.top.saturating_sub(16)
+            || ctx.pt.y >= raw_rect.bottom.saturating_add(16))
+    {
+        return BOOL(1);
+    }
+
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 || pid == ctx.ignore_pid {
@@ -693,8 +714,9 @@ unsafe extern "system" fn enum_window_under_point_proc(hwnd: HWND, lparam: LPARA
         }
     }
 
-    let class_name = query_window_class_name(hwnd);
-    if is_non_target_window_class(&class_name) {
+    let mut class_buf = [0u16; 128];
+    let class_len = (GetClassNameW(hwnd, &mut class_buf) as usize).min(class_buf.len());
+    if is_non_target_window_class_utf16(&class_buf[..class_len]) {
         return BOOL(1);
     }
 
@@ -740,7 +762,7 @@ unsafe extern "system" fn enum_window_under_point_proc(hwnd: HWND, lparam: LPARA
     BOOL(0)
 }
 
-fn find_target_under_point(pt: POINT, self_pid: u32) -> Option<TargetProcess> {
+fn find_hwnd_under_point(pt: POINT, self_pid: u32) -> Option<HWND> {
     let mut ctx = PickerFindCtx {
         pt,
         ignore_pid: self_pid,
@@ -752,8 +774,7 @@ fn find_target_under_point(pt: POINT, self_pid: u32) -> Option<TargetProcess> {
             LPARAM((&mut ctx as *mut PickerFindCtx) as isize),
         );
     }
-    let hwnd = ctx.found?;
-    resolve_target_process(hwnd)
+    ctx.found
 }
 
 struct PickerState {
@@ -834,37 +855,46 @@ impl PickerState {
         (px * self.hud_dpi as f32) / 96.0
     }
 
-    unsafe fn hide_borders(&self) {
-        for &bh in &self.border_hwnds {
+    unsafe fn hide_borders_ptr(state_ptr: *mut PickerState) {
+        let border_hwnds = (*state_ptr).border_hwnds;
+        for bh in border_hwnds {
             if !bh.0.is_null() {
                 let _ = ShowWindow(bh, SW_HIDE);
             }
         }
     }
 
-    unsafe fn update_borders(&mut self, target_rect: Option<RECT>, is_protected: bool) {
+    unsafe fn update_borders_ptr(
+        state_ptr: *mut PickerState,
+        target_rect: Option<RECT>,
+        is_protected: bool,
+    ) {
         let Some(r) = target_rect else {
-            self.hide_borders();
+            Self::hide_borders_ptr(state_ptr);
             return;
         };
         if r.right <= r.left || r.bottom <= r.top {
-            self.hide_borders();
+            Self::hide_borders_ptr(state_ptr);
             return;
         }
-        let t = self.scale(BORDER_THICKNESS_DP).max(2);
+        let (t, border_hwnds, color_changed) = {
+            let st = &mut *state_ptr;
+            let t = st.scale(BORDER_THICKNESS_DP).max(2);
+            let changed = st.active_border_protected != is_protected;
+            st.active_border_protected = is_protected;
+            (t, st.border_hwnds, changed)
+        };
         let w = (r.right - r.left).max(t * 2);
         let h = (r.bottom - r.top).max(t * 2);
         let strips = [
-            (r.left, r.top, w, t),                      // top
-            (r.left, r.bottom - t, w, t),               // bottom
-            (r.left, r.top + t, t, (h - t * 2).max(1)), // left
+            (r.left, r.top, w, t),                           // top
+            (r.left, r.bottom - t, w, t),                    // bottom
+            (r.left, r.top + t, t, (h - t * 2).max(1)),      // left
             (r.right - t, r.top + t, t, (h - t * 2).max(1)), // right
         ];
-        let color_changed = self.active_border_protected != is_protected;
-        self.active_border_protected = is_protected;
 
         for (idx, &(x, y, sw, sh)) in strips.iter().enumerate() {
-            let bh = self.border_hwnds[idx];
+            let bh = border_hwnds[idx];
             if bh.0.is_null() {
                 continue;
             }
@@ -883,14 +913,25 @@ impl PickerState {
         }
     }
 
-    unsafe fn update_hud_position(&mut self, cursor: POINT, mon_rc: RECT, force_repaint: bool) {
-        if self.hud_hwnd.0.is_null() {
-            return;
-        }
-        let hud_w = self.scale(HUD_LOGICAL_W);
-        let hud_h = self.scale(HUD_LOGICAL_H);
-        let off = self.scale(18);
-        let margin = self.scale(10);
+    unsafe fn update_hud_position_ptr(
+        state_ptr: *mut PickerState,
+        cursor: POINT,
+        mon_rc: RECT,
+        force_repaint: bool,
+    ) {
+        let (hud_hwnd, hud_w, hud_h, off, margin) = {
+            let st = &*state_ptr;
+            if st.hud_hwnd.0.is_null() {
+                return;
+            }
+            (
+                st.hud_hwnd,
+                st.scale(HUD_LOGICAL_W),
+                st.scale(HUD_LOGICAL_H),
+                st.scale(18),
+                st.scale(10),
+            )
+        };
 
         let mut x = cursor.x + off;
         let mut y = cursor.y + off;
@@ -904,7 +945,7 @@ impl PickerState {
         y = y.clamp(mon_rc.top + margin, (mon_rc.bottom - hud_h - margin).max(mon_rc.top));
 
         let _ = SetWindowPos(
-            self.hud_hwnd,
+            hud_hwnd,
             HWND_TOPMOST,
             x,
             y,
@@ -913,51 +954,69 @@ impl PickerState {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         if force_repaint {
-            let _ = InvalidateRect(self.hud_hwnd, None, false);
+            let _ = InvalidateRect(hud_hwnd, None, false);
         }
     }
 
-    unsafe fn refresh_at_cursor(&mut self, pt: POINT, force: bool) {
-        if !force && pt.x == self.last_cursor.x && pt.y == self.last_cursor.y {
-            return;
-        }
-        self.last_cursor = pt;
+    unsafe fn refresh_at_cursor_ptr(state_ptr: *mut PickerState, pt: POINT, force: bool) {
+        let (self_pid, prev_raw_hwnd, cur_hud_dpi) = {
+            let st = &mut *state_ptr;
+            if !force && pt.x == st.last_cursor.x && pt.y == st.last_cursor.y {
+                return;
+            }
+            st.last_cursor = pt;
+            (st.self_pid, st.hovered_raw_hwnd, st.hud_dpi)
+        };
 
         let mon = get_monitor_at_cursor().or_else(get_primary_monitor);
-        let mon_dpi = mon.as_ref().map(|m| m.dpi as i32).unwrap_or(self.hud_dpi);
+        let mon_dpi = mon.as_ref().map(|m| m.dpi as i32).unwrap_or(cur_hud_dpi);
         let mon_rc = mon.map(|m| m.rc_work).unwrap_or(RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
         });
-        let dpi_changed = self.ensure_hud_dpi(mon_dpi);
+        let dpi_changed = (*state_ptr).ensure_hud_dpi(mon_dpi);
 
-        let target = find_target_under_point(pt, self.self_pid);
-        let raw_hwnd = target.as_ref().map(|t| t.hwnd.0 as isize).unwrap_or(0);
-        let target_changed = force || raw_hwnd != self.hovered_raw_hwnd;
+        // Identify the hovered top-level HWND first; skip expensive OpenProcess/DWM resolution
+        // while the cursor remains over the same window.
+        let found_hwnd = find_hwnd_under_point(pt, self_pid);
+        let raw_hwnd = found_hwnd.map(|h| h.0 as isize).unwrap_or(0);
+        let target_changed = force || raw_hwnd != prev_raw_hwnd;
 
-        if target_changed {
-            self.hovered_raw_hwnd = raw_hwnd;
-            self.hovered_protected_reason = target.as_ref().and_then(|t| {
+        let border_update = if target_changed {
+            let target = found_hwnd.and_then(resolve_target_process);
+            let st = &mut *state_ptr;
+            st.hovered_raw_hwnd = raw_hwnd;
+            st.hovered_protected_reason = target.as_ref().and_then(|t| {
                 if is_builtin_protected_exe(&t.exe_name) {
                     Some("Системный процесс (защищён)")
-                } else if is_user_protected_exe(&t.exe_name, &self.cfg) {
+                } else if is_user_protected_exe(&t.exe_name, &st.cfg) {
                     Some("В списке защиты")
                 } else {
                     None
                 }
             });
-            self.hovered_target = target;
+            st.hovered_target = target;
+            Some((
+                st.hovered_target.as_ref().map(|t| t.rect),
+                st.hovered_protected_reason.is_some(),
+            ))
+        } else if dpi_changed {
+            let st = &*state_ptr;
+            Some((
+                st.hovered_target.as_ref().map(|t| t.rect),
+                st.hovered_protected_reason.is_some(),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((hovered_rect, is_protected)) = border_update {
+            Self::update_borders_ptr(state_ptr, hovered_rect, is_protected);
         }
 
-        if target_changed || dpi_changed {
-            let is_protected = self.hovered_protected_reason.is_some();
-            let hovered_rect = self.hovered_target.as_ref().map(|t| t.rect);
-            self.update_borders(hovered_rect, is_protected);
-        }
-
-        self.update_hud_position(pt, mon_rc, target_changed || dpi_changed);
+        Self::update_hud_position_ptr(state_ptr, pt, mon_rc, target_changed || dpi_changed);
     }
 
     unsafe fn paint_hud(&mut self, hwnd: HWND) {
@@ -1111,20 +1170,22 @@ impl PickerState {
         let _ = EndPaint(hwnd, &ps);
     }
 
-    unsafe fn destroy_aux_windows(&mut self) {
-        for bh in &mut self.border_hwnds {
-            if !bh.0.is_null() {
-                if IsWindow(*bh).as_bool() {
-                    let _ = DestroyWindow(*bh);
-                }
-                *bh = HWND::default();
+    unsafe fn destroy_aux_windows_ptr(state_ptr: *mut PickerState) {
+        let (border_hwnds, hud_hwnd) = {
+            let st = &mut *state_ptr;
+            let borders = st.border_hwnds;
+            st.border_hwnds = [HWND::default(); 4];
+            let hud = st.hud_hwnd;
+            st.hud_hwnd = HWND::default();
+            (borders, hud)
+        };
+        for bh in border_hwnds {
+            if !bh.0.is_null() && IsWindow(bh).as_bool() {
+                let _ = DestroyWindow(bh);
             }
         }
-        if !self.hud_hwnd.0.is_null() {
-            if IsWindow(self.hud_hwnd).as_bool() {
-                let _ = DestroyWindow(self.hud_hwnd);
-            }
-            self.hud_hwnd = HWND::default();
+        if !hud_hwnd.0.is_null() && IsWindow(hud_hwnd).as_bool() {
+            let _ = DestroyWindow(hud_hwnd);
         }
     }
 }
@@ -1132,7 +1193,20 @@ impl PickerState {
 impl Drop for PickerState {
     fn drop(&mut self) {
         unsafe {
-            self.destroy_aux_windows();
+            for bh in &mut self.border_hwnds {
+                if !bh.0.is_null() {
+                    if IsWindow(*bh).as_bool() {
+                        let _ = DestroyWindow(*bh);
+                    }
+                    *bh = HWND::default();
+                }
+            }
+            if !self.hud_hwnd.0.is_null() {
+                if IsWindow(self.hud_hwnd).as_bool() {
+                    let _ = DestroyWindow(self.hud_hwnd);
+                }
+                self.hud_hwnd = HWND::default();
+            }
             if !self.catcher_hwnd.0.is_null() {
                 if IsWindow(self.catcher_hwnd).as_bool() {
                     let _ = DestroyWindow(self.catcher_hwnd);
@@ -1155,6 +1229,27 @@ impl Drop for PickerState {
     }
 }
 
+struct RawPickerGuard(*mut PickerState);
+
+impl Drop for RawPickerGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Destroys any remaining picker windows while GWLP_USERDATA is cleared in
+            // WM_NCDESTROY, then reclaims the Box allocated via Box::into_raw.
+            unsafe {
+                PickerState::destroy_aux_windows_ptr(self.0);
+                let catcher = (*self.0).catcher_hwnd;
+                (*self.0).catcher_hwnd = HWND::default();
+                if !catcher.0.is_null() && IsWindow(catcher).as_bool() {
+                    let _ = DestroyWindow(catcher);
+                }
+                drop(Box::from_raw(self.0));
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 unsafe extern "system" fn picker_catcher_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1171,22 +1266,23 @@ unsafe extern "system" fn picker_catcher_wnd_proc(
     if state_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let state = &mut *state_ptr;
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
+            let brush = (*state_ptr).brush_catcher;
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.0.is_null() {
-                let _ = FillRect(hdc, &ps.rcPaint, state.brush_catcher);
+                let _ = FillRect(hdc, &ps.rcPaint, brush);
                 let _ = EndPaint(hwnd, &ps);
             }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
-            let cur = if !state.cross_cursor.0.is_null() {
-                state.cross_cursor
+            let cross = (*state_ptr).cross_cursor;
+            let cur = if !cross.0.is_null() {
+                cross
             } else {
                 LoadCursorW(HINSTANCE::default(), IDC_CROSS).unwrap_or_default()
             };
@@ -1198,47 +1294,50 @@ unsafe extern "system" fn picker_catcher_wnd_proc(
         WM_MOUSEMOVE => {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
-                state.refresh_at_cursor(pt, false);
+                PickerState::refresh_at_cursor_ptr(state_ptr, pt, false);
             }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
-                state.refresh_at_cursor(pt, true);
+                PickerState::refresh_at_cursor_ptr(state_ptr, pt, true);
             }
-            state.selected_target = state.hovered_target.clone();
+            {
+                let st = &mut *state_ptr;
+                st.selected_target = st.hovered_target.clone();
+            }
             let _ = ReleaseCapture();
-            state.destroy_aux_windows();
+            PickerState::destroy_aux_windows_ptr(state_ptr);
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_CANCELMODE => {
-            state.selected_target = None;
+            (*state_ptr).selected_target = None;
             let _ = ReleaseCapture();
-            state.destroy_aux_windows();
+            PickerState::destroy_aux_windows_ptr(state_ptr);
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                state.selected_target = None;
+                (*state_ptr).selected_target = None;
                 let _ = ReleaseCapture();
-                state.destroy_aux_windows();
+                PickerState::destroy_aux_windows_ptr(state_ptr);
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
         }
         WM_CLOSE => {
             let _ = ReleaseCapture();
-            state.destroy_aux_windows();
+            PickerState::destroy_aux_windows_ptr(state_ptr);
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
             let _ = ReleaseCapture();
-            state.destroy_aux_windows();
-            state.catcher_hwnd = HWND::default();
+            PickerState::destroy_aux_windows_ptr(state_ptr);
+            (*state_ptr).catcher_hwnd = HWND::default();
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -1266,18 +1365,20 @@ unsafe extern "system" fn picker_border_wnd_proc(
 
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PickerState;
     if !state_ptr.is_null() {
-        let state = &*state_ptr;
         match msg {
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.0.is_null() {
-                    let brush = if state.active_border_protected {
+                let brush = {
+                    let state = &*state_ptr;
+                    if state.active_border_protected {
                         state.brush_protected
                     } else {
                         state.brush_kill
-                    };
+                    }
+                };
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.0.is_null() {
                     let _ = FillRect(hdc, &ps.rcPaint, brush);
                     let _ = EndPaint(hwnd, &ps);
                 }
@@ -1307,11 +1408,10 @@ unsafe extern "system" fn picker_hud_wnd_proc(
 
     let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PickerState;
     if !state_ptr.is_null() {
-        let state = &mut *state_ptr;
         match msg {
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                state.paint_hud(hwnd);
+                (*state_ptr).paint_hud(hwnd);
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
@@ -1376,8 +1476,12 @@ pub fn run_click_picker_process() -> windows::core::Result<()> {
             .or_else(get_primary_monitor)
             .map(|m| m.dpi as i32)
             .unwrap_or(96);
-        let mut state = Box::new(PickerState::new(cfg.clone(), init_dpi, cross_cursor));
-        let state_ptr: *mut PickerState = &mut *state;
+        let state_ptr = Box::into_raw(Box::new(PickerState::new(
+            cfg.clone(),
+            init_dpi,
+            cross_cursor,
+        )));
+        let _state_guard = RawPickerGuard(state_ptr);
 
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -1398,11 +1502,11 @@ pub fn run_click_picker_process() -> windows::core::Result<()> {
             hinstance,
             Some(state_ptr.cast()),
         )?;
-        state.catcher_hwnd = catcher;
+        (*state_ptr).catcher_hwnd = catcher;
         // Alpha = 1/255 catches all mouse clicks across the entire virtual screen with zero pixel buffer.
         let _ = SetLayeredWindowAttributes(catcher, COLORREF(0), 1, LWA_ALPHA);
 
-        for slot in &mut state.border_hwnds {
+        for idx in 0..4 {
             let bh = CreateWindowExW(
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
@@ -1422,11 +1526,13 @@ pub fn run_click_picker_process() -> windows::core::Result<()> {
                 Some(state_ptr.cast()),
             )?;
             let _ = SetLayeredWindowAttributes(bh, COLORREF(0), 255, LWA_ALPHA);
-            *slot = bh;
+            (*state_ptr).border_hwnds[idx] = bh;
         }
 
-        let init_hud_w = state.scale(HUD_LOGICAL_W);
-        let init_hud_h = state.scale(HUD_LOGICAL_H);
+        let (init_hud_w, init_hud_h) = {
+            let st = &*state_ptr;
+            (st.scale(HUD_LOGICAL_W), st.scale(HUD_LOGICAL_H))
+        };
         let hud = CreateWindowExW(
             WS_EX_TOPMOST
                 | WS_EX_TOOLWINDOW
@@ -1446,7 +1552,7 @@ pub fn run_click_picker_process() -> windows::core::Result<()> {
             Some(state_ptr.cast()),
         )?;
         let _ = SetLayeredWindowAttributes(hud, COLORREF(0), 248, LWA_ALPHA);
-        state.hud_hwnd = hud;
+        (*state_ptr).hud_hwnd = hud;
         let corner_pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hud,
@@ -1472,17 +1578,17 @@ pub fn run_click_picker_process() -> windows::core::Result<()> {
 
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
-            state.refresh_at_cursor(pt, true);
+            PickerState::refresh_at_cursor_ptr(state_ptr, pt, true);
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        let selected = state.selected_target.take();
-        drop(state);
+        let selected = (*state_ptr).selected_target.take();
+        drop(_state_guard);
 
         if let Some(target) = selected {
             let _ = terminate_target(&target, &cfg);
