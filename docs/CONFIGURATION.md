@@ -24,7 +24,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 
 Формат — TOML 0.8 в кодировке UTF-8. Все поля `AppConfig` имеют дефолтные значения, поэтому отсутствие поля в файле не сбрасывает остальную конфигурацию.
 
-При сериализации `AppConfig` и IPC-конверта все скалярные поля объявляются до таблиц и структур. Это требование библиотеки `toml`: сериализация скаляра после таблицы приводит к ошибке `ValueAfterTable`. В сгенерированном файле скалярные параметры идут первыми, а таблица `[hotkeys]` — последней. Пользователь может расположить таблицы в TOML иначе, но при перезаписи конфигурации приложение сохраняет этот порядок.
+При сериализации `AppConfig` и IPC-конверта все скалярные поля объявляются до таблиц и массивов таблиц. Это требование библиотеки `toml`: сериализация скаляра после таблицы приводит к ошибке `ValueAfterTable`. В сгенерированном файле скалярные параметры идут первыми, затем таблицы `[hotkeys]` и `[chord_bindings]`, и в конце массив таблиц `[[launcher_aliases]]`. Пользователь может расположить таблицы в TOML иначе, но при перезаписи конфигурации приложение сохраняет этот порядок.
 
 Любое поле с неверным типом, неизвестное значение перечисления или синтаксическая ошибка приводят к отказу загрузки всего файла. Частичного применения корректных полей при ошибке в одном поле не происходит.
 
@@ -44,23 +44,30 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `screenshots_preview_duration_sec` | 0 или 2..15 | 5 |
 | `screenshots_delay_sec` | не более 10 | 0 |
 | `launcher_max_results` | 5..10 | 8 |
+| `clipboard_history_max_items` | 5..100 | 25 |
+| `clipboard_history_ttl_minutes` | 1..1440 | 60 |
+| `clipboard_history_max_entry_bytes` | 256..65536 | 16384 |
+| `chord_timeout_ms` | 500..5000 | 1500 |
 
 Значение `screenshots_preview_duration_sec` равное нулю отключает предпросмотр. Значение `screenshots_delay_sec` равное нулю отключает отложенный захват. Ограничения применяются принудительно: значение вне диапазона заменяется ближайшим допустимым, а не отбрасывается.
 
 ### 3.2 Строки и списки
 
 - `screenshots_dir` очищается от пробелов по краям, ограничивается 1024 байтами и не должен содержать управляющих символов. Некорректное значение очищается, что возвращает папку захвата по умолчанию.
+- `skipped_update_version` очищается от пробелов по краям, ограничивается 64 байтами и не должен содержать управляющих символов.
 - `alt_tab_monitor_id` и `secondary_taskbar_monitor_id` очищаются от пробелов по краям, ограничиваются 260 байтами и не должны содержать управляющих символов. Некорректный идентификатор очищается; если соответствующий режим требовал конкретный монитор, режим переключается на режим по умолчанию.
-- `excluded_classes` и `window_memory_exclusions`: максимум 256 элементов, значения обрезаются по краям, пустые и слишком длинные элементы отбрасываются, элементы с управляющими символами или прямыми слешами отбрасываются, дубликаты без учёта регистра удаляются.
+- `excluded_classes`, `window_memory_exclusions` и `process_killer_protected_exes`: максимум 256 элементов, значения обрезаются по краям, пустые и слишком длинные элементы отбрасываются, элементы с управляющими символами или прямыми слешами отбрасываются, дубликаты без учёта регистра удаляются.
 - `launcher_folders` и `launcher_excluded_folders`: максимум 32 папки, нормализуются разделители `/ и \`, удаляется лишний завершающий слеш, запрещены сетевые пути с префиксом `\\`.
 - `launcher_excluded_patterns`: нормализуются, ограничиваются 64 байтами на элемент, дубликаты без учёта регистра удаляются.
+- `launcher_aliases`: максимум 64 записи; имя до 32 символов без пробелов и управляющих символов (дубликаты без учёта регистра отбрасываются), значение до 2048 символов, описание до 128 символов. Для `kind = "url"` допускаются только схемы `http://` и `https://`; переносы строк разрешены только для сниппетов (`snippet`).
 
-### 3.3 Хоткеи
+### 3.3 Хоткеи и аккорды
 
-- Строка хоткея ограничена 64 байтами.
-- Строка парсится в сочетание модификаторов и клавиши. Обычные клавиши текста без модификатора отбрасываются, чтобы не перехватывать произвольный ввод. Функциональные клавиши `F1`..`F24` и `PrintScreen` без модификатора допускаются. Некорректные строки отбрасываются.
+- Строка хоткея и клавиши аккорда ограничена 64 байтами.
+- В `[hotkeys]` обычные клавиши текста без модификатора отбрасываются, чтобы не перехватывать произвольный ввод (функциональные клавиши `F1`..`F24` и `PrintScreen` без модификатора допускаются).
+- В `[chord_bindings]` для второго шага допускаются одиночные буквенно-цифровые клавиши, но запрещён `Escape` (служит для отмены).
 - Каждое действие может быть назначено только одной комбинации, а каждая комбинация только одному действию. При конфликте лишняя запись отбрасывается.
-- Ключи хоткеев канонизируются, чтобы эквивалентные записи не создавали дубликаты.
+- Ключи хоткеев, префикс `chord_prefix_hotkey` и ключи `[chord_bindings]` канонизируются.
 
 ## 4. Параметры
 
@@ -69,21 +76,28 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | Параметр | Тип | По умолчанию | Назначение |
 | --- | --- | --- | --- |
 | `enable_titlebar_gestures` | bool | true | Включает жесты средней кнопкой и колесом по заголовку окна |
-| `enable_hotkeys` | bool | true | Включает глобальные горячие клавиши |
+| `enable_hotkeys` | bool | true | Включает глобальные горячие клавиши и аккорды |
 | `enable_free_cursor_module` | bool | true | Включает свободный курсор |
+| `enable_cursor_edge_smoothing` | bool | true | Включает сглаживание перехода курсора через стыки мониторов |
 | `enable_alt_tab_module` | bool | true | Включает настройку позиции системного Alt+Tab |
 | `enable_screenshots_module` | bool | true | Включает скриншоты и связанные хоткеи |
 | `enable_image_viewer_module` | bool | true | Включает просмотрщик изображений |
 | `enable_image_editor_module` | bool | true | Включает редактор изображений |
 | `enable_launcher_module` | bool | true | Включает быстрый поиск |
+| `enable_clipboard_history` | bool | false | Включает in-RAM историю буфера обмена (выкл. по умолчанию) |
+| `enable_process_killer_module` | bool | true | Включает принудительное завершение процессов |
+| `enable_window_snap_module` | bool | true | Включает прилипание и жесты окон |
+| `enable_app_profiles_module` | bool | true | Включает профили приложений (правила по `.exe` в `windows.db`) |
+| `remember_window_positions` | bool | true | Включает запоминание и восстановление позиций окон |
 | `run_at_startup` | bool | true | Включает автозапуск с помощью планировщика заданий |
 | `auto_create_start_menu_shortcuts` | bool | true | Включает создание ярлыков в меню «Пуск» |
-| `remember_window_positions` | bool | true | Включает запоминание и восстановление позиций окон |
-| `enable_window_snap_module` | bool | true | Включает прилипание и жесты окон |
+| `auto_check_updates` | bool | true | Включает автоматическую проверку обновлений на GitHub Releases |
+| `last_update_check_unix` | uint64 | 0 | Время последней проверки обновлений (Unix timestamp) |
+| `skipped_update_version` | строка | пусто | Версия обновления, пропущенная пользователем |
 
-Параметры включения модулей управляют динамической загрузкой и выгрузкой компонентов. Отключённый модуль не оставляет потоков, хуков, соединений с базой данных и окна.
+Параметры включения модулей управляют динамической загрузкой и выгрузкой компонентов. Отключённый модуль не оставляет потоков, хуков, соединений с базой данных и окон.
 
-### 4.2 Быстрый поиск
+### 4.2 Быстрый поиск, история буфера обмена и завершение процессов
 
 | Параметр | Тип | По умолчанию | Назначение |
 | --- | --- | --- | --- |
@@ -93,6 +107,12 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `launcher_respect_gitignore` | bool | true | Учитывает `.gitignore` при индексации |
 | `launcher_max_results` | uint8 | 8 | Максимальное число результатов, диапазон 5..10 |
 | `launcher_index_recent` | bool | true | Включает недавние файлы в выдаче |
+| `launcher_aliases` | массив таблиц | пусто | Пользовательские алиасы и сниппеты (`name`, `value`, `kind`, `description`) |
+| `clipboard_history_max_items` | uint16 | 25 | Максимум текстовых записей в ОЗУ, диапазон 5..100 |
+| `clipboard_history_ttl_minutes` | uint32 | 60 | Время жизни записи в минутах, диапазон 1..1440 |
+| `clipboard_history_max_entry_bytes` | uint32 | 16384 | Максимальный размер одной записи в байтах, диапазон 256..65536 |
+| `process_killer_show_toast` | bool | true | Показывать уведомление после завершения процесса |
+| `process_killer_protected_exes` | массив строк | пусто | Дополнительный список защищённых `.exe` |
 
 ### 4.3 Просмотр и редактирование изображений
 
@@ -112,7 +132,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 
 | Параметр | Тип | По умолчанию | Назначение |
 | --- | --- | --- | --- |
-| `enable_secondary_taskbar_fade` | bool | false в коде, true в шаблоне | Включает прозрачность и появление второстепенных панелей задач |
+| `enable_secondary_taskbar_fade` | bool | false | Включает прозрачность и появление второстепенных панелей задач |
 | `secondary_taskbar_idle_alpha` | uint8 | 1 | Непрозрачность в простое, диапазон 1..255 |
 | `secondary_taskbar_leave_delay_ms` | uint32 | 200 | Задержка перед возвратом к непрозрачному виду, максимум 5000 |
 | `secondary_taskbar_monitor_mode` | перечисление | `AllSecondary` | Какие панели задач управлять |
@@ -156,6 +176,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `alt_tab_mode` | перечисление | `System` | Позиция системного Alt+Tab |
 | `alt_tab_monitor_id` | строка | пусто | Идентификатор монитора для режима `SpecificMonitor` |
 | `remember_window_positions` | bool | true | Включает память позиций окон |
+| `window_memory_restore_after_wake` | bool | true | Восстанавливает сохранённые позиции окон после пробуждения системы |
 
 Режимы Alt+Tab: `System`, `CursorMonitor`, `AllMonitors`, `SpecificMonitor`.
 
@@ -179,13 +200,17 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 
 Действия мыши: `none`, `drag_window`, `resize_window`, `open_action_menu`, `toggle_always_on_top`, `toggle_compact_borderless`, `center_window`, `lower_window`, `toggle_roll_window`, `minimize_other_windows`.
 
-### 4.9 Исключения и хоткеи
+### 4.9 Исключения, хоткеи и аккорды
 
 | Параметр | Тип | По умолчанию | Назначение |
 | --- | --- | --- | --- |
+| `enable_hotkey_chords` | bool | false | Включает префиксные аккорды (с подсказкой `Chord HUD`) |
+| `chord_prefix_hotkey` | строка | `Ctrl+Alt+Space` | Префиксное сочетание для входа в режим аккорда |
+| `chord_timeout_ms` | uint32 | 1500 | Таймаут ожидания второго шага аккорда, диапазон 500..5000 |
 | `excluded_classes` | массив строк | четыре системных класса | Окна и процессы, которые не участвуют в управлении |
 | `window_memory_exclusions` | массив строк | шесть системных процессов | Процессы, позиции которых не запоминаются |
-| `hotkeys` | таблица | 18 сочетаний | Сопоставление комбинации и действия |
+| `hotkeys` | таблица | 22 сочетания | Сопоставление комбинации и действия |
+| `chord_bindings` | таблица | 12 сочетаний | Сопоставление второй клавиши аккорда и действия |
 
 Значения по умолчанию для `excluded_classes`: `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Progman`, `WorkerW`.
 
@@ -201,18 +226,21 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `ScreenshotFolderMode` | `ByProcessAndMonth`, `ByMonth` |
 | `ImageViewerWheelMode` | `zoom`, `navigate` |
 | `ImageEditorLaunchMode` | `clipboard_or_blank`, `file_dialog`, `blank` |
+| `LauncherAliasKind` | `auto`, `url`, `path`, `command`, `snippet` |
 | `SnapModifier` | `alt`, `win`, `ctrl_alt`, `win_alt` |
 | `SnapMouseAction` | `none`, `drag_window`, `resize_window`, `open_action_menu`, `toggle_always_on_top`, `toggle_compact_borderless`, `center_window`, `lower_window`, `toggle_roll_window`, `minimize_other_windows` |
 
 Имена перечислений чувствительны к регистру. Для типов без отдельного преобразования используется исходное имя варианта, для остальных применяется `snake_case`.
 
-## 6. Хоткеи
+## 6. Хоткеи и аккорды
 
-`hotkeys` — таблица, где ключ является сочетанием клавиш, а значение — действием. Действия принимают следующие значения:
+`hotkeys` — таблица, где ключ является сочетанием клавиш, а значение — действием (`CommandAction`, всего 39 вариантов):
 
-`ToggleFreeCursor`, `MoveToNextMonitor`, `MoveToPrevMonitor`, `SwapMonitorWindows`, `ToggleAlwaysOnTop`, `ToggleBorderlessFullscreen`, `MinimizeToTray`, `CenterWindow`, `CaptureScreen`, `CaptureActiveWindow`, `CaptureRegion`, `CapturePin`, `CaptureOcr`, `OpenScreenshotHistory`, `ToggleLauncher`, `OpenImageEditor`, `ToggleCompactBorderless`, `LowerWindow`, `MinimizeOtherWindows`, `OpenWindowActionMenu`, `ToggleRollWindow`.
+- **Окна и курсор:** `ToggleFreeCursor`, `MoveToNextMonitor`, `MoveToPrevMonitor`, `SwapMonitorWindows`, `ToggleAlwaysOnTop`, `ToggleBorderlessFullscreen`, `ToggleCompactBorderless`, `MinimizeToTray`, `CenterWindow`, `LowerWindow`, `MinimizeOtherWindows`, `OpenWindowActionMenu`, `ToggleRollWindow`.
+- **Сетка окон:** `TileLeftHalf`, `TileRightHalf`, `TileTopHalf`, `TileBottomHalf`, `TileTopLeftQuarter`, `TileTopRightQuarter`, `TileBottomLeftQuarter`, `TileBottomRightQuarter`, `TileLeftThird`, `TileCenterThird`, `TileRightThird`, `TileLeftTwoThirds`, `TileRightTwoThirds`, `TileCyclePreset`.
+- **Скриншоты и инструменты:** `CaptureRegion`, `CaptureScreen`, `CaptureActiveWindow`, `CapturePin`, `CaptureOcr`, `CaptureScrolling`, `TogglePinClickThrough`, `OpenScreenshotHistory`, `ToggleLauncher`, `OpenImageEditor`, `KillActiveProcess`, `KillProcessByClick`.
 
-По умолчанию назначены следующие сочетания:
+По умолчанию в `[hotkeys]` назначены следующие 22 сочетания:
 
 | Сочетание | Действие |
 | --- | --- |
@@ -229,15 +257,21 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `Alt+PrintScreen` | `CaptureActiveWindow` |
 | `Ctrl+Shift+PrintScreen` | `CapturePin` |
 | `Alt+Shift+PrintScreen` | `CaptureOcr` |
+| `Ctrl+Alt+PrintScreen` | `CaptureScrolling` |
+| `Ctrl+Alt+Shift+T` | `TogglePinClickThrough` |
 | `Ctrl+PrintScreen` | `OpenScreenshotHistory` |
 | `Win+F` | `ToggleLauncher` |
 | `Win+Shift+E` | `OpenImageEditor` |
 | `Win+Shift+A` | `OpenWindowActionMenu` |
 | `Win+Shift+R` | `ToggleRollWindow` |
+| `Ctrl+Alt+F4` | `KillActiveProcess` |
+| `Win+Alt+F4` | `KillProcessByClick` |
 
-Действия `ToggleCompactBorderless`, `LowerWindow` и `MinimizeOtherWindows` по умолчанию не назначены. Они могут быть назначены в настройках или использоваться как действия мыши в WindowSnap.
+По умолчанию в `[chord_bindings]` (при включённом `enable_hotkey_chords` и префиксе `Ctrl+Alt+Space`) назначены 12 клавиш: `T` (`ToggleAlwaysOnTop`), `B` (`ToggleBorderlessFullscreen`), `F` (`ToggleCompactBorderless`), `C` (`CenterWindow`), `M` (`MinimizeToTray`), `S` (`SwapMonitorWindows`), `N` (`MoveToNextMonitor`), `P` (`MoveToPrevMonitor`), `R` (`ToggleRollWindow`), `L` (`LowerWindow`), `O` (`MinimizeOtherWindows`), `G` (`TileCyclePreset`).
 
-Сочетания обрабатываются с срабатыванием по нажатию и отпусканию, автоповтор при зажатии игнорируется. Если комбинация занята другой программой, приложение пытается использовать низкоуровневый перехват и одно раз сообщает о конфликте.
+Действия сетки (`Tile*`), `ToggleCompactBorderless`, `LowerWindow` и `MinimizeOtherWindows` в `[hotkeys]` по умолчанию не назначены — их можно назначить вручную в настройках, через аккорды или как действия мыши в WindowSnap.
+
+Сочетания обрабатываются со срабатыванием по нажатию и отпусканию, автоповтор при зажатии игнорируется. Если комбинация занята другой программой, приложение пытается использовать низкоуровневый перехват и один раз сообщает о конфликте.
 
 ## 7. Пример
 

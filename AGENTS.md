@@ -10,7 +10,7 @@ Easilith is a native Windows 10/11 desktop utility written in pure Rust against 
 - **Single Binary, Ephemeral UI Processes:**
   - `easilith.exe` — resident background daemon (target 3–6 MB working set, `0.0%` idle CPU; `--autostart` applies silent startup behavior).
   - `easilith.exe --settings` — ephemeral Win32 Settings GUI process communicating with the daemon over a single-instance Named Pipe (`src/ipc.rs`). When `--settings` closes, 100% of UI memory and GDI/USER handles are reclaimed by Windows.
-  - Heavy / on-demand tool windows run in dedicated ephemeral child processes (`--history`, `--viewer` / `--shot-viewer`, `--shot-editor`, `--shot-region`, `--shot-screen`, `--shot-window`, `--toast`) so closing them immediately releases all decoded frames, GDI/DIB buffers, and handles back to Windows.
+  - Heavy / on-demand tool windows run in dedicated ephemeral child processes (`--history`, `--viewer` / `--shot-viewer`, `--editor` / `--shot-editor`, `--shot-region`, `--shot-screen`, `--shot-window`, `--shot-pin`, `--shot-ocr`, `--shot-scroll`, `--color-picker`, `--kill-pick`, `--toast`) so closing them immediately releases all decoded frames, GDI/DIB buffers, and handles back to Windows.
 
 ---
 
@@ -39,7 +39,7 @@ Easilith is a native Windows 10/11 desktop utility written in pure Rust against 
   - Entered via `SettingsDialogState::enter_module(module)` and exited via `leave_module()` (back button / `Esc`), resizing the window to `active_client_size()` with Win11 dark DWM frame and Per-Monitor DPI v2 scaling (`WM_DPICHANGED` + `AdjustWindowRectExForDpi`).
   - Contains the back button, master enable toggle with live status/RAM badge, all module-specific settings/pickers/sub-lists/hotkeys (instant-apply on change via `core.apply_config_immediately(...)`), and `"По умолчанию"` (resets ONLY that module via `reset_module_to_default(module)`).
   - Any state change (config edit, IPC `RuntimeState` / `ApplyResult` / `InputCaptured*` / `WindowHistoryCleared`) repaints open windows via `invalidate_all_windows(&core)`.
-- **Heavy Tool Windows:** Dedicated media/browsing tools (Screenshot History `--history` / `run_history_process`, Image Viewer `--viewer`, Annotation Editor `--shot-editor`) MUST remain separate ephemeral child processes, never embedded inside the daemon or settings overview.
+- **Heavy Tool Windows:** Dedicated media/browsing tools (Screenshot History `--history` / `run_history_process`, Image Viewer `--viewer`, Image/Annotation Editor `--editor` / `--shot-editor`, Capture/OCR/Pin/Scroll overlays, Color Picker `--color-picker`, Process Killer picker `--kill-pick`) MUST remain separate ephemeral child processes, never embedded inside the daemon or settings overview.
 
 When adding or modifying a module, follow the dedicated skill at `.agents/skills/easilith-module/SKILL.md`.
 
@@ -51,16 +51,17 @@ When adding or modifying a module, follow the dedicated skill at `.agents/skills
   - Always extract needed data into local variables, drop the borrow, call Win32, and re-borrow if needed.
 - **RAII Resource Cleanup:** Wrap GDI/USER resources (`UiFonts`, `Canvas`, `HICON`) so `DeleteObject` / `DestroyIcon` / `DeleteDC` run deterministically on `Drop` and on `WM_DPICHANGED` font recreation.
 - **Per-Monitor DPI v2:** Always query `GetDpiForWindow(hwnd)` and compute logical-to-physical pixels via `scale(px, dpi)`. Never hardcode 96-DPI pixel coordinates without scaling.
-- **TOML Serialization (`src/ipc.rs`, `src/config.rs`):** In `WireEnvelope` and `AppConfig`, ALL scalar fields MUST be declared **before** any `Option<Struct>` / map / table fields (`toml` crate rejects scalars serialized after tables).
+- **Consistent Win32 FFI Declarations:** When declaring raw `extern "system"` Win32 functions across multiple modules (e.g. `OpenProcessToken`), keep identical parameter/return types across the crate to avoid `clashing_extern_declarations` warnings.
+- **TOML Serialization (`src/ipc.rs`, `src/config/mod.rs`):** In `WireEnvelope` and `AppConfig`, ALL scalar fields MUST be declared **before** any `Option<Struct>` / map / table / array-of-tables fields (`toml` crate rejects scalars serialized after tables).
 - **Security & Storage:**
-  - Clamp and validate every config field in `AppConfig::sanitize()` (`src/config.rs`).
+  - Clamp and validate every config field in `AppConfig::sanitize()` (`src/config/mod.rs`).
   - Protect Named Pipes, Mutexes, and Shared Memory with Protected DACL + High-Integrity SDDL (`src/ipc.rs`).
-  - Validate user-chosen file/folder paths against symlinks/reparse points and TOCTOU races (`src/screenshots/io.rs`, `src/config.rs`).
+  - Validate user-chosen file/folder paths against symlinks/reparse points and TOCTOU races (`src/screenshots/io.rs`, `src/config/fs_io.rs`).
   - Keep SQLite (`src/storage.rs`) strictly bounded with row quotas/TTL, zero PII, zero image BLOBs, and zero raw telemetry ticks.
 
 ---
 
 ## 5. Release & Versioning
-- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump both `Cargo.toml` (`version = "X.Y.Z"`) and `build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`) together.
+- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump `Cargo.toml` (`version = "X.Y.Z"`), `build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`), and the version badge in `README.md` together.
 - Follow `.agents/skills/easilith-release-version/SKILL.md` for SemVer bumps and release checklist verification.
 

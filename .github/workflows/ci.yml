@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml and build.rs manifest versions match
+        shell: pwsh
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $ver = $Matches[1]
+          $buildRs = Get-Content -Raw build.rs
+          $expected = "version=""$ver.0"""
+          if (-not $buildRs.Contains($expected)) {
+            throw "build.rs APP_MANIFEST does not contain $expected (Cargo.toml version is $ver)"
+          }
+          Write-Host "Version sync OK: $ver"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --all-targets
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release

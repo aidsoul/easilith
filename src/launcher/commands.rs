@@ -1146,6 +1146,10 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
     use std::process::{Command, Stdio};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY,
+    };
     use windows::Win32::UI::Shell::SHEmptyRecycleBinW;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
@@ -1154,7 +1158,6 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
     #[link(name = "user32")]
     extern "system" {
         fn LockWorkStation() -> i32;
-        fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
     }
 
     #[link(name = "powrprof")]
@@ -1163,11 +1166,43 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const VK_VOLUME_MUTE: u8 = 0xAD;
-    const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
-    const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
-    const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
-    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_VOLUME_MUTE: u16 = 0xAD;
+    const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+    const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+    const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+
+    fn send_media_vk(vk: u16) {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        // SAFETY: Passes a valid array of two KEYBDINPUT structs to SendInput.
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
 
     match cmd_id {
         "lock" => {
@@ -1291,31 +1326,19 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
             Ok(())
         }
         "mute" => {
-            unsafe {
-                keybd_event(VK_VOLUME_MUTE, 0, 0, 0);
-                keybd_event(VK_VOLUME_MUTE, 0, KEYEVENTF_KEYUP, 0);
-            }
+            send_media_vk(VK_VOLUME_MUTE);
             Ok(())
         }
         "media_play" => {
-            unsafe {
-                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, 0);
-                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_KEYUP, 0);
-            }
+            send_media_vk(VK_MEDIA_PLAY_PAUSE);
             Ok(())
         }
         "media_next" => {
-            unsafe {
-                keybd_event(VK_MEDIA_NEXT_TRACK, 0, 0, 0);
-                keybd_event(VK_MEDIA_NEXT_TRACK, 0, KEYEVENTF_KEYUP, 0);
-            }
+            send_media_vk(VK_MEDIA_NEXT_TRACK);
             Ok(())
         }
         "media_prev" => {
-            unsafe {
-                keybd_event(VK_MEDIA_PREV_TRACK, 0, 0, 0);
-                keybd_event(VK_MEDIA_PREV_TRACK, 0, KEYEVENTF_KEYUP, 0);
-            }
+            send_media_vk(VK_MEDIA_PREV_TRACK);
             Ok(())
         }
         "reload_config" => {

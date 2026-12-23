@@ -1,4 +1,4 @@
-use crate::config::{utf16_eq_ascii, AppConfig};
+use crate::config::{query_pid_exe_name, utf16_eq_ascii, AppConfig};
 use crate::diag_log;
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_monitor_for_window, get_primary_monitor};
@@ -14,7 +14,7 @@ use std::mem::size_of;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use windows::core::{s, w, PCWSTR, PWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -31,8 +31,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
@@ -228,45 +227,6 @@ fn is_non_target_window_class_utf16(class_utf16: &[u16]) -> bool {
     NON_TARGET_WINDOW_CLASSES
         .iter()
         .any(|&c| utf16_eq_ascii(class_utf16, c))
-}
-
-/// Queries executable file name using least-privilege `PROCESS_QUERY_LIMITED_INFORMATION`.
-fn query_pid_exe_name(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            hproc,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        )
-        .is_ok();
-        let _ = CloseHandle(hproc);
-        if !ok || size == 0 {
-            return None;
-        }
-        let wide = &buf[..(size as usize).min(buf.len())];
-        let name_start = wide
-            .iter()
-            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
-        let name_wide = &wide[name_start..];
-        if name_wide.is_empty() {
-            return None;
-        }
-        let exe = String::from_utf16_lossy(name_wide);
-        if exe.is_empty() {
-            None
-        } else {
-            Some(exe)
-        }
-    }
 }
 
 struct UwpChildTargetCtx {

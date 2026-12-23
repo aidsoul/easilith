@@ -3049,13 +3049,30 @@ unsafe fn free_hglobal(h: HGLOBAL) {
     }
 }
 
+fn is_safe_external_uri(uri: &str) -> bool {
+    if uri.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    let has_https = trimmed.len() > 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://");
+    let has_mailto = trimmed.len() > 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"mailto:");
+    has_https || has_mailto
+}
+
 /// Launches an external `https://` or `mailto:` URI via `ShellExecuteW`.
 /// Must be called with NO active `RefCell` borrow on `SharedSettingsCore`.
 fn open_external_uri(uri: &str) -> bool {
+    if !is_safe_external_uri(uri) {
+        return false;
+    }
+    let trimmed = uri.trim();
     #[cfg(windows)]
     {
         let op = to_wide("open");
-        let target = to_wide(uri);
+        let target = to_wide(trimmed);
         // SAFETY: `op` and `target` are NUL-terminated UTF-16 slices alive for the duration of the call.
         let res = unsafe {
             ShellExecuteW(
@@ -3071,7 +3088,7 @@ fn open_external_uri(uri: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = uri;
+        let _ = trimmed;
         false
     }
 }
@@ -3316,4 +3333,21 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
     let _ = DeleteObject(mem_bmp);
     let _ = DeleteDC(mem_dc);
     state.canvas = canvas;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_uri;
+
+    #[test]
+    fn external_uri_filter_allows_only_https_and_mailto() {
+        assert!(is_safe_external_uri("https://github.com/aidsoul/easilith/releases"));
+        assert!(is_safe_external_uri("mailto:work-aidsoul@outlook.com"));
+        assert!(!is_safe_external_uri("http://example.com"));
+        assert!(!is_safe_external_uri("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_external_uri(r"C:\Windows\System32\calc.exe"));
+        assert!(!is_safe_external_uri("https://github.com/aidsoul\n"));
+        assert!(!is_safe_external_uri("https://"));
+        assert!(!is_safe_external_uri("mailto:"));
+    }
 }

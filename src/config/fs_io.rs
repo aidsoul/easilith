@@ -389,17 +389,15 @@ pub(crate) fn write_atomic_temp_config(target_path: &Path, bytes: &[u8]) -> std:
     ))
 }
 
-/// Resolves only the executable file name (e.g. `"code.exe"`) for `hwnd` in a single Win32 syscall,
-/// extracting the final path segment directly from the stack UTF-16 buffer without retaining full paths.
-pub fn query_window_exe_name(hwnd: HWND) -> Option<String> {
+/// Resolves only the executable file name (e.g. `"code.exe"`) for `pid` using least-privilege
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, extracting the final path segment directly from a stack
+/// UTF-16 buffer without retaining full paths.
+pub fn query_pid_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
     // SAFETY: Uses least-privilege PROCESS_QUERY_LIMITED_INFORMATION and closes handle via CloseHandle.
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-
         let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut size = buf.len() as u32;
@@ -433,5 +431,16 @@ pub fn query_window_exe_name(hwnd: HWND) -> Option<String> {
         }
         Some(exe_name)
     }
+}
+
+/// Resolves only the executable file name (e.g. `"code.exe"`) for `hwnd` in a single Win32 syscall,
+/// extracting the final path segment directly from the stack UTF-16 buffer without retaining full paths.
+pub fn query_window_exe_name(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    // SAFETY: GetWindowThreadProcessId accepts any HWND and writes into stack `pid`.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    query_pid_exe_name(pid)
 }
 

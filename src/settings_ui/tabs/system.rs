@@ -572,7 +572,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
             let sha_label = if upd.has_sha256 {
                 " · SHA-256"
             } else {
-                ""
+                " · нет SHA-256"
             };
             let date_part = upd
                 .published_at
@@ -621,11 +621,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         UpdatePhase::Verifying => (
             format!("Проверка файла v{}...", upd.available_version),
             COL_TEXT_PRIMARY,
-            if upd.has_sha256 {
-                "Проверка контрольной суммы SHA-256 и заголовка PE64".into()
-            } else {
-                "Проверка заголовка PE64".into()
-            },
+            "Проверка контрольной суммы SHA-256 и заголовка PE64".into(),
             COL_TEXT_SECONDARY,
             s(CARD_INNER_RIGHT),
         ),

@@ -67,7 +67,7 @@ fn build_ico_file(kind: AppIconKind, sizes: &[u32]) -> Vec<u8> {
 
 const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.2.0.0" processorArchitecture="*" name="Easilith" type="win32"/>
+  <assemblyIdentity version="1.2.1.0" processorArchitecture="*" name="Easilith" type="win32"/>
   <description>Easilith</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -152,9 +152,11 @@ fn main() {
         }
 
         res.set_manifest(APP_MANIFEST);
-        res.set_language(0x0409);
+        res.set_language(0x0419);
         res.set("ProductName", "Easilith");
         res.set("FileDescription", "Easilith");
+        res.set("CompanyName", "AidSoul");
+        res.set("LegalCopyright", "Copyright (C) 2026 AidSoul");
         res.set("InternalName", "Easilith");
         res.set("OriginalFilename", "easilith.exe");
         res.compile()

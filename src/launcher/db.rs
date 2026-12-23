@@ -2,13 +2,15 @@ use super::index::{
     compute_live_frecency, fold_lower, normalize_path_key, record_frecency_hit,
     strip_folded_prefix_tail, DbItemRow, ItemKind, QueryAliasRow, RamIndex, MAX_INDEX_ENTRIES,
 };
-use crate::config::{reject_symlink_path, resolve_config_path};
-use crate::storage::now_unix_secs;
+use crate::config::{reject_symlink_path, resolve_config_path, resolve_roaming_appdata_dir};
+use crate::storage::{
+    is_corruption_error, now_unix_secs, quarantine_corrupt_db, reject_db_and_sidecar_symlinks,
+};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -100,73 +102,6 @@ impl Drop for LauncherDbWorker {
 // ============================================================================
 // Portable / AppData DB Open, Symlink Guards & Corruption Auto-Recovery
 // ============================================================================
-
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn reject_db_and_sidecar_symlinks(db_path: &Path) -> std::io::Result<()> {
-    reject_symlink_path(db_path, "Refusing to open launcher DB through symlink")?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sidecar_path(db_path, suffix);
-        reject_symlink_path(&sidecar, "Refusing to open launcher DB sidecar through symlink")?;
-    }
-    Ok(())
-}
-
-fn is_corruption_error(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(f, _)
-            if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-    )
-}
-
-fn quarantine_corrupt_db(db_path: &Path) {
-    if reject_db_and_sidecar_symlinks(db_path).is_err() {
-        return;
-    }
-    let stamp = now_unix_secs();
-    if db_path.exists() {
-        for attempt in 0..8u32 {
-            let suffix = if attempt == 0 {
-                format!(".corrupt.{}", stamp)
-            } else {
-                format!(".corrupt.{}.{}", stamp, attempt)
-            };
-            let backup = sidecar_path(db_path, &suffix);
-            if backup.exists()
-                || reject_symlink_path(&backup, "Refusing to quarantine onto symlink").is_err()
-            {
-                continue;
-            }
-            if fs::rename(db_path, &backup).is_ok() {
-                break;
-            }
-        }
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sidecar_path(db_path, suffix);
-        if sidecar.exists() && reject_symlink_path(&sidecar, "symlink sidecar").is_ok() {
-            let _ = fs::remove_file(&sidecar);
-        }
-    }
-}
-
-fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Shell::FOLDERID_RoamingAppData;
-        if let Some(p) = crate::config::query_known_folder_path(&FOLDERID_RoamingAppData) {
-            return Some(p);
-        }
-    }
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
 
 fn open_portable_or_appdata_launcher_db() -> rusqlite::Result<Connection> {
     let portable_path = resolve_config_path(LAUNCHER_DB_NAME);

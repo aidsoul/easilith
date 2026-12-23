@@ -227,6 +227,29 @@ pub struct ModuleRegistry {
     last_reported_hotkey_conflicts: Vec<(u8, u32)>,
 }
 
+/// Deferred Win32 cleanup returned by [`ModuleRegistry::reconcile`].
+/// Call [`ReconcileSideEffects::finish`] strictly AFTER dropping any `RefCell` borrow on
+/// `ModuleRegistry` / `DAEMON_RUNTIME` so synchronous `DestroyWindow` messages cannot re-enter.
+#[must_use]
+#[derive(Default)]
+pub struct ReconcileSideEffects {
+    removed_focus_proxy: Option<FocusProxyWindow>,
+    close_snap_menu: bool,
+    trim_working_set: bool,
+}
+
+impl ReconcileSideEffects {
+    pub fn finish(self) {
+        drop(self.removed_focus_proxy);
+        if self.close_snap_menu {
+            window_snap::close_open_menu();
+        }
+        if self.trim_working_set {
+            ipc::trim_process_working_set();
+        }
+    }
+}
+
 impl ModuleRegistry {
     pub fn start(
         hook_tx: Sender<HookEvent>,
@@ -345,14 +368,12 @@ impl ModuleRegistry {
         CursorGuard::new(Arc::clone(&self.proxy_hwnd_atomic))
     }
 
-    /// Dispatches a native `WM_HOTKEY` event received on `daemon_hwnd`.
-    pub fn dispatch_wm_hotkey(&self, id: i32, shared_cfg: &Arc<RwLock<AppConfig>>) {
-        let Some(ctrl) = self.screenshot_hotkeys.as_ref() else {
-            return;
-        };
-        if let Some(action) = ctrl.action_for_id(id) {
-            dispatch_screenshot_if_enabled(action, shared_cfg);
-        }
+    /// Resolves a native `WM_HOTKEY` ID to its `CommandAction` without invoking Win32 side effects
+    /// so the caller can drop any `RefCell` borrow before dispatching screenshot capture.
+    pub fn hotkey_action_for_id(&self, id: i32) -> Option<CommandAction> {
+        self.screenshot_hotkeys
+            .as_ref()
+            .and_then(|ctrl| ctrl.action_for_id(id))
     }
 
     pub fn toggle_launcher(&self) {
@@ -380,14 +401,18 @@ impl ModuleRegistry {
 
     /// Reconciles all dynamic subsystems against the latest `AppConfig`.
     /// Must be called on the daemon's main Win32 UI thread.
+    /// Returns [`ReconcileSideEffects`] whose `.finish()` MUST be called after dropping any
+    /// `RefCell` borrow on `ModuleRegistry` / `DAEMON_RUNTIME`.
+    #[must_use]
     pub fn reconcile(
         &mut self,
         shared_cfg: &Arc<RwLock<AppConfig>>,
         free_cursor_active: &Arc<AtomicBool>,
-    ) {
+    ) -> ReconcileSideEffects {
+        let mut side_effects = ReconcileSideEffects::default();
         let cfg = match shared_cfg.read() {
             Ok(guard) => guard.clone(),
-            Err(_) => return,
+            Err(_) => return side_effects,
         };
 
         let mut unloaded_any = false;
@@ -429,7 +454,7 @@ impl ModuleRegistry {
         crate::window_memory::sync_window_memory_config(&cfg);
         window_snap::sync_window_snap_config(&cfg);
         if !cfg.enable_window_snap_module {
-            window_snap::close_open_menu();
+            side_effects.close_snap_menu = true;
             hooks::abort_snap_drag();
         }
         if !cfg.enable_process_killer_module {
@@ -531,14 +556,14 @@ impl ModuleRegistry {
         if !cfg.enable_free_cursor_module {
             free_cursor_active.store(false, Ordering::SeqCst);
             self.proxy_hwnd_atomic.store(0, Ordering::Release);
-            if self.focus_proxy.take().is_some() {
+            side_effects.removed_focus_proxy = self.focus_proxy.take();
+            if side_effects.removed_focus_proxy.is_some() {
                 unloaded_any = true;
             }
         }
 
-        if unloaded_any {
-            ipc::trim_process_working_set();
-        }
+        side_effects.trim_working_set = unloaded_any;
+        side_effects
     }
 
     /// Reconciles only `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks (used when interactive capture

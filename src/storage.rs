@@ -1,8 +1,7 @@
-use crate::config::{reject_symlink_path, resolve_config_path};
+use crate::config::{reject_symlink_path, resolve_config_path, resolve_roaming_appdata_dir};
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -41,40 +40,6 @@ const MAX_COORD_ABS: i32 = 65_536;
 //   - Volatile Win32 handles/state (HWND, PID, HMONITOR, active ClipCursor/Borderless state) -> RAM only
 //   - PII & secrets (window titles, clipboard contents, keystroke logs, raw `C:\Users\...` exe paths)
 //   - Bootstrap daemon settings & module switches -> atomic `config.toml` only
-
-#[repr(C)]
-struct RawGuid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-// Official Win32 FOLDERID_RoamingAppData: {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
-#[cfg(windows)]
-const FOLDERID_ROAMING_APPDATA: RawGuid = RawGuid {
-    data1: 0x3EB6_85DB,
-    data2: 0x65F9,
-    data3: 0x4CF6,
-    data4: [0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D],
-};
-
-#[cfg(windows)]
-#[link(name = "shell32")]
-extern "system" {
-    fn SHGetKnownFolderPath(
-        rfid: *const RawGuid,
-        dw_flags: u32,
-        h_token: *mut c_void,
-        ppsz_path: *mut *mut u16,
-    ) -> i32;
-}
-
-#[cfg(windows)]
-#[link(name = "ole32")]
-extern "system" {
-    fn CoTaskMemFree(pv: *mut c_void);
-}
 
 #[inline]
 pub fn now_unix_secs() -> u64 {
@@ -363,54 +328,13 @@ pub fn storage_worker_overhead_bytes() -> u64 {
 // Portable/AppData Path Resolution, Symlink Guards & Corruption Auto-Recovery
 // ============================================================================
 
-fn resolve_roaming_appdata_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut raw_ptr: *mut u16 = std::ptr::null_mut();
-        // SAFETY: Queries FOLDERID_RoamingAppData for the current user and frees Shell32 buffer.
-        let hr = unsafe {
-            SHGetKnownFolderPath(
-                &FOLDERID_ROAMING_APPDATA,
-                0,
-                std::ptr::null_mut(),
-                &mut raw_ptr,
-            )
-        };
-        if hr >= 0 && !raw_ptr.is_null() {
-            // SAFETY: `raw_ptr` is a valid null-terminated UTF-16 string allocated by Shell32.
-            let path = unsafe {
-                let mut len = 0usize;
-                while len < 32_768 && *raw_ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(raw_ptr, len);
-                let resolved = String::from_utf16_lossy(slice);
-                CoTaskMemFree(raw_ptr.cast());
-                resolved
-            };
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        } else if !raw_ptr.is_null() {
-            // SAFETY: Releases non-null COM buffer even on non-zero HRESULT.
-            unsafe {
-                CoTaskMemFree(raw_ptr.cast());
-            }
-        }
-    }
-
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_db_and_sidecar_symlinks(db_path: &Path) -> std::io::Result<()> {
+pub(crate) fn reject_db_and_sidecar_symlinks(db_path: &Path) -> std::io::Result<()> {
     reject_symlink_path(db_path, "Refusing to open SQLite DB through a symbolic link")?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = sidecar_path(db_path, suffix);
@@ -422,7 +346,7 @@ fn reject_db_and_sidecar_symlinks(db_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_corruption_error(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_corruption_error(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::SqliteFailure(f, _)
@@ -432,7 +356,7 @@ fn is_corruption_error(err: &rusqlite::Error) -> bool {
 
 /// Safely quarantines a corrupted database file (and removes stale WAL/SHM/journal sidecars)
 /// so Easilith can automatically recreate a clean database instead of failing silently forever.
-fn quarantine_corrupt_db(db_path: &Path) {
+pub(crate) fn quarantine_corrupt_db(db_path: &Path) {
     crate::diag_log::log_warn(
         "storage",
         format!("Quarantining corrupt SQLite DB at {}", db_path.display()),

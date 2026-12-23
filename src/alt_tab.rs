@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx, EnumWindows, GetAncestor,
@@ -409,18 +410,33 @@ unsafe fn handle_alttab_step(direction: usize) {
     if !has_overlays {
         // Mask the held Alt key with a harmless VK_NONAME tap so releasing Alt after
         // swallowing Tab does not activate the previously focused app's menu bar.
-        keybd_event(
-            0xFC,
-            0,
-            KEYBD_EVENT_FLAGS(0),
-            crate::hooks::EASILITH_WIN_MASK_EXTRA,
-        );
-        keybd_event(
-            0xFC,
-            0,
-            KEYEVENTF_KEYUP,
-            crate::hooks::EASILITH_WIN_MASK_EXTRA,
-        );
+        let mask_inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFC),
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: crate::hooks::EASILITH_WIN_MASK_EXTRA,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0xFC),
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: crate::hooks::EASILITH_WIN_MASK_EXTRA,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&mask_inputs, std::mem::size_of::<INPUT>() as i32);
 
         let items = collect_switchable_windows();
         if items.is_empty() {

@@ -622,6 +622,9 @@ pub(super) unsafe fn open_and_select_in_explorer(path: &str) -> bool {
         }
     }
     // Fallback via kernel-verified %SystemRoot%\explorer.exe /select,"<path>".
+    if path.is_empty() || path.contains('"') || path.chars().any(|c| c.is_control()) {
+        return false;
+    }
     let explorer_path = crate::config::windows_directory().join("explorer.exe");
     let arg = format!("/select,\"{}\"", path);
     shell_execute_path(

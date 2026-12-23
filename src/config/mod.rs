@@ -19,11 +19,13 @@ use fs_io::format_toml_parse_error;
 use fs_io::audit_raw_hotkeys_toml;
 use fs_io::try_save_config_bytes;
 pub(crate) use fs_io::resolve_config_path;
+pub(crate) use fs_io::resolve_roaming_appdata_dir;
 pub(crate) use fs_io::resolve_appdata_config_path;
 pub use fs_io::default_screenshots_dir;
 pub use fs_io::fallback_screenshots_dir;
 #[cfg(windows)]
 pub(crate) use fs_io::query_known_folder_path;
+pub use fs_io::query_pid_exe_name;
 pub use fs_io::query_window_exe_name;
 pub use autostart::validate_autostart_location;
 pub use autostart::sync_autostart_nonblocking;

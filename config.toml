@@ -1,6 +1,7 @@
 enable_titlebar_gestures = true
 enable_hotkeys = true
 enable_free_cursor_module = true
+enable_cursor_edge_smoothing = true
 enable_alt_tab_module = true
 enable_screenshots_module = true
 enable_image_viewer_module = true
@@ -16,6 +17,8 @@ enable_clipboard_history = false
 clipboard_history_max_items = 25
 clipboard_history_ttl_minutes = 60
 clipboard_history_max_entry_bytes = 16384
+enable_process_killer_module = true
+process_killer_show_toast = true
 image_viewer_single_instance = true
 image_viewer_wheel_mode = "zoom"
 image_viewer_checkerboard = true
@@ -23,7 +26,7 @@ image_editor_cut_transparent = true
 image_editor_checkerboard = true
 image_editor_launch_mode = "clipboard_or_blank"
 image_editor_default_format = "Png"
-enable_secondary_taskbar_fade = true
+enable_secondary_taskbar_fade = false
 secondary_taskbar_idle_alpha = 1
 secondary_taskbar_leave_delay_ms = 200
 secondary_taskbar_monitor_mode = "AllSecondary"
@@ -43,10 +46,15 @@ opacity_down_trigger = "WheelDown"
 free_cursor_interval_ms = 16
 run_at_startup = true
 auto_create_start_menu_shortcuts = true
+auto_check_updates = true
+last_update_check_unix = 0
+skipped_update_version = ""
 alt_tab_mode = "System"
 alt_tab_monitor_id = ""
 remember_window_positions = true
+window_memory_restore_after_wake = true
 enable_window_snap_module = true
+enable_app_profiles_module = true
 window_snap_enabled = true
 window_snap_distance_px = 10
 window_snap_to_screen = true
@@ -58,6 +66,9 @@ window_snap_rmb_action = "resize_window"
 window_snap_mmb_action = "open_action_menu"
 window_snap_x1_action = "none"
 window_snap_x2_action = "none"
+enable_hotkey_chords = false
+chord_prefix_hotkey = "Ctrl+Alt+Space"
+chord_timeout_ms = 1500
 excluded_classes = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"]
 window_memory_exclusions = [
     "explorer.exe",
@@ -67,6 +78,7 @@ window_memory_exclusions = [
     "StartMenuExperienceHost.exe",
     "TextInputHost.exe",
 ]
+process_killer_protected_exes = []
 
 [hotkeys]
 "Alt+Backquote" = "ToggleFreeCursor"
@@ -82,11 +94,29 @@ window_memory_exclusions = [
 "Alt+PrintScreen" = "CaptureActiveWindow"
 "Ctrl+Shift+PrintScreen" = "CapturePin"
 "Alt+Shift+PrintScreen" = "CaptureOcr"
+"Ctrl+Alt+PrintScreen" = "CaptureScrolling"
+"Ctrl+Alt+Shift+T" = "TogglePinClickThrough"
 "Ctrl+PrintScreen" = "OpenScreenshotHistory"
 "Win+F" = "ToggleLauncher"
 "Win+Shift+E" = "OpenImageEditor"
 "Win+Shift+A" = "OpenWindowActionMenu"
 "Win+Shift+R" = "ToggleRollWindow"
+"Ctrl+Alt+F4" = "KillActiveProcess"
+"Win+Alt+F4" = "KillProcessByClick"
+
+[chord_bindings]
+"T" = "ToggleAlwaysOnTop"
+"B" = "ToggleBorderlessFullscreen"
+"F" = "ToggleCompactBorderless"
+"C" = "CenterWindow"
+"M" = "MinimizeToTray"
+"S" = "SwapMonitorWindows"
+"N" = "MoveToNextMonitor"
+"P" = "MoveToPrevMonitor"
+"R" = "ToggleRollWindow"
+"L" = "LowerWindow"
+"O" = "MinimizeOtherWindows"
+"G" = "TileCyclePreset"
 
 # Примеры пользовательских алиасов и сниппетов (Win+F):
 # [[launcher_aliases]]

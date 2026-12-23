@@ -3,12 +3,12 @@ use crate::diag_log;
 use crate::ipc::{UpdatePhase, UpdateStatusSnapshot};
 use crate::ui_common::{to_wide, toast};
 use std::collections::BTreeMap;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::mem::size_of;
 #[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,10 @@ const MAX_REDIRECTS: usize = 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -63,37 +67,82 @@ pub struct ReleaseInfo {
     pub sha256_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyUpdateArgs {
     pub wait_pid: u32,
+    pub staged_exe: PathBuf,
     pub target_exe: PathBuf,
+    pub expected_sha256: String,
     pub relaunch_settings: bool,
+    pub de_elevate_relaunch: bool,
 }
 
+/// Parses CLI arguments following `--apply-update`.
+/// Requires `--staged`, `--target`, and a valid 64-character hex `--sha256`.
+pub fn parse_apply_update_cli<I>(iter: I) -> Option<ApplyUpdateArgs>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut args = iter.into_iter();
+    let mut wait_pid: u32 = 0;
+    let mut staged_exe: Option<PathBuf> = None;
+    let mut target_exe: Option<PathBuf> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut relaunch_settings = false;
+    let mut de_elevate_relaunch = false;
+
+    while let Some(sub) = args.next() {
+        let Some(flag) = sub.to_str() else {
+            continue;
+        };
+        if flag.eq_ignore_ascii_case("--wait-pid") {
+            wait_pid = args
+                .next()
+                .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                .unwrap_or(0);
+        } else if flag.eq_ignore_ascii_case("--staged") {
+            staged_exe = args
+                .next()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        } else if flag.eq_ignore_ascii_case("--target") {
+            target_exe = args
+                .next()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        } else if flag.eq_ignore_ascii_case("--sha256") {
+            expected_sha256 = args
+                .next()
+                .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| is_hex_sha256(s));
+        } else if flag.eq_ignore_ascii_case("--relaunch-settings") {
+            relaunch_settings = true;
+        } else if flag.eq_ignore_ascii_case("--de-elevate") {
+            de_elevate_relaunch = true;
+        }
+    }
+
+    Some(ApplyUpdateArgs {
+        wait_pid,
+        staged_exe: staged_exe?,
+        target_exe: target_exe?,
+        expected_sha256: expected_sha256?,
+        relaunch_settings,
+        de_elevate_relaunch,
+    })
+}
+
+#[derive(Default)]
 struct UpdaterInternal {
     snapshot: UpdateStatusSnapshot,
     release: Option<ReleaseInfo>,
     staged_path: Option<PathBuf>,
+    staged_sha256: Option<String>,
     relaunch_settings: bool,
     worker_active: bool,
     apply_in_progress: bool,
     pending_check_ts: Option<u64>,
     last_toast_version: String,
-}
-
-impl Default for UpdaterInternal {
-    fn default() -> Self {
-        Self {
-            snapshot: UpdateStatusSnapshot::default(),
-            release: None,
-            staged_path: None,
-            relaunch_settings: false,
-            worker_active: false,
-            apply_in_progress: false,
-            pending_check_ts: None,
-            last_toast_version: String::new(),
-        }
-    }
 }
 
 pub struct UpdateManager {
@@ -135,6 +184,7 @@ impl UpdateManager {
                 };
                 g.release = None;
                 g.staged_path = None;
+                g.staged_sha256 = None;
                 changed = true;
             }
             g.snapshot.clone()
@@ -147,14 +197,18 @@ impl UpdateManager {
         snap
     }
 
-    pub fn take_ready_to_apply(&self) -> Option<(PathBuf, bool)> {
+    pub fn take_ready_to_apply(&self) -> Option<(PathBuf, String, bool)> {
         let mut g = self.inner.lock().ok()?;
         if g.snapshot.phase != UpdatePhase::ReadyToApply || g.apply_in_progress {
             return None;
         }
         let path = g.staged_path.clone()?;
+        let sha256 = g.staged_sha256.clone()?;
+        if !is_hex_sha256(&sha256) {
+            return None;
+        }
         g.apply_in_progress = true;
-        Some((path, g.relaunch_settings))
+        Some((path, sha256, g.relaunch_settings))
     }
 
     pub fn revert_apply_error(&self, err_msg: String) {
@@ -208,6 +262,7 @@ impl UpdateManager {
                             g.worker_active = false;
                             g.pending_check_ts = Some(checked_at);
                             g.staged_path = None;
+                            g.staged_sha256 = None;
                             if silent_background && skip_match {
                                 g.release = None;
                                 g.snapshot = UpdateStatusSnapshot {
@@ -248,7 +303,7 @@ impl UpdateManager {
                             let details = if rel.sha256_url.is_some() {
                                 "Нажмите на уведомление, чтобы открыть «Система» и установить обновление (SHA-256)."
                             } else {
-                                "Нажмите на уведомление, чтобы открыть «Система» и установить обновление."
+                                "В релизе нет файла SHA-256 — откройте «Система», чтобы перейти на GitHub."
                             };
                             toast::notify_background_toast(
                                 &toast::toast_update(&format!("v{}", rel.version), details)
@@ -263,6 +318,7 @@ impl UpdateManager {
                             g.pending_check_ts = Some(checked_at);
                             g.release = None;
                             g.staged_path = None;
+                            g.staged_sha256 = None;
                             g.snapshot = UpdateStatusSnapshot {
                                 phase: UpdatePhase::UpToDate,
                                 checked_at_unix: checked_at,
@@ -310,8 +366,9 @@ impl UpdateManager {
             }
             g.relaunch_settings = relaunch_settings;
             if g.snapshot.phase == UpdatePhase::ReadyToApply {
-                if let Some(path) = g.staged_path.as_ref() {
-                    if path.is_file() {
+                if let (Some(path), Some(sha)) = (g.staged_path.as_ref(), g.staged_sha256.as_deref())
+                {
+                    if path.is_file() && is_hex_sha256(sha) {
                         post_daemon_msg(self.daemon_hwnd_raw, WM_APP_UPDATE_APPLY_NOW);
                         return;
                     }
@@ -326,6 +383,7 @@ impl UpdateManager {
             };
             g.worker_active = true;
             g.staged_path = None;
+            g.staged_sha256 = None;
             g.snapshot.phase = UpdatePhase::Downloading;
             g.snapshot.downloaded_bytes = 0;
             g.snapshot.total_bytes = rel.exe_size;
@@ -343,12 +401,13 @@ impl UpdateManager {
             .name("easilith-update-dl".into())
             .spawn(move || {
                 match download_and_verify_release(&release, &inner, hwnd_raw) {
-                    Ok((staged_path, sha256_verified)) => {
+                    Ok((staged_path, verified_sha256)) => {
                         if let Ok(mut g) = inner.lock() {
                             g.worker_active = false;
                             g.staged_path = Some(staged_path);
+                            g.staged_sha256 = Some(verified_sha256);
                             g.snapshot.phase = UpdatePhase::ReadyToApply;
-                            g.snapshot.sha256_verified = sha256_verified;
+                            g.snapshot.sha256_verified = true;
                             g.snapshot.error.clear();
                         }
                         post_daemon_msg(hwnd_raw, WM_APP_UPDATE_STATE);
@@ -359,6 +418,7 @@ impl UpdateManager {
                         if let Ok(mut g) = inner.lock() {
                             g.worker_active = false;
                             g.staged_path = None;
+                            g.staged_sha256 = None;
                             g.snapshot.phase = UpdatePhase::Error;
                             g.snapshot.error = err;
                         }
@@ -487,14 +547,21 @@ pub fn is_target_dir_writable(target_exe: &Path) -> bool {
     }
 }
 
-/// Launches the verified staged binary with `--apply-update`, automatically requesting UAC
-/// (`runas`) only when `<target_exe>` resides in a directory that denies write access.
+/// Launches the currently installed trusted executable with `--apply-update`, automatically
+/// requesting UAC (`runas`) only when `<target_exe>` resides in a directory that denies write access.
+/// Elevating `target_exe` instead of the user-writable `staged_path` closes the pre-UAC TOCTOU swap
+/// window; the updater then opens `staged_path` with `FILE_SHARE_READ` only and re-verifies SHA-256
+/// and PE64 headers in a single locked streaming pass before replacing `target_exe`.
 pub fn spawn_apply_update(
     staged_path: &Path,
     target_exe: &Path,
+    expected_sha256: &str,
     daemon_pid: u32,
     relaunch_settings: bool,
 ) -> Result<(), String> {
+    if !is_hex_sha256(expected_sha256) {
+        return Err("Отсутствует корректная контрольная сумма SHA-256 для установки обновления.".into());
+    }
     reject_symlink_path(staged_path, "Небезопасный путь к загруженному файлу обновления")
         .map_err(|e| e.to_string())?;
     reject_symlink_path(target_exe, "Небезопасный путь к текущему исполняемому файлу")
@@ -502,12 +569,16 @@ pub fn spawn_apply_update(
 
     let needs_elevation = !is_target_dir_writable(target_exe);
     if !needs_elevation {
-        let mut cmd = Command::new(staged_path);
+        let mut cmd = Command::new(target_exe);
         cmd.arg("--apply-update")
             .arg("--wait-pid")
             .arg(daemon_pid.to_string())
+            .arg("--staged")
+            .arg(staged_path)
             .arg("--target")
-            .arg(target_exe);
+            .arg(target_exe)
+            .arg("--sha256")
+            .arg(expected_sha256);
         if relaunch_settings {
             cmd.arg("--relaunch-settings");
         }
@@ -522,7 +593,15 @@ pub fn spawn_apply_update(
     } else {
         #[cfg(windows)]
         {
-            launch_elevated_apply_update(staged_path, target_exe, daemon_pid, relaunch_settings)
+            let de_elevate_relaunch = !crate::ipc::is_process_elevated();
+            launch_elevated_apply_update(
+                staged_path,
+                target_exe,
+                expected_sha256,
+                daemon_pid,
+                relaunch_settings,
+                de_elevate_relaunch,
+            )
         }
         #[cfg(not(windows))]
         {
@@ -564,9 +643,13 @@ fn quote_win32_arg(s: &str) -> String {
 fn launch_elevated_apply_update(
     staged_path: &Path,
     target_exe: &Path,
+    expected_sha256: &str,
     daemon_pid: u32,
     relaunch_settings: bool,
+    de_elevate_relaunch: bool,
 ) -> Result<(), String> {
+    use windows::Win32::Foundation::GetLastError;
+
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
@@ -578,22 +661,24 @@ fn launch_elevated_apply_update(
             n_show_cmd: i32,
         ) -> isize;
     }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetLastError() -> u32;
-    }
 
     let mut params = format!(
-        "--apply-update --wait-pid {} --target {}",
+        "--apply-update --wait-pid {} --staged {} --target {} --sha256 {}",
         daemon_pid,
-        quote_win32_arg(&target_exe.to_string_lossy())
+        quote_win32_arg(&staged_path.to_string_lossy()),
+        quote_win32_arg(&target_exe.to_string_lossy()),
+        expected_sha256,
     );
     if relaunch_settings {
         params.push_str(" --relaunch-settings");
     }
+    if de_elevate_relaunch {
+        params.push_str(" --de-elevate");
+    }
 
+    // Elevate the trusted installed `target_exe` (never the user-writable `staged_path`).
     let verb = to_wide("runas");
-    let file = to_wide(&staged_path.to_string_lossy());
+    let file = to_wide(&target_exe.to_string_lossy());
     let args = to_wide(&params);
 
     let res = unsafe {
@@ -609,7 +694,7 @@ fn launch_elevated_apply_update(
     if res > 32 {
         Ok(())
     } else {
-        let err = unsafe { GetLastError() };
+        let err = unsafe { GetLastError().0 };
         if err == 1223 {
             Err("Обновление отменено в окне контроля учётных записей (UAC).".into())
         } else {
@@ -618,9 +703,10 @@ fn launch_elevated_apply_update(
     }
 }
 
-/// Runs inside the staged temporary `.exe --apply-update` child process:
-/// waits for the old daemon to release handles/SQLite WAL, atomically swaps `target_exe`,
-/// and launches the updated `target_exe`.
+/// Runs inside the `--apply-update` child process:
+/// waits for the old daemon to release handles/SQLite WAL, verifies and atomically swaps
+/// `target_exe` from a locked handle to `staged_exe`, and relaunches `target_exe` at the
+/// user's original privilege level.
 pub fn run_apply_update_process(args: ApplyUpdateArgs) -> windows::core::Result<()> {
     if let Err(err) = apply_update_inner(&args) {
         diag_log::log_error("updater", format!("Apply update failed: {}", err));
@@ -632,9 +718,18 @@ pub fn run_apply_update_process(args: ApplyUpdateArgs) -> windows::core::Result<
 }
 
 fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
-    let staged_exe =
-        std::env::current_exe().map_err(|e| format!("Не найден путь установщика: {}", e))?;
+    if !is_hex_sha256(&args.expected_sha256) {
+        return Err("Передан некорректный хеш SHA-256 обновления.".into());
+    }
+    let staged_exe = &args.staged_exe;
     let target_exe = &args.target_exe;
+    if !staged_exe.is_absolute()
+        || !staged_exe
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Путь к загруженному файлу обновления должен быть абсолютным путём к .exe.".into());
+    }
     if !target_exe.is_absolute()
         || !target_exe
             .extension()
@@ -642,15 +737,18 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     {
         return Err("Целевой путь обновления должен быть абсолютным путём к .exe.".into());
     }
+    reject_symlink_path(staged_exe, "Отклонено чтение staged-файла через символическую ссылку")
+        .map_err(|e| e.to_string())?;
     reject_symlink_path(target_exe, "Отклонена замена через символическую ссылку")
         .map_err(|e| e.to_string())?;
-    let same_target = staged_exe == *target_exe
+
+    let same_target = staged_exe == target_exe
         || matches!(
-            (fs::canonicalize(&staged_exe), fs::canonicalize(target_exe)),
+            (fs::canonicalize(staged_exe), fs::canonicalize(target_exe)),
             (Ok(a), Ok(b)) if a == b
         );
     if same_target {
-        return Err("Установщик не может перезаписать самого себя.".into());
+        return Err("Файл обновления не может совпадать с целевым исполняемым файлом.".into());
     }
     let target_dir = target_exe
         .parent()
@@ -661,21 +759,28 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     wait_for_mutex_release("Local\\EasilithSingleInstanceMutex", Duration::from_secs(3));
     wait_for_mutex_release("Local\\EasilithSettingsInstanceMutex", Duration::from_secs(2));
 
-    // Verify staged binary is a valid PE64 image before touching `target_exe`.
-    if !verify_pe64_file(&staged_exe)? {
-        return Err("Файл обновления повреждён (неверный заголовок PE64).".into());
+    // Stream from a single `FILE_SHARE_READ`-locked handle into `target_dir/.easilith_new_*.tmp`
+    // while computing SHA-256 and validating the PE64 header in one pass (zero TOCTOU window).
+    let temp_new = target_dir.join(format!(".easilith_new_{}.tmp", std::process::id()));
+    reject_symlink_path(&temp_new, "Отклонён временный путь через символическую ссылку")
+        .map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(&temp_new).is_ok() {
+        let _ = fs::remove_file(&temp_new);
+    }
+    if let Err(err) = copy_and_verify_staged_file(staged_exe, &temp_new, &args.expected_sha256) {
+        let _ = fs::remove_file(&temp_new);
+        return Err(err);
     }
 
-    // Copy staged binary into target directory first so the final swap is same-volume atomic.
-    let temp_new = target_dir.join(format!(".easilith_new_{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&temp_new);
-    copy_file_checked(&staged_exe, &temp_new)?;
-
     let backup_old = make_old_backup_path(target_exe);
+    reject_symlink_path(&backup_old, "Отклонён резервный путь .old через символическую ссылку")
+        .map_err(|e| e.to_string())?;
     if fs::symlink_metadata(&backup_old).is_ok() {
         let _ = fs::remove_file(&backup_old);
     }
 
+    // On Windows NTFS, a running `.exe` (this `--apply-update` process) can be renamed on the same
+    // volume even while its image is mapped; the new daemon cleans up `.old` on startup/timer.
     let target_exists = fs::symlink_metadata(target_exe).is_ok();
     if target_exists {
         if let Err(err) = move_file_replace_with_retry(target_exe, &backup_old) {
@@ -692,40 +797,280 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         return Err(format!("Не удалось записать новый easilith.exe: {}", err));
     }
 
-    // Relaunch the freshly updated executable.
-    let mut cmd = Command::new(target_exe);
-    if args.relaunch_settings {
-        cmd.arg("--post-update-settings");
-    } else {
-        cmd.arg("--post-update");
+    // When elevated in a read-only directory (e.g. Program Files) and de-elevating back to a
+    // standard user, the restarted daemon cannot delete `.old` — schedule OS cleanup on reboot.
+    #[cfg(windows)]
+    if target_exists && args.de_elevate_relaunch && crate::ipc::is_process_elevated() {
+        schedule_delete_on_reboot(&backup_old);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map_err(|e| format!("Обновление записано, но не удалось запустить Easilith: {}", e))?;
+
+    // Best-effort cleanup of the staged file in `%LOCALAPPDATA%\Easilith\updates`.
+    if reject_symlink_path(staged_exe, "symlink").is_ok() {
+        let _ = fs::remove_file(staged_exe);
+    }
+
+    let relaunch_arg = if args.relaunch_settings {
+        "--post-update-settings"
+    } else {
+        "--post-update"
+    };
+    relaunch_updated_exe(target_exe, relaunch_arg, args.de_elevate_relaunch)?;
 
     Ok(())
 }
 
-fn copy_file_checked(src: &Path, dst: &Path) -> Result<(), String> {
+#[cfg(windows)]
+fn schedule_delete_on_reboot(path: &Path) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+
+    if reject_symlink_path(path, "symlink").is_err() {
+        return;
+    }
+    let wide = to_wide(&path.to_string_lossy());
+    // SAFETY: `wide` is NUL-terminated UTF-16; passing NULL destination schedules deletion on reboot.
+    unsafe {
+        let _ = MoveFileExW(
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        );
+    }
+}
+
+fn relaunch_updated_exe(
+    target_exe: &Path,
+    relaunch_arg: &str,
+    de_elevate: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if de_elevate && crate::ipc::is_process_elevated() {
+        match spawn_de_elevated_via_shell_token(target_exe, relaunch_arg) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                diag_log::log_warn(
+                    "updater",
+                    format!(
+                        "De-elevated relaunch via Explorer token failed ({}); falling back to direct spawn",
+                        err
+                    ),
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = de_elevate;
+
+    let mut cmd = Command::new(target_exe);
+    cmd.arg(relaunch_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Обновление записано, но не удалось запустить Easilith: {}", e))
+}
+
+/// Spawns `exe_path` with the non-elevated desktop shell (`explorer.exe`) primary token so an
+/// elevated UAC update in `Program Files` never leaves the background daemon running as Admin.
+#[cfg(windows)]
+fn spawn_de_elevated_via_shell_token(exe_path: &Path, arg: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: isize,
+            desired_access: u32,
+            token_handle: *mut isize,
+        ) -> i32;
+        fn DuplicateTokenEx(
+            existing_token: *mut c_void,
+            desired_access: u32,
+            token_attributes: *const c_void,
+            impersonation_level: u32,
+            token_type: u32,
+            new_token: *mut *mut c_void,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: *mut c_void,
+            logon_flags: u32,
+            application_name: *const u16,
+            command_line: *mut u16,
+            creation_flags: u32,
+            environment: *const c_void,
+            current_directory: *const u16,
+            startup_info: *const c_void,
+            process_information: *mut c_void,
+        ) -> i32;
+    }
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: Handle was returned by a Win32 API and is owned exclusively by this guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+
+    // SAFETY: GetShellWindow and GetWindowThreadProcessId are read-only user32 queries.
+    let shell_hwnd = unsafe { GetShellWindow() };
+    if shell_hwnd.0.is_null() {
+        return Err("Окно рабочего стола Explorer не найдено.".into());
+    }
+    let mut shell_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+    }
+    if shell_pid == 0 {
+        return Err("Не удалось определить PID Explorer.".into());
+    }
+
+    // SAFETY: Least-privilege open of the desktop shell process to duplicate its medium token.
+    let shell_proc = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid) }
+            .map_err(|e| format!("OpenProcess(Explorer): {}", e))?,
+    );
+
+    let mut raw_shell_token: isize = 0;
+    let ok_open = unsafe {
+        OpenProcessToken(
+            shell_proc.0 .0 as isize,
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut raw_shell_token,
+        )
+    };
+    if ok_open == 0 || raw_shell_token == 0 {
+        let code = unsafe { GetLastError().0 };
+        return Err(format!("OpenProcessToken(Explorer) failed (code {})", code));
+    }
+    let shell_token = OwnedHandle(HANDLE(raw_shell_token as *mut c_void));
+
+    let dup_access = TOKEN_ASSIGN_PRIMARY
+        | TOKEN_DUPLICATE
+        | TOKEN_QUERY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    let mut raw_primary_token: *mut c_void = std::ptr::null_mut();
+    let ok_dup = unsafe {
+        DuplicateTokenEx(
+            shell_token.0 .0,
+            dup_access,
+            std::ptr::null(),
+            SECURITY_IMPERSONATION,
+            TOKEN_PRIMARY,
+            &mut raw_primary_token,
+        )
+    };
+    if ok_dup == 0 || raw_primary_token.is_null() {
+        let code = unsafe { GetLastError().0 };
+        return Err(format!("DuplicateTokenEx(Explorer) failed (code {})", code));
+    }
+    let primary_token = OwnedHandle(HANDLE(raw_primary_token));
+
+    let exe_str = exe_path.to_string_lossy();
+    let app_w = to_wide(&exe_str);
+    let mut cmd_w = to_wide(&format!("{} {}", quote_win32_arg(&exe_str), arg));
+    let cwd_w = exe_path.parent().map(|p| to_wide(&p.to_string_lossy()));
+    let cwd_ptr = cwd_w
+        .as_ref()
+        .map(|v| v.as_ptr())
+        .unwrap_or(std::ptr::null());
+
+    let mut si = STARTUPINFOW::default();
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut pi = PROCESS_INFORMATION::default();
+
+    // SAFETY: All UTF-16 buffers are null-terminated; `cmd_w` is mutable as required by Win32;
+    // `si` and `pi` match exact Win32 ABI layouts from `windows::Win32::System::Threading`.
+    let ok_spawn = unsafe {
+        CreateProcessWithTokenW(
+            primary_token.0 .0,
+            0,
+            app_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            0,
+            std::ptr::null(),
+            cwd_ptr,
+            (&si as *const STARTUPINFOW).cast::<c_void>(),
+            (&mut pi as *mut PROCESS_INFORMATION).cast::<c_void>(),
+        )
+    };
+    if ok_spawn == 0 {
+        let code = unsafe { GetLastError().0 };
+        return Err(format!("CreateProcessWithTokenW failed (code {})", code));
+    }
+    let _proc_guard = OwnedHandle(pi.hProcess);
+    let _thread_guard = OwnedHandle(pi.hThread);
+    Ok(())
+}
+
+/// Opens `src` with `FILE_SHARE_READ` only (blocking concurrent modification/rename/deletion),
+/// verifies reparse-point absence, size bounds, PE64 header, and exact SHA-256 while streaming
+/// directly into `dst` inside the target directory.
+fn copy_and_verify_staged_file(
+    src: &Path,
+    dst: &Path,
+    expected_sha256: &str,
+) -> Result<(), String> {
     reject_symlink_path(src, "Небезопасный исходный путь").map_err(|e| e.to_string())?;
     reject_symlink_path(dst, "Небезопасный целевой путь").map_err(|e| e.to_string())?;
 
-    let mut in_file = OpenOptions::new()
-        .read(true)
+    let mut in_opts = OpenOptions::new();
+    in_opts.read(true);
+    #[cfg(windows)]
+    {
+        in_opts
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut in_file = in_opts
         .open(src)
         .map_err(|e| format!("Ошибка чтения staged-файла: {}", e))?;
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    let meta = in_file
+        .metadata()
+        .map_err(|e| format!("Не удалось получить метаданные staged-файла: {}", e))?;
+    if !meta.is_file() {
+        return Err("Загруженный файл обновления не является обычным файлом.".into());
+    }
     #[cfg(windows)]
-    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let mut out_file = opts
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("Отклонён staged-файл с атрибутом reparse point / символической ссылки.".into());
+    }
+    if meta.len() < MIN_EXE_BYTES || meta.len() > MAX_EXE_BYTES {
+        return Err("Размер staged-файла обновления вне допустимых пределов.".into());
+    }
+
+    let mut out_opts = OpenOptions::new();
+    out_opts.write(true).create_new(true);
+    #[cfg(windows)]
+    out_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let mut out_file = out_opts
         .open(dst)
         .map_err(|e| format!("Ошибка создания временного файла: {}", e))?;
 
+    let mut hasher = Sha256Hasher::new()?;
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+    let mut header_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut total_bytes: u64 = 0;
+
     loop {
         let n = in_file
             .read(&mut buf)
@@ -733,10 +1078,36 @@ fn copy_file_checked(src: &Path, dst: &Path) -> Result<(), String> {
         if n == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > MAX_EXE_BYTES {
+            return Err("Размер файла обновления превышает лимит 128 МБ.".into());
+        }
+        let chunk = &buf[..n];
+        if header_buf.len() < 4096 {
+            let take = (4096 - header_buf.len()).min(chunk.len());
+            header_buf.extend_from_slice(&chunk[..take]);
+        }
+        hasher.update(chunk)?;
         out_file
-            .write_all(&buf[..n])
+            .write_all(chunk)
             .map_err(|e| format!("Ошибка записи обновления: {}", e))?;
     }
+
+    if total_bytes < MIN_EXE_BYTES {
+        return Err("Файл обновления слишком мал и повреждён.".into());
+    }
+    if !is_valid_pe64_bytes(&header_buf) {
+        return Err("Файл обновления повреждён (неверный заголовок PE64).".into());
+    }
+
+    let actual_hex = hasher.finish_hex()?;
+    if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "Повторная проверка SHA-256 перед установкой не пройдена (ожидалось {:.12}…, получено {:.12}…).",
+            expected_sha256, actual_hex
+        ));
+    }
+
     out_file
         .sync_all()
         .map_err(|e| format!("Ошибка сброса буфера на диск: {}", e))?;
@@ -746,36 +1117,36 @@ fn copy_file_checked(src: &Path, dst: &Path) -> Result<(), String> {
 fn move_file_replace_with_retry(from: &Path, to: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn MoveFileExW(
-                lp_existing_file_name: *const u16,
-                lp_new_file_name: *const u16,
-                dw_flags: u32,
-            ) -> i32;
-            fn GetLastError() -> u32;
-        }
-        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
 
         let from_w = to_wide(&from.to_string_lossy());
         let to_w = to_wide(&to.to_string_lossy());
 
         let mut last_err = 0u32;
         for attempt in 0..20 {
-            let ok = unsafe {
+            let res = unsafe {
                 MoveFileExW(
-                    from_w.as_ptr(),
-                    to_w.as_ptr(),
+                    PCWSTR(from_w.as_ptr()),
+                    PCWSTR(to_w.as_ptr()),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 )
             };
-            if ok != 0 {
+            if res.is_ok() {
                 return Ok(());
             }
-            last_err = unsafe { GetLastError() };
-            // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33)
-            if matches!(last_err, 5 | 32 | 33) && attempt < 19 {
+            let err = unsafe { GetLastError() };
+            last_err = err.0;
+            if matches!(
+                err,
+                ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+            ) && attempt < 19
+            {
                 thread::sleep(Duration::from_millis(150));
                 continue;
             }
@@ -866,7 +1237,12 @@ fn download_and_verify_release(
     rel: &ReleaseInfo,
     inner: &Arc<Mutex<UpdaterInternal>>,
     hwnd_raw: isize,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<(PathBuf, String), String> {
+    // Require a published SHA-256 checksum asset for every auto-update release.
+    let sha_url = rel.sha256_url.as_deref().ok_or_else(|| {
+        "В релизе отсутствует файл контрольной суммы SHA-256 (.sha256). Автообновление отклонено из соображений безопасности.".to_string()
+    })?;
+
     let stage_dir = resolve_update_staging_dir()
         .ok_or_else(|| "Не удалось определить каталог временных файлов обновления.".to_string())?;
     reject_symlink_path(&stage_dir, "Небезопасный путь к каталогу обновлений")
@@ -876,15 +1252,10 @@ fn download_and_verify_release(
     reject_symlink_path(&stage_dir, "Каталог обновлений содержит ссылку")
         .map_err(|e| e.to_string())?;
 
-    let expected_sha256 = if let Some(sha_url) = rel.sha256_url.as_deref() {
-        let sha_bytes = winhttp_get_bytes(sha_url, MAX_SHA256_FILE_BYTES, false)?;
-        let sha_text = decode_checksum_text(&sha_bytes)?;
-        let parsed = parse_sha256_for_asset(&sha_text, &rel.exe_name)
-            .ok_or_else(|| "Не удалось найти хеш SHA-256 для скачиваемого .exe.".to_string())?;
-        Some(parsed)
-    } else {
-        None
-    };
+    let sha_bytes = winhttp_get_bytes(sha_url, MAX_SHA256_FILE_BYTES, false)?;
+    let sha_text = decode_checksum_text(&sha_bytes)?;
+    let expected_sha256 = parse_sha256_for_asset(&sha_text, &rel.exe_name)
+        .ok_or_else(|| "Не удалось найти хеш SHA-256 для скачиваемого .exe.".to_string())?;
 
     let staged_path = stage_dir.join(format!(
         "easilith_update_{}_{}.exe",
@@ -919,18 +1290,13 @@ fn download_and_verify_release(
             return Err(err);
         }
     };
-    let sha_verified = if let Some(expected) = expected_sha256 {
-        if !actual_hex.eq_ignore_ascii_case(&expected) {
-            let _ = fs::remove_file(&staged_path);
-            return Err(format!(
-                "Контрольная сумма SHA-256 не совпала (ожидалось {:.12}…, получено {:.12}…).",
-                expected, actual_hex
-            ));
-        }
-        true
-    } else {
-        false
-    };
+    if !actual_hex.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(format!(
+            "Контрольная сумма SHA-256 не совпала (ожидалось {:.12}…, получено {:.12}…).",
+            expected_sha256, actual_hex
+        ));
+    }
 
     let is_pe64 = match verify_pe64_file(&staged_path) {
         Ok(ok) => ok,
@@ -944,7 +1310,7 @@ fn download_and_verify_release(
         return Err("Скачанный файл не является корректным 64-битным приложением Windows.".into());
     }
 
-    Ok((staged_path, sha_verified))
+    Ok((staged_path, expected_sha256))
 }
 
 // ============================================================================
@@ -960,26 +1326,14 @@ pub(crate) struct ParsedHttpsUrl {
 
 pub(crate) fn is_allowed_github_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    if lower == "api.github.com"
-        || lower == "github.com"
-        || lower == "objects.githubusercontent.com"
-        || lower == "release-assets.githubusercontent.com"
-        || lower == "github-releases.githubusercontent.com"
-    {
-        return true;
-    }
-    if let Some(sub) = lower.strip_suffix(".githubusercontent.com") {
-        return !sub.is_empty()
-            && sub.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
-    }
-    false
+    matches!(
+        lower.as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
 }
 
 pub(crate) fn parse_allowed_https_url(raw: &str) -> Result<ParsedHttpsUrl, String> {
@@ -2270,6 +2624,10 @@ mod tests {
     fn url_allowlist_enforces_https_and_github_hosts() {
         assert!(parse_allowed_https_url("https://api.github.com/repos/aidsoul/easilith/releases/latest").is_ok());
         assert!(parse_allowed_https_url("https://objects.githubusercontent.com/github-production-release-asset/123").is_ok());
+        assert!(parse_allowed_https_url("https://release-assets.githubusercontent.com/github-production-release-asset/123").is_ok());
+        assert!(parse_allowed_https_url("https://github-releases.githubusercontent.com/123").is_ok());
+        assert!(parse_allowed_https_url("https://raw.githubusercontent.com/aidsoul/easilith/main/easilith.exe").is_err());
+        assert!(parse_allowed_https_url("https://gist.githubusercontent.com/user/file").is_err());
         assert!(parse_allowed_https_url("http://github.com/aidsoul/easilith/releases").is_err());
         assert!(parse_allowed_https_url("https://user@github.com/aidsoul/easilith").is_err());
         assert!(parse_allowed_https_url("https://evil.example.com/easilith.exe").is_err());
@@ -2278,6 +2636,74 @@ mod tests {
         let parsed = parse_allowed_https_url("https://github.com/aidsoul/easilith/releases#latest")
             .expect("fragment should be stripped cleanly");
         assert_eq!(parsed.path_and_query, "/aidsoul/easilith/releases");
+    }
+
+    #[test]
+    fn apply_update_cli_requires_staged_target_and_valid_sha256() {
+        let valid_sha = "A1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+        let args = [
+            "--wait-pid",
+            "4242",
+            "--staged",
+            r"C:\Users\me\AppData\Local\Easilith\updates\easilith_update.exe",
+            "--target",
+            r"C:\Program Files\Easilith\easilith.exe",
+            "--sha256",
+            valid_sha,
+            "--relaunch-settings",
+            "--de-elevate",
+        ]
+        .into_iter()
+        .map(OsString::from);
+
+        let parsed = parse_apply_update_cli(args).expect("valid apply-update CLI must parse");
+        assert_eq!(parsed.wait_pid, 4242);
+        assert_eq!(
+            parsed.staged_exe,
+            PathBuf::from(r"C:\Users\me\AppData\Local\Easilith\updates\easilith_update.exe")
+        );
+        assert_eq!(
+            parsed.target_exe,
+            PathBuf::from(r"C:\Program Files\Easilith\easilith.exe")
+        );
+        assert_eq!(parsed.expected_sha256, valid_sha.to_ascii_lowercase());
+        assert!(parsed.relaunch_settings);
+        assert!(parsed.de_elevate_relaunch);
+
+        // Missing --sha256 must be rejected.
+        let missing_sha = [
+            "--staged",
+            r"C:\Temp\new.exe",
+            "--target",
+            r"C:\Program Files\Easilith\easilith.exe",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        assert!(parse_apply_update_cli(missing_sha).is_none());
+
+        // Malformed --sha256 must be rejected.
+        let bad_sha = [
+            "--staged",
+            r"C:\Temp\new.exe",
+            "--target",
+            r"C:\Program Files\Easilith\easilith.exe",
+            "--sha256",
+            "not-a-valid-sha256",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        assert!(parse_apply_update_cli(bad_sha).is_none());
+
+        // Missing --staged must be rejected.
+        let missing_staged = [
+            "--target",
+            r"C:\Program Files\Easilith\easilith.exe",
+            "--sha256",
+            valid_sha,
+        ]
+        .into_iter()
+        .map(OsString::from);
+        assert!(parse_apply_update_cli(missing_staged).is_none());
     }
 
     #[test]

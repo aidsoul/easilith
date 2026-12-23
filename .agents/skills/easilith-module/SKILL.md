@@ -17,10 +17,10 @@ Every Easilith module MUST touch these layers in order:
 - Add ONLY the minimal `windows = "0.58"` feature flags required by the module.
 - Do not add async runtimes (`tokio`), GUI frameworks, or WebView crates.
 
-### B. Configuration (`src/config.rs`)
+### B. Configuration (`src/config/mod.rs`)
 - Add `enable_<module>_module: bool` (or matching flag) and module-specific settings to `AppConfig`.
-- Keep all scalar/enum fields declared **above** map/table fields (`hotkeys: HashMap<...>`) so `toml` serialization never fails.
-- Set safe, low-overhead defaults in `AppConfig::default()`.
+- Keep all scalar/enum fields declared **above** map/table/array-of-tables fields (`hotkeys`, `chord_bindings`, `launcher_aliases`) so `toml` serialization never fails.
+- Set safe, low-overhead defaults in `AppConfig::default()` and keep the root `config.toml` template in sync.
 - Clamp all numeric bounds, validate paths/enums, and reject invalid input inside `AppConfig::sanitize()`.
 - Remember: `config.toml` uses `#[serde(default)]` for forward/backward compatibility.
 
@@ -45,25 +45,24 @@ Every Easilith module MUST touch these layers in order:
 **NEVER put module-specific controls inline on the Overview page, and NEVER build fake in-canvas modals over the Overview.**
 
 1. **`src/settings_ui/state.rs`:**
-   - Add a variant to `pub(super) enum ModuleId` and append it to `ModuleId::ALL`.
-   - Increment `ACTIVE_MODULE_COUNT` in `src/settings_ui/layout.rs` (all per-module arrays in `SettingsLayout` and `ModuleId::ALL` are sized by `ACTIVE_MODULE_COUNT`).
-   - Implement `display_name()`, `subtitle()`, and `enable_label()` on `ModuleId`.
+   - Add a variant to `pub(super) enum ModuleId`, append it to `ModuleId::ALL`, and add a `ModuleMeta` entry to `MODULE_REGISTRY` under the appropriate `ModuleCategory` (updating `ModuleCategory::module_count()`).
+   - Increment `ACTIVE_MODULE_COUNT` in `src/settings_ui/layout.rs` (arrays sized by `ACTIVE_MODULE_COUNT` include `ModuleId::ALL` and `MODULE_REGISTRY`).
    - Update `SharedSettingsCore`: `module_enabled(module)`, `toggle_module(module)`, `applied_module_enabled(module)`, `reset_module_to_default(module)`, `module_row_dot_color(module)`, `module_row_subtitle(module)`, `module_ram_bytes(module)`, `total_modules_ram_bytes()`, and `module_status_badge(module)`.
 
 2. **`src/settings_ui/layout.rs`:**
-   - Increment `ACTIVE_MODULE_COUNT` and adjust `SettingsLayout` card heights (`card_general_modules`, `card_resources_collapsed`, `card_resources_expanded`) so all rows fit cleanly above `status_rect`.
-   - Add per-module `(logical_h, footer_y)` in `ModuleWindowLayout::new(module, dpi)` along with dedicated `RECT` fields for the new module's cards and controls.
+   - Increment `ACTIVE_MODULE_COUNT`.
+   - Add per-module layout geometry in `ModuleWindowLayout::new(module, dpi)` along with dedicated `RECT` fields for the new module's cards and controls inside the unified right workspace (`ShellLayout` / `CONTENT_LEFT..CONTENT_RIGHT`).
 
 3. **`src/settings_ui/module_window.rs`:**
    - Add hit targets in `ModuleHitTarget` for every interactive control of the new module.
    - Implement `draw_<module>_shapes(...)` and `draw_<module>_text(...)`, wire them into `paint_inline_module(...)`, add hit-testing in `InlineModuleView::hit_test(...)` (and hover tooltips in `InlineModuleView::tooltip_at(...)` if needed), and handle clicks in `InlineModuleView::handle_click(...)` (plus `WM_MOUSEWHEEL` / `WM_KEYDOWN` / modal dialogs in `src/settings_ui/mod.rs` if needed).
    - The common chrome in `paint_inline_module` automatically renders the `"Назад"` button, title/subtitle header, master enable toggle with live RAM/status badge, status line, and the `"По умолчанию"` footer button.
    - Every control change applies immediately via `core.apply_config_immediately(...)`; UI updates repaint via `invalidate_all_windows(&core)`.
-   - If the module also needs a heavy standalone viewer/browser/editor window (like `--history`, `--viewer`, `--shot-editor`), run it as a separate ephemeral child process via `src/main.rs`.
+   - If the module also needs a heavy standalone viewer/browser/editor/capture window (like `--history`, `--viewer`, `--editor` / `--shot-editor`, `--shot-*`, `--color-picker`, `--kill-pick`), run it as a separate ephemeral child process via `src/main.rs`.
 
-4. **`src/settings_ui/tabs/general.rs`:**
-   - Because the unified overview page iterates over `ModuleId::ALL`, the new module automatically appears in the modules list (`name + live status dot & subtitle + "Настроить" + master switch`).
-   - Do NOT add module-specific inline cards to the overview page.
+4. **`src/settings_ui/tabs/{sidebar,category,system}.rs`:**
+   - Because category views iterate over `MODULE_REGISTRY` filtered by `ModuleCategory` and sidebar search query, the new module automatically appears in the sidebar counts and category list (`name + live status dot & subtitle + master switch + chevron`).
+   - Do NOT add module-specific inline cards to category overview pages or the System tab.
 
 ---
 
@@ -75,7 +74,7 @@ Every Easilith module MUST touch these layers in order:
    - `run_settings_process` enforces a single `EasilithSettingsWindow` instance via `FindWindowW` (restoring and focusing the existing window if already open).
    - Switching between overview and module settings uses `SettingsDialogState::enter_module(module)` / `leave_module()`, followed by resizing to `active_client_size()` via `SetWindowPos` outside any `RefCell` borrow.
 3. **DPI & DWM Consistency:**
-   - Register/create windows with `WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN`, apply `apply_dark_dwm_frame_colors`, query `GetDpiForWindow`, and handle `WM_DPICHANGED` by recreating `UiFonts`, recalculating `SettingsLayout` and `InlineModuleView::apply_dpi(new_dpi)`, and calling `SetWindowPos` outside any mutable borrow.
+   - Register/create windows with `WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN`, apply `apply_dark_dwm_frame_colors`, query `GetDpiForWindow`, and handle `WM_DPICHANGED` by recreating `UiFonts`, recalculating `ShellLayout` / `SystemPageLayout` and `InlineModuleView::apply_dpi(new_dpi)`, and calling `SetWindowPos` outside any mutable borrow.
 4. **Hotkey / Trigger Capture Routing:**
    - Capture requests use `SharedSettingsCore::begin_capture(target, kind, prompt)` which sets `core.capturing` and sends `IpcRequest::BeginInputCapture(kind)`.
    - When `WM_APP_IPC_EVENT` delivers `InputCapturedHotkey` or `InputCapturedTrigger`, it updates `draft_cfg`, clears `capturing`, and calls `invalidate_all_windows(&core)` so the active module view updates immediately.
@@ -85,9 +84,10 @@ Every Easilith module MUST touch these layers in order:
 ---
 
 ## 3. Verification Checklist (Before Finishing)
-- [ ] `cargo check` and `cargo clippy` pass with zero warnings on `x86_64-pc-windows-msvc`.
-- [ ] Clicking `"Настроить"` on the Overview opens the module's dedicated `InlineModuleView` page and resizes the window cleanly; `"Назад"` / `Esc` returns to the Overview.
+- [ ] `cargo check`, `cargo test`, and `cargo build --release` pass with zero warnings on `x86_64-pc-windows-msvc`.
+- [ ] Clicking a module row on a category page opens its dedicated `InlineModuleView` page; `"Назад"` / `Esc` returns cleanly.
 - [ ] Clicking `"По умолчанию"` on a module page resets ONLY that module's fields, not other modules.
 - [ ] Toggling the module off destroys all background threads/hooks/handles and returns daemon RAM to 3–6 MB with `0.0%` idle CPU.
 - [ ] Moving the settings window across monitors with different DPI scales (e.g. 100% ↔ 150%) re-scales fonts and layout cleanly via `WM_DPICHANGED`.
 - [ ] Closing `--settings` exits cleanly with zero orphan processes or leaked GDI handles.
+- [ ] Update `docs/CONFIGURATION.md`, `docs/ARCHITECTURE.md`, and `README.md` if new config keys, CLI flags, hotkeys, or modules were added.

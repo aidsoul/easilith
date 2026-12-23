@@ -4,7 +4,7 @@ use crate::hooks::{
 };
 use crate::hotkeys::CommandAction;
 use crate::icon::{render_rgba, render_rgba_for, render_rgba_with_badge, AppIconKind};
-use crate::ipc::{self, IpcResponse, IpcServer};
+use crate::ipc;
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, color, create_ui_font, draw_chevron_right, draw_icon_history,
     draw_icon_pin, draw_icon_update, draw_text_line, load_app_hicon, pt_in_rect, ui_font_face,
@@ -220,37 +220,15 @@ impl TrayController {
     }
 }
 
-/// Focuses an already-connected ephemeral `--settings` window via Named Pipe IPC,
-/// or spawns a fresh `Easilith.exe --settings` child process.
-/// When the user closes Settings, the child process exits and Windows reclaims 100% of its memory.
-pub fn open_or_spawn_settings(ipc_server: &IpcServer) {
-    if ipc_server.is_client_connected() && ipc_server.send(IpcResponse::FocusWindow) {
-        return;
-    }
+/// Spawns a fresh ephemeral `Easilith.exe --settings` (optionally `--system`) child process.
+/// Call outside any `RefCell` borrow on `DAEMON_RUNTIME`.
+pub fn spawn_settings_process(open_system: bool) {
     if let Ok(exe_path) = std::env::current_exe() {
         let mut cmd = Command::new(exe_path);
         cmd.arg("--settings");
-        if crate::diag_log::is_file_logging_enabled() {
-            cmd.arg("--log");
+        if open_system {
+            cmd.arg("--system");
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(child) = cmd.spawn() {
-            crate::ipc::allow_foreground_for_pid(child.id());
-        }
-    }
-}
-
-/// Focuses an already-connected `--settings` window straight on the `Система` tab,
-/// or spawns `Easilith.exe --settings --system`.
-pub fn open_or_spawn_updates(ipc_server: &IpcServer) {
-    if ipc_server.is_client_connected() && ipc_server.send(IpcResponse::FocusSystemTab) {
-        return;
-    }
-    if let Ok(exe_path) = std::env::current_exe() {
-        let mut cmd = Command::new(exe_path);
-        cmd.args(["--settings", "--system"]);
         if crate::diag_log::is_file_logging_enabled() {
             cmd.arg("--log");
         }

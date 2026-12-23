@@ -148,3 +148,21 @@ free_cursor_interval_ms = 24
         upd_cfg.sanitize();
         assert!(upd_cfg.skipped_update_version.is_empty());
     }
+
+    #[test]
+    fn shipped_config_toml_matches_app_config_default() {
+        let raw = include_str!("../../config.toml");
+        let parsed: AppConfig =
+            toml::from_str(raw).expect("shipped config.toml must parse cleanly into AppConfig");
+        assert_eq!(parsed, AppConfig::default());
+    }
+
+    #[test]
+    fn build_rs_manifest_version_matches_cargo_pkg_version() {
+        let build_rs = include_str!("../../build.rs");
+        let expected = format!(r#"version="{}.0""#, env!("CARGO_PKG_VERSION"));
+        assert!(
+            build_rs.contains(&expected),
+            "build.rs APP_MANIFEST must contain {expected} matching Cargo.toml version"
+        );
+    }

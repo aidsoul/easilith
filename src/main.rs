@@ -149,8 +149,11 @@ fn is_known_cli_flag(s: &str) -> bool {
         || s.eq_ignore_ascii_case("--toast")
         || s.eq_ignore_ascii_case("--apply-update")
         || s.eq_ignore_ascii_case("--wait-pid")
+        || s.eq_ignore_ascii_case("--staged")
         || s.eq_ignore_ascii_case("--target")
+        || s.eq_ignore_ascii_case("--sha256")
         || s.eq_ignore_ascii_case("--relaunch-settings")
+        || s.eq_ignore_ascii_case("--de-elevate")
         || s == "--"
 }
 
@@ -217,35 +220,10 @@ fn parse_launch_mode() -> LaunchMode {
                         continue;
                     }
                     if s.eq_ignore_ascii_case("--apply-update") {
-                        let mut wait_pid: u32 = 0;
-                        let mut target_exe: Option<std::path::PathBuf> = None;
-                        let mut relaunch_settings = false;
-                        while let Some(sub) = args.next() {
-                            if let Some(flag) = sub.to_str() {
-                                if flag.eq_ignore_ascii_case("--wait-pid") {
-                                    wait_pid = args
-                                        .next()
-                                        .and_then(|v| v.to_str()?.parse::<u32>().ok())
-                                        .unwrap_or(0);
-                                } else if flag.eq_ignore_ascii_case("--target") {
-                                    target_exe = args
-                                        .next()
-                                        .filter(|v| !v.is_empty())
-                                        .map(std::path::PathBuf::from);
-                                } else if flag.eq_ignore_ascii_case("--relaunch-settings") {
-                                    relaunch_settings = true;
-                                }
-                            }
-                        }
-                        if let Some(target_exe) = target_exe {
-                            mode = Some(LaunchMode::ApplyUpdate(updater::ApplyUpdateArgs {
-                                wait_pid,
-                                target_exe,
-                                relaunch_settings,
-                            }));
-                        } else {
-                            mode = Some(LaunchMode::InvalidArgs);
-                        }
+                        mode = Some(match updater::parse_apply_update_cli(&mut args) {
+                            Some(parsed) => LaunchMode::ApplyUpdate(parsed),
+                            None => LaunchMode::InvalidArgs,
+                        });
                         continue;
                     }
                     if s.eq_ignore_ascii_case("--history") {
@@ -499,27 +477,37 @@ impl DaemonRuntime {
             screenshots::close_editor_windows_async();
             image_viewer::close_active_windows_async();
         }
-        if let Ok(mut tray) = self.tray.try_borrow_mut() {
-            let _ = tray.take();
-        }
-        if let Ok(mut ipc_server) = self.ipc_server.try_borrow_mut() {
-            let _ = ipc_server.take();
-        }
+        // Extract each owned controller into a local BEFORE dropping/joining so no `RefMut`
+        // borrow is ever held across `DestroyWindow` or blocking thread joins.
+        let tray = self.tray.try_borrow_mut().ok().and_then(|mut g| g.take());
+        drop(tray);
+        let ipc_server = self
+            .ipc_server
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.take());
+        drop(ipc_server);
         self.running.store(false, Ordering::SeqCst);
         // Wake the worker if blocked in `rx.recv()` so it runs full window restoration and exits.
-        if let Ok(mut worker_handle) = self.worker_handle.try_borrow_mut() {
-            if let Some(handle) = worker_handle.take() {
-                let _ = self
-                    .hook_tx
-                    .send_timeout(HookEvent::QuitRequested, Duration::from_millis(200));
-                let _ = handle.join();
-            }
+        let worker_handle = self
+            .worker_handle
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(handle) = worker_handle {
+            let _ = self
+                .hook_tx
+                .send_timeout(HookEvent::QuitRequested, Duration::from_millis(200));
+            let _ = handle.join();
         }
         // Dropping `ModuleRegistry` unloads active modules, restores secondary taskbar alpha,
         // and joins SQLite workers (flushing pending writes + `PRAGMA wal_checkpoint(TRUNCATE)`).
-        if let Ok(mut modules) = self.modules.try_borrow_mut() {
-            let _ = modules.take();
-        }
+        let modules = self
+            .modules
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.take());
+        drop(modules);
     }
 }
 
@@ -782,17 +770,7 @@ fn main() -> windows::core::Result<()> {
             .with_duration_ms(4_500),
         );
         if post_update_open_settings {
-            if let Ok(exe_path) = std::env::current_exe() {
-                if let Ok(child) = std::process::Command::new(exe_path)
-                    .args(["--settings", "--system"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    ipc::allow_foreground_for_pid(child.id());
-                }
-            }
+            tray::spawn_settings_process(true);
         }
     }
 
@@ -827,22 +805,35 @@ fn main() -> windows::core::Result<()> {
                         );
                     }
                     WM_APP_OPEN_SETTINGS => {
-                        DAEMON_RUNTIME.with(|cell| {
-                            if let Some(rt) = cell.borrow().as_ref() {
-                                if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
-                                    tray::open_or_spawn_settings(ipc_server);
-                                }
-                            }
+                        let focused = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| {
+                                    rt.ipc_server.borrow().as_ref().map(|s| {
+                                        s.is_client_connected() && s.send(IpcResponse::FocusWindow)
+                                    })
+                                })
+                                .unwrap_or(false)
                         });
+                        if !focused {
+                            tray::spawn_settings_process(false);
+                        }
                     }
                     WM_APP_OPEN_UPDATES => {
-                        DAEMON_RUNTIME.with(|cell| {
-                            if let Some(rt) = cell.borrow().as_ref() {
-                                if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
-                                    tray::open_or_spawn_updates(ipc_server);
-                                }
-                            }
+                        let focused = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| {
+                                    rt.ipc_server.borrow().as_ref().map(|s| {
+                                        s.is_client_connected()
+                                            && s.send(IpcResponse::FocusSystemTab)
+                                    })
+                                })
+                                .unwrap_or(false)
                         });
+                        if !focused {
+                            tray::spawn_settings_process(true);
+                        }
                     }
                     WM_APP_OPEN_HISTORY => {
                         screenshots::open_or_spawn_history();
@@ -855,26 +846,24 @@ fn main() -> windows::core::Result<()> {
                         }
                     }
                     WM_APP_IPC_DISPATCH => {
-                        DAEMON_RUNTIME.with(|cell| {
-                            if let Some(rt) = cell.borrow().as_ref() {
-                                let ipc_guard = rt.ipc_server.borrow();
-                                let mut mod_guard = rt.modules.borrow_mut();
-                                if let (Some(ipc_server), Some(modules)) =
-                                    (ipc_guard.as_ref(), mod_guard.as_mut())
-                                {
-                                    handle_ipc_requests(
-                                        ipc_server,
-                                        modules,
-                                        &rt.updater,
-                                        &shared_cfg,
-                                        &free_cursor_active,
-                                        &hidden_window_count,
-                                        &borderless_windows,
-                                        &hook_tx,
-                                    );
-                                }
-                            }
+                        let requests = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| {
+                                    rt.ipc_server.borrow().as_ref().map(|s| s.drain_requests())
+                                })
+                                .unwrap_or_default()
                         });
+                        if !requests.is_empty() {
+                            handle_ipc_requests(
+                                requests,
+                                &shared_cfg,
+                                &free_cursor_active,
+                                &hidden_window_count,
+                                &borderless_windows,
+                                &hook_tx,
+                            );
+                        }
                         sync_tray_update_indicator(&shared_cfg);
                     }
                     updater::WM_APP_UPDATE_STATE => {
@@ -913,24 +902,25 @@ fn main() -> windows::core::Result<()> {
                                 .as_ref()
                                 .and_then(|rt| rt.updater.take_ready_to_apply())
                         });
-                        if let Some((staged_path, relaunch_settings)) = ready {
+                        if let Some((staged_path, expected_sha256, relaunch_settings)) = ready {
                             let apply_res = std::env::current_exe()
                                 .map_err(|e| format!("Не удалось определить путь программы: {}", e))
                                 .and_then(|target_exe| {
                                     updater::spawn_apply_update(
                                         &staged_path,
                                         &target_exe,
+                                        &expected_sha256,
                                         std::process::id(),
                                         relaunch_settings,
                                     )
                                 });
                             match apply_res {
                                 Ok(()) => {
-                                    DAEMON_RUNTIME.with(|cell| {
-                                        if let Some(rt) = cell.borrow().as_ref() {
-                                            rt.shutdown_all();
-                                        }
-                                    });
+                                    let rt_opt =
+                                        DAEMON_RUNTIME.with(|cell| cell.borrow_mut().take());
+                                    if let Some(rt) = rt_opt {
+                                        rt.shutdown_all();
+                                    }
                                     PostQuitMessage(0);
                                     break;
                                 }
@@ -1030,13 +1020,17 @@ fn main() -> windows::core::Result<()> {
                     }
                     WM_HOTKEY => {
                         let hotkey_id = msg.wParam.0 as i32;
-                        DAEMON_RUNTIME.with(|cell| {
-                            if let Some(rt) = cell.borrow().as_ref() {
-                                if let Some(modules) = rt.modules.borrow().as_ref() {
-                                    modules.dispatch_wm_hotkey(hotkey_id, &shared_cfg);
-                                }
-                            }
+                        let action = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow().as_ref().and_then(|rt| {
+                                rt.modules
+                                    .borrow()
+                                    .as_ref()
+                                    .and_then(|m| m.hotkey_action_for_id(hotkey_id))
+                            })
                         });
+                        if let Some(action) = action {
+                            modules::dispatch_screenshot_if_enabled(action, &shared_cfg);
+                        }
                     }
                     WM_APP_SCREENSHOTS_CHANGED => {
                         DAEMON_RUNTIME.with(|cell| {
@@ -1115,13 +1109,23 @@ fn main() -> windows::core::Result<()> {
                         if let Ok(mut guard) = shared_cfg.write() {
                             *guard = new_cfg.clone();
                         }
+                        let side_effects = DAEMON_RUNTIME.with(|cell| {
+                            cell.borrow()
+                                .as_ref()
+                                .and_then(|rt| {
+                                    rt.modules
+                                        .borrow_mut()
+                                        .as_mut()
+                                        .map(|m| m.reconcile(&shared_cfg, &free_cursor_active))
+                                })
+                                .unwrap_or_default()
+                        });
+                        side_effects.finish();
                         DAEMON_RUNTIME.with(|cell| {
                             if let Some(rt) = cell.borrow().as_ref() {
-                                let mut mod_guard = rt.modules.borrow_mut();
-                                if let Some(modules) = mod_guard.as_mut() {
-                                    modules.reconcile(&shared_cfg, &free_cursor_active);
-                                    if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
-                                        if ipc_server.is_client_connected() {
+                                if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
+                                    if ipc_server.is_client_connected() {
+                                        if let Some(modules) = rt.modules.borrow().as_ref() {
                                             let borderless_count = borderless_windows
                                                 .read()
                                                 .map(|s| s.len())
@@ -1422,11 +1426,10 @@ fn main() -> windows::core::Result<()> {
                 }
 
                 if END_SESSION_PENDING.load(Ordering::SeqCst) {
-                    DAEMON_RUNTIME.with(|cell| {
-                        if let Some(rt) = cell.borrow().as_ref() {
-                            rt.shutdown_all();
-                        }
-                    });
+                    let rt_opt = DAEMON_RUNTIME.with(|cell| cell.borrow_mut().take());
+                    if let Some(rt) = rt_opt {
+                        rt.shutdown_all();
+                    }
                     PostQuitMessage(0);
                     break;
                 }
@@ -1435,22 +1438,20 @@ fn main() -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             if END_SESSION_PENDING.load(Ordering::SeqCst) {
-                DAEMON_RUNTIME.with(|cell| {
-                    if let Some(rt) = cell.borrow().as_ref() {
-                        rt.shutdown_all();
-                    }
-                });
+                let rt_opt = DAEMON_RUNTIME.with(|cell| cell.borrow_mut().take());
+                if let Some(rt) = rt_opt {
+                    rt.shutdown_all();
+                }
                 PostQuitMessage(0);
                 break;
             }
         }
     }
 
-    DAEMON_RUNTIME.with(|cell| {
-        if let Some(rt) = cell.borrow_mut().take() {
-            rt.shutdown_all();
-        }
-    });
+    let rt_opt = DAEMON_RUNTIME.with(|cell| cell.borrow_mut().take());
+    if let Some(rt) = rt_opt {
+        rt.shutdown_all();
+    }
     drop(control_window);
 
     Ok(())
@@ -1518,36 +1519,72 @@ fn trigger_scheduled_update_check_if_due(shared_cfg: &Arc<RwLock<config::AppConf
     }
 }
 
+fn send_ipc_response(resp: IpcResponse) {
+    DAEMON_RUNTIME.with(|cell| {
+        if let Some(rt) = cell.borrow().as_ref() {
+            if let Some(ipc_server) = rt.ipc_server.borrow().as_ref() {
+                let _ = ipc_server.send(resp);
+            }
+        }
+    });
+}
+
+fn reconcile_daemon_modules(
+    shared_cfg: &Arc<RwLock<config::AppConfig>>,
+    free_cursor_active: &Arc<AtomicBool>,
+) {
+    let side_effects = DAEMON_RUNTIME.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|rt| {
+                rt.modules
+                    .borrow_mut()
+                    .as_mut()
+                    .map(|m| m.reconcile(shared_cfg, free_cursor_active))
+            })
+            .unwrap_or_default()
+    });
+    // Always execute `DestroyWindow` / menu cleanup / working-set trim strictly outside borrows.
+    side_effects.finish();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_ipc_requests(
-    ipc_server: &IpcServer,
-    modules: &mut ModuleRegistry,
-    updater: &updater::UpdateManager,
+    requests: Vec<IpcRequest>,
     shared_cfg: &Arc<RwLock<config::AppConfig>>,
     free_cursor_active: &Arc<AtomicBool>,
     hidden_window_count: &Arc<AtomicUsize>,
     borderless_windows: &Arc<RwLock<HashSet<isize>>>,
     hook_tx: &Sender<HookEvent>,
 ) {
-    let take_snapshot = |modules: &ModuleRegistry, cfg: &config::AppConfig| {
+    let take_snapshot = |cfg: &config::AppConfig| {
         let borderless_count = borderless_windows.read().map(|s| s.len()).unwrap_or(0);
-        modules.snapshot(
-            cfg,
-            free_cursor_active.load(Ordering::Relaxed),
-            hidden_window_count.load(Ordering::Relaxed),
-            borderless_count,
-        )
+        DAEMON_RUNTIME.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|rt| {
+                    rt.modules.borrow().as_ref().map(|modules| {
+                        modules.snapshot(
+                            cfg,
+                            free_cursor_active.load(Ordering::Relaxed),
+                            hidden_window_count.load(Ordering::Relaxed),
+                            borderless_count,
+                        )
+                    })
+                })
+                .unwrap_or_default()
+        })
     };
 
-    for req in ipc_server.drain_requests() {
+    for req in requests {
         match req {
             IpcRequest::GetRuntimeState => {
                 let config = shared_cfg
                     .read()
                     .map(|c| c.clone())
                     .unwrap_or_default();
-                let snapshot = take_snapshot(modules, &config);
-                let _ = ipc_server.send(IpcResponse::RuntimeState {
+                let snapshot = take_snapshot(&config);
+                send_ipc_response(IpcResponse::RuntimeState {
                     config,
                     modules: snapshot,
                 });
@@ -1567,8 +1604,8 @@ fn handle_ipc_requests(
                 if autostart_changed {
                     if new_cfg.run_at_startup {
                         if let Err(err) = config::validate_autostart_location() {
-                            let snapshot = take_snapshot(modules, &prev_cfg);
-                            let _ = ipc_server.send(IpcResponse::ApplyResult {
+                            let snapshot = take_snapshot(&prev_cfg);
+                            send_ipc_response(IpcResponse::ApplyResult {
                                 ok: false,
                                 error: Some(format!("Ошибка обновления автозагрузки: {}", err)),
                                 modules: snapshot,
@@ -1583,8 +1620,8 @@ fn handle_ipc_requests(
                         if let Err(err) =
                             config::sync_autostart_nonblocking_notify(new_cfg.run_at_startup)
                         {
-                            let snapshot = take_snapshot(modules, &prev_cfg);
-                            let _ = ipc_server.send(IpcResponse::ApplyResult {
+                            let snapshot = take_snapshot(&prev_cfg);
+                            send_ipc_response(IpcResponse::ApplyResult {
                                 ok: false,
                                 error: Some(format!("Ошибка обновления автозагрузки: {}", err)),
                                 modules: snapshot,
@@ -1599,8 +1636,8 @@ fn handle_ipc_requests(
                     if autostart_changed && !elevated {
                         let _ = config::sync_autostart_nonblocking(prev_cfg.run_at_startup);
                     }
-                    let snapshot = take_snapshot(modules, &prev_cfg);
-                    let _ = ipc_server.send(IpcResponse::ApplyResult {
+                    let snapshot = take_snapshot(&prev_cfg);
+                    send_ipc_response(IpcResponse::ApplyResult {
                         ok: false,
                         error: Some(format!("Ошибка сохранения config.toml: {}", err)),
                         modules: snapshot,
@@ -1611,7 +1648,7 @@ fn handle_ipc_requests(
                 if let Ok(mut guard) = shared_cfg.write() {
                     *guard = new_cfg.clone();
                 }
-                modules.reconcile(shared_cfg, free_cursor_active);
+                reconcile_daemon_modules(shared_cfg, free_cursor_active);
                 if autostart_changed && elevated {
                     let _ = config::sync_autostart_nonblocking_notify(new_cfg.run_at_startup);
                 }
@@ -1632,8 +1669,8 @@ fn handle_ipc_requests(
                     window_memory::notify_exclusions_changed();
                 }
 
-                let snapshot = take_snapshot(modules, &new_cfg);
-                let _ = ipc_server.send(IpcResponse::ApplyResult {
+                let snapshot = take_snapshot(&new_cfg);
+                send_ipc_response(IpcResponse::ApplyResult {
                     ok: true,
                     error: None,
                     modules: snapshot,
@@ -1641,24 +1678,52 @@ fn handle_ipc_requests(
             }
             IpcRequest::BeginInputCapture(kind) => {
                 hooks::begin_input_capture(kind);
-                modules.reconcile_hooks_only(shared_cfg);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        if let Some(modules) = rt.modules.borrow_mut().as_mut() {
+                            modules.reconcile_hooks_only(shared_cfg);
+                        }
+                    }
+                });
             }
             IpcRequest::CancelInputCapture => {
                 hooks::cancel_input_capture();
-                modules.reconcile_hooks_only(shared_cfg);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        if let Some(modules) = rt.modules.borrow_mut().as_mut() {
+                            modules.reconcile_hooks_only(shared_cfg);
+                        }
+                    }
+                });
             }
             IpcRequest::ClientDisconnected => {
                 hooks::cancel_input_capture();
-                modules.reconcile_hooks_only(shared_cfg);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        if let Some(modules) = rt.modules.borrow_mut().as_mut() {
+                            modules.reconcile_hooks_only(shared_cfg);
+                        }
+                    }
+                });
                 ipc::trim_process_working_set();
             }
             IpcRequest::ClearWindowMemory => {
                 let cleared_count = window_memory::clear_saved_history_and_count();
-                let _ = ipc_server.send(IpcResponse::WindowHistoryCleared { cleared_count });
+                send_ipc_response(IpcResponse::WindowHistoryCleared { cleared_count });
             }
             IpcRequest::ClearClipboardHistory => {
-                let cleared_count = modules.clear_clipboard_history();
-                let _ = ipc_server.send(IpcResponse::ClipboardHistoryCleared { cleared_count });
+                let cleared_count = DAEMON_RUNTIME.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|rt| {
+                            rt.modules
+                                .borrow()
+                                .as_ref()
+                                .map(|m| m.clear_clipboard_history())
+                        })
+                        .unwrap_or(0)
+                });
+                send_ipc_response(IpcResponse::ClipboardHistoryCleared { cleared_count });
             }
             IpcRequest::OpenScreenshotEditor(path) => {
                 let cfg = shared_cfg
@@ -1693,8 +1758,18 @@ fn handle_ipc_requests(
                 image_viewer::spawn_viewer_or_default(std::path::PathBuf::from(path), &cfg);
             }
             IpcRequest::RebuildLauncherIndex => {
-                let indexed_count = modules.rebuild_launcher_index();
-                let _ = ipc_server.send(IpcResponse::LauncherIndexRebuilt { indexed_count });
+                let indexed_count = DAEMON_RUNTIME.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|rt| {
+                            rt.modules
+                                .borrow()
+                                .as_ref()
+                                .map(|m| m.rebuild_launcher_index())
+                        })
+                        .unwrap_or(0)
+                });
+                send_ipc_response(IpcResponse::LauncherIndexRebuilt { indexed_count });
             }
             IpcRequest::GetDiagLogs => {
                 let entries = diag_log::recent_entries()
@@ -1707,17 +1782,17 @@ fn handle_ipc_requests(
                         message: e.message,
                     })
                     .collect();
-                let _ = ipc_server.send(IpcResponse::DiagLogs { entries });
+                send_ipc_response(IpcResponse::DiagLogs { entries });
             }
             IpcRequest::ClearDiagLogs => {
                 diag_log::clear_entries();
-                let _ = ipc_server.send(IpcResponse::DiagLogs {
+                send_ipc_response(IpcResponse::DiagLogs {
                     entries: Vec::new(),
                 });
             }
             IpcRequest::GetAppProfiles => {
                 let profiles = app_profiles::snapshot_sorted();
-                let _ = ipc_server.send(IpcResponse::AppProfiles { profiles });
+                send_ipc_response(IpcResponse::AppProfiles { profiles });
             }
             IpcRequest::UpsertAppProfile(profile) => {
                 let profiles = match app_profiles::upsert_and_reload(&profile) {
@@ -1730,16 +1805,16 @@ fn handle_ipc_requests(
                         app_profiles::snapshot_sorted()
                     }
                 };
-                modules.reconcile(shared_cfg, free_cursor_active);
+                reconcile_daemon_modules(shared_cfg, free_cursor_active);
                 window_memory::notify_exclusions_changed();
                 let _ = hook_tx.try_send(HookEvent::AppProfilesUpdated);
-                let _ = ipc_server.send(IpcResponse::AppProfiles { profiles });
+                send_ipc_response(IpcResponse::AppProfiles { profiles });
                 let cfg = shared_cfg
                     .read()
                     .map(|c| c.clone())
                     .unwrap_or_default();
-                let snapshot = take_snapshot(modules, &cfg);
-                let _ = ipc_server.send(IpcResponse::RuntimeState {
+                let snapshot = take_snapshot(&cfg);
+                send_ipc_response(IpcResponse::RuntimeState {
                     config: cfg,
                     modules: snapshot,
                 });
@@ -1755,32 +1830,47 @@ fn handle_ipc_requests(
                         app_profiles::snapshot_sorted()
                     }
                 };
-                modules.reconcile(shared_cfg, free_cursor_active);
+                reconcile_daemon_modules(shared_cfg, free_cursor_active);
                 window_memory::notify_exclusions_changed();
                 let _ = hook_tx.try_send(HookEvent::AppProfilesUpdated);
-                let _ = ipc_server.send(IpcResponse::AppProfiles { profiles });
+                send_ipc_response(IpcResponse::AppProfiles { profiles });
                 let cfg = shared_cfg
                     .read()
                     .map(|c| c.clone())
                     .unwrap_or_default();
-                let snapshot = take_snapshot(modules, &cfg);
-                let _ = ipc_server.send(IpcResponse::RuntimeState {
+                let snapshot = take_snapshot(&cfg);
+                send_ipc_response(IpcResponse::RuntimeState {
                     config: cfg,
                     modules: snapshot,
                 });
             }
             IpcRequest::GetUpdateStatus => {
-                let _ = ipc_server.send(IpcResponse::UpdateStatus(updater.snapshot()));
+                let snap = DAEMON_RUNTIME.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|rt| rt.updater.snapshot())
+                        .unwrap_or_default()
+                });
+                send_ipc_response(IpcResponse::UpdateStatus(snap));
             }
             IpcRequest::CheckForUpdates => {
                 let skipped = shared_cfg
                     .read()
                     .map(|c| c.skipped_update_version.clone())
                     .unwrap_or_default();
-                updater.start_check(env!("CARGO_PKG_VERSION"), &skipped, false);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        rt.updater
+                            .start_check(env!("CARGO_PKG_VERSION"), &skipped, false);
+                    }
+                });
             }
             IpcRequest::InstallUpdate => {
-                updater.start_install(true);
+                DAEMON_RUNTIME.with(|cell| {
+                    if let Some(rt) = cell.borrow().as_ref() {
+                        rt.updater.start_install(true);
+                    }
+                });
             }
             IpcRequest::SkipUpdateVersion(ver) => {
                 let trimmed = ver.trim().trim_start_matches(['v', 'V']).to_string();
@@ -1792,14 +1882,19 @@ fn handle_ipc_requests(
                 }
                 if let Some(cfg) = saved_cfg {
                     let _ = cfg.save("config.toml");
-                    let snapshot = take_snapshot(modules, &cfg);
-                    let _ = ipc_server.send(IpcResponse::RuntimeState {
+                    let snapshot = take_snapshot(&cfg);
+                    send_ipc_response(IpcResponse::RuntimeState {
                         config: cfg,
                         modules: snapshot,
                     });
                 }
-                let upd_snap = updater.mark_skip_version(&trimmed);
-                let _ = ipc_server.send(IpcResponse::UpdateStatus(upd_snap));
+                let upd_snap = DAEMON_RUNTIME.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|rt| rt.updater.mark_skip_version(&trimmed))
+                        .unwrap_or_default()
+                });
+                send_ipc_response(IpcResponse::UpdateStatus(upd_snap));
             }
         }
     }
@@ -2400,4 +2495,31 @@ fn run_worker_loop(
     state.restore_all_hidden_windows();
     sync_state_sets(&mut state);
     sync_hidden_windows(&mut state);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_known_cli_flag;
+
+    #[test]
+    fn known_cli_flags_include_hardened_updater_options() {
+        for flag in [
+            "--settings",
+            "--system",
+            "--autostart",
+            "--apply-update",
+            "--wait-pid",
+            "--staged",
+            "--target",
+            "--sha256",
+            "--relaunch-settings",
+            "--de-elevate",
+            "--",
+        ] {
+            assert!(is_known_cli_flag(flag), "expected known flag: {flag}");
+        }
+        assert!(is_known_cli_flag("--SHA256"));
+        assert!(!is_known_cli_flag("--unknown-flag"));
+        assert!(!is_known_cli_flag(r"C:\path\to\image.png"));
+    }
 }
