@@ -6,7 +6,7 @@
 
 Управление окнами, курсором, скриншотами, буфером обмена, панелями задач и быстрым поиском — без Electron, WebView2 и фоновой нагрузки.
 
-[![Version](https://img.shields.io/badge/version-1.2.2-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
+[![Version](https://img.shields.io/badge/version-1.2.3-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#требования)
 [![Rust](https://img.shields.io/badge/Rust-Win32%20API%200.58-DEA584?style=flat-square&logo=rust&logoColor=1a1a1a)](#архитектура)
 [![Footprint](https://img.shields.io/badge/daemon-3--6%20MB%20RAM%20%7C%200.0%25%20CPU-2EA043?style=flat-square)](#архитектура)

@@ -769,7 +769,10 @@ unsafe fn show_dialog_inner(owner: HWND, spec: &DialogSpec<'_>) -> DialogResult 
 
     let mut msg = MSG::default();
     let mut external_quit: Option<i32> = None;
-    while !(*raw_state).done {
+    loop {
+        if (*raw_state).done {
+            break;
+        }
         let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
         if ret <= 0 {
             if ret == 0 {

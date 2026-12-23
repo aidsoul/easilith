@@ -121,7 +121,7 @@ pub fn build_dib_icon_payload_for(kind: AppIconKind, size: u32) -> Vec<u8> {
     let rgba = render_rgba_for(kind, s);
 
     let xor_len = (s * s * 4) as usize;
-    let and_row_stride = (((s + 31) / 32) * 4) as usize;
+    let and_row_stride = (s.div_ceil(32) * 4) as usize;
     let and_len = and_row_stride * (s as usize);
 
     let mut out = Vec::with_capacity(40 + xor_len + and_len);
@@ -350,7 +350,7 @@ fn sample_editor_icon_pixel(u: f32, v: f32) -> [f32; 4] {
     let outer_d = sd_rounded_box(u - FRAME_CX, v - FRAME_CY, FRAME_HX, FRAME_HY, FRAME_R);
     if outer_d <= 0.0 {
         let inner_d = sd_rounded_box(u - FRAME_CX, v - FRAME_CY, INNER_HX, INNER_HY, INNER_R);
-        if inner_d > 0.0 || (v >= DIV_TOP && v <= DIV_BOT) {
+        if inner_d > 0.0 || (DIV_TOP..=DIV_BOT).contains(&v) {
             let vt = ((v - (FRAME_CY - FRAME_HY)) / (2.0 * FRAME_HY)).clamp(0.0, 1.0);
             let mut c = [
                 lerp(0.965, 0.835, vt),
@@ -471,7 +471,7 @@ fn sample_editor_icon_pixel(u: f32, v: f32) -> [f32; 4] {
 
     if pen_d <= 0.0 {
         let shade_t = ((across / PEN_HW).clamp(-1.0, 1.0) + 1.0) * 0.5;
-        let c = if along >= BAND_START && along <= BAND_END {
+        let c = if (BAND_START..=BAND_END).contains(&along) {
             [
                 lerp(0.320, 0.000, shade_t),
                 lerp(0.780, 0.470, shade_t),
@@ -602,6 +602,7 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sd_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     let e0x = bx - ax;
     let e0y = by - ay;

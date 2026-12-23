@@ -557,7 +557,7 @@ pub(super) fn build_taskbar_monitor_options(cfg: &AppConfig) -> Vec<TaskbarMonit
 pub(super) fn taskbar_alpha_to_percent(alpha: u8) -> u8 {
     if alpha <= 1 {
         0
-    } else if alpha >= 255 {
+    } else if alpha == 255 {
         100
     } else {
         (((alpha as u16) * 100 + 127) / 255).clamp(1, 99) as u8

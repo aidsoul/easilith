@@ -1,6 +1,6 @@
 [package]
 name = "easilith"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 authors = ["aidsoul <work-aidsoul@outlook.com>"]
 description = "Easilith — Lightweight multi-monitor window & cursor manager using native Win32 API"
@@ -68,3 +68,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }

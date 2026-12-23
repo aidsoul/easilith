@@ -173,7 +173,7 @@ fn hung_window_from_ghost_window(ghost: HWND) -> Option<HWND> {
     let func = (*PROC.get_or_init(|| unsafe {
         let hmod = GetModuleHandleW(w!("user32.dll")).ok()?;
         let proc = GetProcAddress(hmod, s!("HungWindowFromGhostWindow"))?;
-        Some(std::mem::transmute::<_, HungFromGhostFn>(proc))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, HungFromGhostFn>(proc))
     }))?;
     let raw = unsafe { func(ghost.0) };
     if raw.is_null() {
