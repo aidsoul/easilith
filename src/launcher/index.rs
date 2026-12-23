@@ -352,11 +352,13 @@ pub fn transliterate_query_variants(input_lower: &str) -> Vec<String> {
         }
     }
 
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(3);
     if has_cyrillic && !has_latin {
         let mut primary = String::with_capacity(input_lower.len());
         let mut loanword = String::with_capacity(input_lower.len());
+        let mut u_variant = String::with_capacity(input_lower.len());
         let mut has_loan_diff = false;
+        let mut has_u_diff = false;
         for ch in input_lower.chars() {
             let p = match ch {
                 'а' => "a",
@@ -391,6 +393,7 @@ pub fn transliterate_query_variants(input_lower: &str) -> Vec<String> {
                 other => {
                     primary.push(other);
                     loanword.push(other);
+                    u_variant.push(other);
                     continue;
                 }
             };
@@ -409,14 +412,25 @@ pub fn transliterate_query_variants(input_lower: &str) -> Vec<String> {
                 }
                 _ => p,
             };
+            // English short 'u' is commonly transcribed as Russian 'а' (e.g. гитхаб -> github, раст -> rust).
+            let u = if ch == 'а' {
+                has_u_diff = true;
+                "u"
+            } else {
+                l
+            };
             primary.push_str(p);
             loanword.push_str(l);
+            u_variant.push_str(u);
         }
         if !primary.is_empty() && primary != input_lower {
             out.push(primary);
         }
         if has_loan_diff && !loanword.is_empty() && !out.iter().any(|s| s == &loanword) {
             out.push(loanword);
+        }
+        if has_u_diff && !u_variant.is_empty() && !out.iter().any(|s| s == &u_variant) {
+            out.push(u_variant);
         }
     } else if has_latin && !has_cyrillic {
         let bytes = input_lower.as_bytes();
@@ -1564,7 +1578,28 @@ impl RamIndex {
                     &mut combined_pos,
                     &mut pos_tmp,
                 );
-                sc
+                if sc.is_some() || ext_filter.is_none() {
+                    sc
+                } else {
+                    // When an `ext:` / `*.ext` filter already matched the filename, allow the
+                    // single remaining token to match the parent directory (e.g. `ext:toml easilith`).
+                    let dir_node = self.dirs.get(entry.parent_id as usize);
+                    let dir_fold = dir_node.map(|d| d.fold.as_ref()).unwrap_or("");
+                    let dir_orig = dir_node.map(|d| d.orig.as_ref()).unwrap_or("");
+                    if !dir_fold.is_empty() {
+                        matchers[0]
+                            .score_against(
+                                dir_fold,
+                                dir_orig,
+                                &mut chars_buf,
+                                &mut pos_dir_best,
+                                &mut pos_dir_tmp,
+                            )
+                            .map(|ds| (ds / 2).max(80) + 140)
+                    } else {
+                        None
+                    }
+                }
             } else {
                 // Multi-token / parent-directory matching:
                 // Every token must match either `name_fold` or `parent_dir.fold`,
@@ -1653,7 +1688,7 @@ impl RamIndex {
                     }
                 }
 
-                if all_ok && name_hits > 0 {
+                if all_ok && (name_hits > 0 || ext_filter.is_some()) {
                     combined_pos.sort_unstable();
                     combined_pos.dedup();
                     Some(total / (matchers.len() as i32) + (name_hits as i32) * 40)
@@ -1748,7 +1783,7 @@ impl RamIndex {
                     }
                 }
                 let (parent_orig, _) = split_parent_and_leaf(&rec.path_orig);
-                let parent_fold = if !single_token {
+                let parent_fold = if !single_token || ext_filter.is_some() {
                     fold_lower(parent_orig)
                 } else {
                     String::new()
@@ -1756,13 +1791,26 @@ impl RamIndex {
 
                 combined_pos.clear();
                 let base_score_opt = if single_token {
-                    matchers[0].score_against(
+                    let sc = matchers[0].score_against(
                         &rec_fold,
                         &rec.name_orig,
                         &mut chars_buf,
                         &mut combined_pos,
                         &mut pos_tmp,
-                    )
+                    );
+                    if sc.is_some() || ext_filter.is_none() || parent_fold.is_empty() {
+                        sc
+                    } else {
+                        matchers[0]
+                            .score_against(
+                                &parent_fold,
+                                parent_orig,
+                                &mut chars_buf,
+                                &mut pos_dir_best,
+                                &mut pos_dir_tmp,
+                            )
+                            .map(|ds| (ds / 2).max(80) + 140)
+                    }
                 } else {
                     let mut total = 0i32;
                     let mut name_hits = 0usize;
@@ -1797,7 +1845,7 @@ impl RamIndex {
                             break;
                         }
                     }
-                    if all_ok && name_hits > 0 {
+                    if all_ok && (name_hits > 0 || ext_filter.is_some()) {
                         combined_pos.sort_unstable();
                         combined_pos.dedup();
                         Some(total / (matchers.len() as i32) + (name_hits as i32) * 40)
@@ -2158,7 +2206,7 @@ pub(crate) fn fuzzy_score(
         if qi < q_len && nc == query[qi] {
             let is_boundary = ni == 0 || is_word_sep(name_fold[ni - 1]) || is_camel;
             if is_boundary {
-                score += 110;
+                score += 80;
             }
             if let Some(pm) = prev_match {
                 if ni == pm + 1 {

@@ -186,7 +186,15 @@ impl ClipboardHistoryStore {
     }
 
     pub fn query_results(&self, raw_filter: &str, max_results: usize) -> Vec<SearchResult> {
-        let now = now_unix_secs();
+        self.query_results_at(raw_filter, max_results, now_unix_secs())
+    }
+
+    pub(crate) fn query_results_at(
+        &self,
+        raw_filter: &str,
+        max_results: usize,
+        now: u64,
+    ) -> Vec<SearchResult> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
@@ -674,7 +682,7 @@ mod tests {
         store.push_text("beta".into(), 2, 110);
         store.push_text("alpha".into(), 3, 120); // moves alpha to front
 
-        let res = store.query_results("", 10);
+        let res = store.query_results_at("", 10, 125);
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].path_orig, "alpha");
         assert_eq!(res[1].path_orig, "beta");

@@ -122,7 +122,7 @@ enum LaunchMode {
     Shot(screenshots::ShotCommand),
     KillPicker,
     Toast(ui_common::toast::ToastSpec),
-    ApplyUpdate(updater::ApplyUpdateArgs),
+    ApplyUpdate(Result<updater::ApplyUpdateArgs, String>),
     InvalidArgs,
 }
 
@@ -220,10 +220,12 @@ fn parse_launch_mode() -> LaunchMode {
                         continue;
                     }
                     if s.eq_ignore_ascii_case("--apply-update") {
-                        mode = Some(match updater::parse_apply_update_cli(&mut args) {
-                            Some(parsed) => LaunchMode::ApplyUpdate(parsed),
-                            None => LaunchMode::InvalidArgs,
-                        });
+                        mode = Some(LaunchMode::ApplyUpdate(
+                            updater::parse_apply_update_cli(&mut args).ok_or_else(|| {
+                                "Переданы некорректные параметры запуска установщика обновления."
+                                    .to_string()
+                            }),
+                        ));
                         continue;
                     }
                     if s.eq_ignore_ascii_case("--history") {
@@ -607,10 +609,16 @@ fn main() -> windows::core::Result<()> {
             ui_common::toast::run_toast_blocking(spec);
             return Ok(());
         }
-        LaunchMode::ApplyUpdate(args) => {
+        LaunchMode::ApplyUpdate(Ok(args)) => {
             ui_common::set_current_process_app_user_model_id("Easilith.App");
             ui_common::enable_dark_menus_for_process();
             return updater::run_apply_update_process(args);
+        }
+        LaunchMode::ApplyUpdate(Err(err)) => {
+            ui_common::set_current_process_app_user_model_id("Easilith.App");
+            ui_common::enable_dark_menus_for_process();
+            updater::report_apply_update_error(&err);
+            return Ok(());
         }
         LaunchMode::InvalidArgs => {
             diag_log::log_warn("cli", "Missing required path argument for viewer/editor mode");
@@ -625,8 +633,22 @@ fn main() -> windows::core::Result<()> {
     ui_common::set_current_process_app_user_model_id("Easilith.App");
     let launched_at_logon = autostart_launch || is_early_boot_session();
 
-    let Some(_instance_guard) = SecuredMutexGuard::acquire("Local\\EasilithSingleInstanceMutex")
-    else {
+    let instance_guard = if post_update_launch {
+        let mut guard = None;
+        for attempt in 0..30 {
+            if let Some(g) = SecuredMutexGuard::acquire("Local\\EasilithSingleInstanceMutex") {
+                guard = Some(g);
+                break;
+            }
+            if attempt < 29 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        guard
+    } else {
+        SecuredMutexGuard::acquire("Local\\EasilithSingleInstanceMutex")
+    };
+    let Some(_instance_guard) = instance_guard else {
         return Ok(());
     };
 

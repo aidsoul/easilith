@@ -45,6 +45,8 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
 const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
+#[cfg(windows)]
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -70,15 +72,22 @@ pub struct ReleaseInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyUpdateArgs {
     pub wait_pid: u32,
-    pub staged_exe: PathBuf,
+    /// Present in hardened v2 handoff (`--staged` + `--sha256`).
+    /// `None` in legacy v1 handoff from older Easilith releases that launch the staged binary
+    /// directly with `--apply-update --wait-pid <pid> --target <target> [--relaunch-settings]`.
+    pub staged_exe: Option<PathBuf>,
     pub target_exe: PathBuf,
-    pub expected_sha256: String,
+    pub expected_sha256: Option<String>,
     pub relaunch_settings: bool,
     pub de_elevate_relaunch: bool,
 }
 
 /// Parses CLI arguments following `--apply-update`.
-/// Requires `--staged`, `--target`, and a valid 64-character hex `--sha256`.
+/// Supports:
+/// - Hardened v2 protocol: `--target` + `--staged` + valid 64-hex `--sha256`.
+/// - Legacy v1 protocol (upgrading from older Easilith releases): `--target` only (neither
+///   `--staged` nor `--sha256` provided), where the running `easilith_update_*.exe` is the staged file.
+/// Rejects partial or malformed v2 arguments (e.g. `--staged` without valid `--sha256`).
 pub fn parse_apply_update_cli<I>(iter: I) -> Option<ApplyUpdateArgs>
 where
     I: IntoIterator<Item = OsString>,
@@ -88,6 +97,8 @@ where
     let mut staged_exe: Option<PathBuf> = None;
     let mut target_exe: Option<PathBuf> = None;
     let mut expected_sha256: Option<String> = None;
+    let mut saw_staged = false;
+    let mut saw_sha256 = false;
     let mut relaunch_settings = false;
     let mut de_elevate_relaunch = false;
 
@@ -101,6 +112,7 @@ where
                 .and_then(|v| v.to_str()?.parse::<u32>().ok())
                 .unwrap_or(0);
         } else if flag.eq_ignore_ascii_case("--staged") {
+            saw_staged = true;
             staged_exe = args
                 .next()
                 .filter(|v| !v.is_empty())
@@ -111,6 +123,7 @@ where
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
         } else if flag.eq_ignore_ascii_case("--sha256") {
+            saw_sha256 = true;
             expected_sha256 = args
                 .next()
                 .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
@@ -122,11 +135,25 @@ where
         }
     }
 
+    let target_exe = target_exe?;
+    if saw_staged || saw_sha256 {
+        let staged = staged_exe?;
+        let sha256 = expected_sha256?;
+        return Some(ApplyUpdateArgs {
+            wait_pid,
+            staged_exe: Some(staged),
+            target_exe,
+            expected_sha256: Some(sha256),
+            relaunch_settings,
+            de_elevate_relaunch,
+        });
+    }
+
     Some(ApplyUpdateArgs {
         wait_pid,
-        staged_exe: staged_exe?,
-        target_exe: target_exe?,
-        expected_sha256: expected_sha256?,
+        staged_exe: None,
+        target_exe,
+        expected_sha256: None,
         relaunch_settings,
         de_elevate_relaunch,
     })
@@ -478,6 +505,10 @@ pub fn cleanup_stale_update_artifacts() {
             let _ = fs::remove_file(&old_path);
         }
         if let Some(dir) = exe_path.parent() {
+            if let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) {
+                let old_prefix = format!("{}.old.", exe_name);
+                cleanup_temp_files_in_dir_ci(dir, &old_prefix);
+            }
             cleanup_temp_files_in_dir(dir, ".easilith_new_");
         }
     }
@@ -507,9 +538,35 @@ fn cleanup_temp_files_in_dir(dir: &Path, prefix: &str) {
     }
 }
 
+fn cleanup_temp_files_in_dir_ci(dir: &Path, prefix: &str) {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_lower = name.to_string_lossy().to_ascii_lowercase();
+        if !name_lower.starts_with(&prefix_lower) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 fn make_old_backup_path(target_exe: &Path) -> PathBuf {
     let mut os = target_exe.as_os_str().to_os_string();
     os.push(".old");
+    PathBuf::from(os)
+}
+
+fn make_unique_old_backup_path(target_exe: &Path) -> PathBuf {
+    let mut os = target_exe.as_os_str().to_os_string();
+    os.push(format!(".old.{}", std::process::id()));
     PathBuf::from(os)
 }
 
@@ -703,25 +760,75 @@ fn launch_elevated_apply_update(
     }
 }
 
+/// Logs and displays a visible error toast when `--apply-update` fails (including CLI errors).
+pub fn report_apply_update_error(err: &str) {
+    diag_log::log_error("updater", format!("Apply update failed: {}", err));
+    toast::run_toast_blocking(
+        toast::toast_error("Ошибка установки обновления", err).with_duration_ms(7_000),
+    );
+}
+
 /// Runs inside the `--apply-update` child process:
 /// waits for the old daemon to release handles/SQLite WAL, verifies and atomically swaps
 /// `target_exe` from a locked handle to `staged_exe`, and relaunches `target_exe` at the
 /// user's original privilege level.
 pub fn run_apply_update_process(args: ApplyUpdateArgs) -> windows::core::Result<()> {
     if let Err(err) = apply_update_inner(&args) {
-        diag_log::log_error("updater", format!("Apply update failed: {}", err));
-        toast::run_toast_blocking(
-            toast::toast_error("Ошибка установки обновления", err).with_duration_ms(7_000),
-        );
+        report_apply_update_error(&err);
     }
     Ok(())
 }
 
-fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
-    if !is_hex_sha256(&args.expected_sha256) {
-        return Err("Передан некорректный хеш SHA-256 обновления.".into());
+fn is_legacy_staged_self(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.starts_with("easilith_update_") || !lower.ends_with(".exe") {
+        return false;
     }
-    let staged_exe = &args.staged_exe;
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent_is_updates = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("updates"));
+    let grandparent_is_easilith = parent
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("easilith"));
+    parent_is_updates && grandparent_is_easilith
+}
+
+fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
+    let (staged_exe, expected_sha256, is_self_staged) =
+        match (&args.staged_exe, &args.expected_sha256) {
+            (Some(staged), Some(sha)) => {
+                if !is_hex_sha256(sha) {
+                    return Err("Передан некорректный хеш SHA-256 обновления.".into());
+                }
+                (staged.clone(), Some(sha.as_str()), false)
+            }
+            (None, None) => {
+                // Backward-compatible legacy v1 protocol: older Easilith releases launch the
+                // downloaded `easilith_update_*.exe` directly with `--wait-pid` and `--target`.
+                let current_exe = std::env::current_exe().map_err(|e| {
+                    format!("Не удалось определить путь установщика обновления: {}", e)
+                })?;
+                if !is_legacy_staged_self(&current_exe) {
+                    return Err(
+                        "Запуск установки обновления без параметров --staged/--sha256 разрешён только из загруженного файла обновления.".into(),
+                    );
+                }
+                (current_exe, None, true)
+            }
+            _ => {
+                return Err("Переданы неполные параметры проверки обновления (--staged / --sha256).".into());
+            }
+        };
+
     let target_exe = &args.target_exe;
     if !staged_exe.is_absolute()
         || !staged_exe
@@ -737,14 +844,14 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     {
         return Err("Целевой путь обновления должен быть абсолютным путём к .exe.".into());
     }
-    reject_symlink_path(staged_exe, "Отклонено чтение staged-файла через символическую ссылку")
+    reject_symlink_path(&staged_exe, "Отклонено чтение staged-файла через символическую ссылку")
         .map_err(|e| e.to_string())?;
     reject_symlink_path(target_exe, "Отклонена замена через символическую ссылку")
         .map_err(|e| e.to_string())?;
 
-    let same_target = staged_exe == target_exe
+    let same_target = staged_exe == *target_exe
         || matches!(
-            (fs::canonicalize(staged_exe), fs::canonicalize(target_exe)),
+            (fs::canonicalize(&staged_exe), fs::canonicalize(target_exe)),
             (Ok(a), Ok(b)) if a == b
         );
     if same_target {
@@ -759,28 +866,39 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     wait_for_mutex_release("Local\\EasilithSingleInstanceMutex", Duration::from_secs(3));
     wait_for_mutex_release("Local\\EasilithSettingsInstanceMutex", Duration::from_secs(2));
 
-    // Stream from a single `FILE_SHARE_READ`-locked handle into `target_dir/.easilith_new_*.tmp`
-    // while computing SHA-256 and validating the PE64 header in one pass (zero TOCTOU window).
+    // Stream from a deny-write handle into `target_dir/.easilith_new_*.tmp` while computing
+    // SHA-256 (when provided in v2) and validating the PE64 header in one pass.
     let temp_new = target_dir.join(format!(".easilith_new_{}.tmp", std::process::id()));
     reject_symlink_path(&temp_new, "Отклонён временный путь через символическую ссылку")
         .map_err(|e| e.to_string())?;
     if fs::symlink_metadata(&temp_new).is_ok() {
         let _ = fs::remove_file(&temp_new);
     }
-    if let Err(err) = copy_and_verify_staged_file(staged_exe, &temp_new, &args.expected_sha256) {
+    if let Err(err) = copy_and_verify_staged_file(
+        &staged_exe,
+        &temp_new,
+        expected_sha256,
+        is_self_staged,
+    ) {
         let _ = fs::remove_file(&temp_new);
         return Err(err);
     }
 
-    let backup_old = make_old_backup_path(target_exe);
+    let mut backup_old = make_old_backup_path(target_exe);
     reject_symlink_path(&backup_old, "Отклонён резервный путь .old через символическую ссылку")
         .map_err(|e| e.to_string())?;
-    if fs::symlink_metadata(&backup_old).is_ok() {
-        let _ = fs::remove_file(&backup_old);
+    if fs::symlink_metadata(&backup_old).is_ok() && fs::remove_file(&backup_old).is_err() {
+        // If a leftover `.old` is locked (e.g. antivirus or prior image), use a unique backup name.
+        backup_old = make_unique_old_backup_path(target_exe);
+        reject_symlink_path(&backup_old, "Отклонён резервный путь .old через символическую ссылку")
+            .map_err(|e| e.to_string())?;
+        if fs::symlink_metadata(&backup_old).is_ok() {
+            let _ = fs::remove_file(&backup_old);
+        }
     }
 
-    // On Windows NTFS, a running `.exe` (this `--apply-update` process) can be renamed on the same
-    // volume even while its image is mapped; the new daemon cleans up `.old` on startup/timer.
+    // On Windows NTFS, a running `.exe` (this `--apply-update` process in v2 mode) can be renamed
+    // on the same volume even while its image is mapped; the new daemon cleans up `.old*` on startup.
     let target_exists = fs::symlink_metadata(target_exe).is_ok();
     if target_exists {
         if let Err(err) = move_file_replace_with_retry(target_exe, &backup_old) {
@@ -804,9 +922,11 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         schedule_delete_on_reboot(&backup_old);
     }
 
-    // Best-effort cleanup of the staged file in `%LOCALAPPDATA%\Easilith\updates`.
-    if reject_symlink_path(staged_exe, "symlink").is_ok() {
-        let _ = fs::remove_file(staged_exe);
+    // Best-effort cleanup of the staged file in `%LOCALAPPDATA%\Easilith\updates` (skipped in
+    // legacy self-staged mode where Windows keeps the running image locked until exit; the
+    // restarted daemon removes `easilith_update_*` on startup).
+    if !is_self_staged && reject_symlink_path(&staged_exe, "symlink").is_ok() {
+        let _ = fs::remove_file(&staged_exe);
     }
 
     let relaunch_arg = if args.relaunch_settings {
@@ -1021,13 +1141,14 @@ fn spawn_de_elevated_via_shell_token(exe_path: &Path, arg: &str) -> Result<(), S
     Ok(())
 }
 
-/// Opens `src` with `FILE_SHARE_READ` only (blocking concurrent modification/rename/deletion),
-/// verifies reparse-point absence, size bounds, PE64 header, and exact SHA-256 while streaming
-/// directly into `dst` inside the target directory.
+/// Opens `src` with deny-write sharing (`FILE_SHARE_READ`, plus `FILE_SHARE_DELETE` when reading
+/// the currently running image in legacy v1 mode), verifies reparse-point absence, size bounds,
+/// PE64 header, and exact SHA-256 (when supplied in v2 mode) while streaming directly into `dst`.
 fn copy_and_verify_staged_file(
     src: &Path,
     dst: &Path,
-    expected_sha256: &str,
+    expected_sha256: Option<&str>,
+    allow_delete_share: bool,
 ) -> Result<(), String> {
     reject_symlink_path(src, "Небезопасный исходный путь").map_err(|e| e.to_string())?;
     reject_symlink_path(dst, "Небезопасный целевой путь").map_err(|e| e.to_string())?;
@@ -1036,10 +1157,17 @@ fn copy_and_verify_staged_file(
     in_opts.read(true);
     #[cfg(windows)]
     {
+        let share = if allow_delete_share {
+            FILE_SHARE_READ_ONLY | FILE_SHARE_DELETE
+        } else {
+            FILE_SHARE_READ_ONLY
+        };
         in_opts
-            .share_mode(FILE_SHARE_READ_ONLY)
+            .share_mode(share)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(not(windows))]
+    let _ = allow_delete_share;
     let mut in_file = in_opts
         .open(src)
         .map_err(|e| format!("Ошибка чтения staged-файла: {}", e))?;
@@ -1066,7 +1194,11 @@ fn copy_and_verify_staged_file(
         .open(dst)
         .map_err(|e| format!("Ошибка создания временного файла: {}", e))?;
 
-    let mut hasher = Sha256Hasher::new()?;
+    let mut hasher = if expected_sha256.is_some() {
+        Some(Sha256Hasher::new()?)
+    } else {
+        None
+    };
     let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
     let mut header_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut total_bytes: u64 = 0;
@@ -1087,7 +1219,9 @@ fn copy_and_verify_staged_file(
             let take = (4096 - header_buf.len()).min(chunk.len());
             header_buf.extend_from_slice(&chunk[..take]);
         }
-        hasher.update(chunk)?;
+        if let Some(h) = hasher.as_mut() {
+            h.update(chunk)?;
+        }
         out_file
             .write_all(chunk)
             .map_err(|e| format!("Ошибка записи обновления: {}", e))?;
@@ -1100,12 +1234,14 @@ fn copy_and_verify_staged_file(
         return Err("Файл обновления повреждён (неверный заголовок PE64).".into());
     }
 
-    let actual_hex = hasher.finish_hex()?;
-    if !actual_hex.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "Повторная проверка SHA-256 перед установкой не пройдена (ожидалось {:.12}…, получено {:.12}…).",
-            expected_sha256, actual_hex
-        ));
+    if let (Some(expected_hex), Some(h)) = (expected_sha256, hasher) {
+        let actual_hex = h.finish_hex()?;
+        if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+            return Err(format!(
+                "Повторная проверка SHA-256 перед установкой не пройдена (ожидалось {:.12}…, получено {:.12}…).",
+                expected_hex, actual_hex
+            ));
+        }
     }
 
     out_file
@@ -1121,9 +1257,7 @@ fn move_file_replace_with_retry(from: &Path, to: &Path) -> Result<(), String> {
         use windows::Win32::Foundation::{
             GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
         };
-        use windows::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 
         let from_w = to_wide(&from.to_string_lossy());
         let to_w = to_wide(&to.to_string_lossy());
@@ -1134,7 +1268,7 @@ fn move_file_replace_with_retry(from: &Path, to: &Path) -> Result<(), String> {
                 MoveFileExW(
                     PCWSTR(from_w.as_ptr()),
                     PCWSTR(to_w.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    MOVEFILE_REPLACE_EXISTING,
                 )
             };
             if res.is_ok() {
@@ -1189,30 +1323,12 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) {
 }
 
 fn wait_for_mutex_release(name: &str, timeout: Duration) {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
-            fn CloseHandle(h_object: isize) -> i32;
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if !crate::ipc::is_named_mutex_held(name) {
+            return;
         }
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        let wide = to_wide(name);
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr()) };
-            if h == 0 {
-                return;
-            }
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (name, timeout);
+        thread::sleep(Duration::from_millis(80));
     }
 }
 
@@ -2639,7 +2755,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_update_cli_requires_staged_target_and_valid_sha256() {
+    fn apply_update_cli_supports_v2_and_legacy_v1_and_rejects_partial() {
         let valid_sha = "A1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
         let args = [
             "--wait-pid",
@@ -2656,21 +2772,48 @@ mod tests {
         .into_iter()
         .map(OsString::from);
 
-        let parsed = parse_apply_update_cli(args).expect("valid apply-update CLI must parse");
+        let parsed = parse_apply_update_cli(args).expect("valid v2 apply-update CLI must parse");
         assert_eq!(parsed.wait_pid, 4242);
         assert_eq!(
             parsed.staged_exe,
-            PathBuf::from(r"C:\Users\me\AppData\Local\Easilith\updates\easilith_update.exe")
+            Some(PathBuf::from(
+                r"C:\Users\me\AppData\Local\Easilith\updates\easilith_update.exe"
+            ))
         );
         assert_eq!(
             parsed.target_exe,
             PathBuf::from(r"C:\Program Files\Easilith\easilith.exe")
         );
-        assert_eq!(parsed.expected_sha256, valid_sha.to_ascii_lowercase());
+        assert_eq!(
+            parsed.expected_sha256,
+            Some(valid_sha.to_ascii_lowercase())
+        );
         assert!(parsed.relaunch_settings);
         assert!(parsed.de_elevate_relaunch);
 
-        // Missing --sha256 must be rejected.
+        // Legacy v1 handoff from older Easilith releases (no --staged, no --sha256) must parse.
+        let legacy_args = [
+            "--wait-pid",
+            "777",
+            "--target",
+            r"C:\Program Files\Easilith\easilith.exe",
+            "--relaunch-settings",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        let legacy =
+            parse_apply_update_cli(legacy_args).expect("legacy v1 apply-update CLI must parse");
+        assert_eq!(legacy.wait_pid, 777);
+        assert_eq!(legacy.staged_exe, None);
+        assert_eq!(legacy.expected_sha256, None);
+        assert_eq!(
+            legacy.target_exe,
+            PathBuf::from(r"C:\Program Files\Easilith\easilith.exe")
+        );
+        assert!(legacy.relaunch_settings);
+        assert!(!legacy.de_elevate_relaunch);
+
+        // Partial v2 (--staged without --sha256) must be rejected.
         let missing_sha = [
             "--staged",
             r"C:\Temp\new.exe",
@@ -2694,7 +2837,7 @@ mod tests {
         .map(OsString::from);
         assert!(parse_apply_update_cli(bad_sha).is_none());
 
-        // Missing --staged must be rejected.
+        // Partial v2 (--sha256 without --staged) must be rejected.
         let missing_staged = [
             "--target",
             r"C:\Program Files\Easilith\easilith.exe",
@@ -2704,6 +2847,21 @@ mod tests {
         .into_iter()
         .map(OsString::from);
         assert!(parse_apply_update_cli(missing_staged).is_none());
+
+        // Missing --target must be rejected.
+        let missing_target = ["--wait-pid", "42"].into_iter().map(OsString::from);
+        assert!(parse_apply_update_cli(missing_target).is_none());
+
+        // Legacy self-staged path validator.
+        assert!(is_legacy_staged_self(Path::new(
+            r"C:\Users\Alice\AppData\Local\Easilith\updates\easilith_update_123_1700000000.exe"
+        )));
+        assert!(!is_legacy_staged_self(Path::new(
+            r"C:\Program Files\Easilith\easilith.exe"
+        )));
+        assert!(!is_legacy_staged_self(Path::new(
+            r"C:\Temp\easilith_update_123.exe"
+        )));
     }
 
     #[test]

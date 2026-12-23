@@ -1,6 +1,6 @@
 [package]
 name = "easilith"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 authors = ["aidsoul <work-aidsoul@outlook.com>"]
 description = "Easilith — Lightweight multi-monitor window & cursor manager using native Win32 API"
