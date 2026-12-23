@@ -1041,18 +1041,25 @@ impl FrameDecoder {
         self.buf.extend_from_slice(chunk);
 
         let mut frames = Vec::new();
-        while self.buf.len() >= 4 {
-            let len = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                as usize;
+        let mut consumed = 0usize;
+        let total = self.buf.len();
+        while total - consumed >= 4 {
+            let hdr = &self.buf[consumed..consumed + 4];
+            let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
             if len == 0 || len > MAX_IPC_FRAME_BYTES {
+                self.buf.clear();
                 return Err(());
             }
-            if self.buf.len() < 4 + len {
+            if total - consumed < 4 + len {
                 break;
             }
-            let payload = self.buf[4..4 + len].to_vec();
-            self.buf.drain(..4 + len);
-            frames.push(payload);
+            frames.push(self.buf[consumed + 4..consumed + 4 + len].to_vec());
+            consumed += 4 + len;
+        }
+        if consumed == total {
+            self.buf.clear();
+        } else if consumed > 0 {
+            self.buf.drain(..consumed);
         }
         Ok(frames)
     }

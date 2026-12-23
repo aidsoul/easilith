@@ -40,6 +40,9 @@ pub enum LauncherDbCmd {
         query_norm: Option<String>,
         now_secs: u64,
     },
+    ResetFrecency {
+        path_key: String,
+    },
     /// Commits a full crawl/reconcile pass: upserts all discovered items with `seen_gen`,
     /// removes entries with older `seen_gen`, optionally imports UserAssist once, and re-hydrates RAM.
     CommitFullScan {
@@ -648,6 +651,9 @@ enum PendingEvent {
         query_norm: Option<String>,
         now_secs: u64,
     },
+    ResetFrecency {
+        path_key: String,
+    },
 }
 
 struct PendingLauncherBatch {
@@ -759,6 +765,11 @@ impl PendingLauncherBatch {
             query_norm,
             now_secs,
         });
+        self.mark_dirty();
+    }
+
+    fn push_reset_frecency(&mut self, path_key: String) {
+        self.events.push(PendingEvent::ResetFrecency { path_key });
         self.mark_dirty();
     }
 
@@ -885,6 +896,21 @@ impl PendingLauncherBatch {
                                 }
                             }
                         }
+                    }
+                }
+                PendingEvent::ResetFrecency { path_key } => {
+                    if let Ok(mut stmt) = tx.prepare_cached(
+                        "DELETE FROM query_aliases
+                         WHERE item_id IN (SELECT id FROM items WHERE path_key = ?1)",
+                    ) {
+                        let _ = stmt.execute(params![path_key]);
+                    }
+                    if let Ok(mut stmt) = tx.prepare_cached(
+                        "UPDATE items
+                         SET launch_count = 0, frecency_score = 0.0, last_launched = 0
+                         WHERE path_key = ?1",
+                    ) {
+                        let _ = stmt.execute(params![path_key]);
                     }
                 }
             }
@@ -1198,6 +1224,9 @@ fn run_launcher_db_worker(rx: Receiver<LauncherDbCmd>, ram_index: Arc<RwLock<Ram
                 now_secs,
             } => {
                 pending.push_launch(path_key, query_norm, now_secs);
+            }
+            LauncherDbCmd::ResetFrecency { path_key } => {
+                pending.push_reset_frecency(path_key);
             }
             LauncherDbCmd::CommitFullScan {
                 items,

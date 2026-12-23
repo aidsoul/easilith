@@ -1,3 +1,4 @@
+pub mod bookmarks;
 pub mod calc;
 pub mod commands;
 pub mod crawler;
@@ -5,6 +6,7 @@ pub mod db;
 pub mod icons;
 pub mod index;
 pub mod overlay;
+pub mod path_browser;
 pub mod watcher;
 pub mod windows_search;
 

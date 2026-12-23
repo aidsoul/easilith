@@ -1,10 +1,11 @@
 mod actions;
 mod render;
 
-use actions::execute_selected;
-use actions::read_clipboard_text;
 use actions::copy_text_to_clipboard;
+use actions::execute_selected;
+use actions::format_copy_preview;
 use actions::key_down;
+use actions::read_clipboard_text;
 use render::present_layered;
 
 use super::*;
@@ -16,12 +17,12 @@ use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    GdiFlush, GetMonitorInfoW, IntersectClipRect, MonitorFromPoint, RestoreDC, SaveDC,
-    ScreenToClient, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
+    EndPaint, FillRect, GdiFlush, GetMonitorInfoW, IntersectClipRect, MonitorFromPoint, RestoreDC,
+    SaveDC, ScreenToClient, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
 use windows::Win32::System::DataExchange::{
@@ -34,9 +35,9 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_K, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_APPS, VK_BACK, VK_C, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_K, VK_LEFT, VK_MENU, VK_OEM_PERIOD,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_X,
 };
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, ILFree,
@@ -53,8 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNORMAL, ULW_ALPHA, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 #[link(name = "user32")]
@@ -128,6 +130,134 @@ impl Drop for OverlayFonts {
     }
 }
 
+/// Reusable 32-bit top-down layered DIB + cached GDI brushes held ONLY while the overlay is open.
+/// Dropped deterministically in `hide_and_drop` (On-Demand Drop) and on `Drop`.
+pub(super) struct OverlayLayeredSurface {
+    pub(super) mem_dc: HDC,
+    dib_bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    pub(super) bits_ptr: *mut std::ffi::c_void,
+    pub(super) caret_brush: HBRUSH,
+    pub(super) sel_brush: HBRUSH,
+    w: i32,
+    h: i32,
+}
+
+impl Default for OverlayLayeredSurface {
+    fn default() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            dib_bmp: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            bits_ptr: std::ptr::null_mut(),
+            caret_brush: HBRUSH::default(),
+            sel_brush: HBRUSH::default(),
+            w: 0,
+            h: 0,
+        }
+    }
+}
+
+impl OverlayLayeredSurface {
+    pub(super) unsafe fn ensure(&mut self, w: i32, h: i32) -> bool {
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        if self.mem_dc.0.is_null() {
+            self.mem_dc = CreateCompatibleDC(HDC::default());
+            if self.mem_dc.0.is_null() {
+                return false;
+            }
+            let _ = SetBkMode(self.mem_dc, TRANSPARENT);
+        }
+        if self.caret_brush.0.is_null() {
+            self.caret_brush = CreateSolidBrush(COL_ACCENT);
+        }
+        if self.sel_brush.0.is_null() {
+            self.sel_brush = CreateSolidBrush(COLORREF(crate::ui_common::rgb(36, 78, 112)));
+        }
+        if self.w == w && self.h == h && !self.dib_bmp.0.is_null() && !self.bits_ptr.is_null() {
+            return true;
+        }
+
+        self.release_dib();
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib_bmp) = CreateDIBSection(
+            self.mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            HANDLE::default(),
+            0,
+        ) else {
+            return false;
+        };
+        if dib_bmp.0.is_null() || bits_ptr.is_null() {
+            if !dib_bmp.0.is_null() {
+                let _ = DeleteObject(dib_bmp);
+            }
+            return false;
+        }
+        self.old_bmp = SelectObject(self.mem_dc, dib_bmp);
+        self.dib_bmp = dib_bmp;
+        self.bits_ptr = bits_ptr;
+        self.w = w;
+        self.h = h;
+        true
+    }
+
+    unsafe fn release_dib(&mut self) {
+        if !self.mem_dc.0.is_null() && !self.old_bmp.0.is_null() {
+            SelectObject(self.mem_dc, self.old_bmp);
+            self.old_bmp = HGDIOBJ::default();
+        }
+        if !self.dib_bmp.0.is_null() {
+            let _ = DeleteObject(self.dib_bmp);
+            self.dib_bmp = HBITMAP::default();
+        }
+        self.bits_ptr = std::ptr::null_mut();
+        self.w = 0;
+        self.h = 0;
+    }
+
+    unsafe fn destroy(&mut self) {
+        self.release_dib();
+        if !self.caret_brush.0.is_null() {
+            let _ = DeleteObject(self.caret_brush);
+            self.caret_brush = HBRUSH::default();
+        }
+        if !self.sel_brush.0.is_null() {
+            let _ = DeleteObject(self.sel_brush);
+            self.sel_brush = HBRUSH::default();
+        }
+        if !self.mem_dc.0.is_null() {
+            let _ = DeleteDC(self.mem_dc);
+            self.mem_dc = HDC::default();
+        }
+    }
+}
+
+impl Drop for OverlayLayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            self.destroy();
+        }
+    }
+}
+
 struct RowVisualSlot {
     result_idx: usize,
     rect: RECT,
@@ -144,6 +274,7 @@ struct OverlayState {
     dpi: i32,
     fonts: OverlayFonts,
     canvas: Canvas,
+    layered_surface: Option<OverlayLayeredSurface>,
     icon_cache: IconCache,
     visible: bool,
     drag_pending: bool,
@@ -159,6 +290,12 @@ struct OverlayState {
     query_scroll_x: i32,
     high_surrogate: Option<u16>,
     open_windows: Vec<OpenWindowEntry>,
+    bookmark_cache: BookmarkSessionCache,
+    running_procs: Option<Vec<RunningProcessEntry>>,
+    query_history: VecDeque<String>,
+    history_cursor: Option<usize>,
+    history_draft: String,
+    action_target: Option<SearchResult>,
     results: Vec<SearchResult>,
     row_slots: Vec<RowVisualSlot>,
     selected_idx: usize,
@@ -196,6 +333,7 @@ impl OverlayState {
             dpi,
             fonts: OverlayFonts::create(dpi),
             canvas: Canvas::empty(),
+            layered_surface: None,
             icon_cache: IconCache::new(scale(24, dpi)),
             visible: false,
             drag_pending: false,
@@ -211,6 +349,12 @@ impl OverlayState {
             query_scroll_x: 0,
             high_surrogate: None,
             open_windows: Vec::new(),
+            bookmark_cache: BookmarkSessionCache::new(),
+            running_procs: None,
+            query_history: VecDeque::with_capacity(16),
+            history_cursor: None,
+            history_draft: String::new(),
+            action_target: None,
             results: Vec::new(),
             row_slots: Vec::new(),
             selected_idx: 0,
@@ -259,6 +403,7 @@ impl OverlayState {
     }
 
     fn toggle_help_mode(&mut self) {
+        self.action_target = None;
         if self.is_help_active() {
             self.help_mode = false;
             if self.query.trim() == "?" {
@@ -273,6 +418,90 @@ impl OverlayState {
         self.status_notice = None;
         self.selected_idx = 0;
         self.refresh_results();
+    }
+
+    pub(super) fn push_query_history(&mut self, raw: &str) {
+        const MAX_HISTORY: usize = 15;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "?" {
+            return;
+        }
+        if let Some(pos) = self.query_history.iter().position(|q| q == trimmed) {
+            self.query_history.remove(pos);
+        }
+        self.query_history.push_front(trimmed.to_string());
+        while self.query_history.len() > MAX_HISTORY {
+            self.query_history.pop_back();
+        }
+    }
+
+    fn navigate_history(&mut self, older: bool) -> bool {
+        if self.query_history.is_empty() {
+            return false;
+        }
+        let next_query = if older {
+            match self.history_cursor {
+                None => {
+                    self.history_draft = self.query.clone();
+                    self.history_cursor = Some(0);
+                    self.query_history[0].clone()
+                }
+                Some(idx) if idx + 1 < self.query_history.len() => {
+                    self.history_cursor = Some(idx + 1);
+                    self.query_history[idx + 1].clone()
+                }
+                Some(_) => return false,
+            }
+        } else {
+            match self.history_cursor {
+                None => return false,
+                Some(0) => {
+                    self.history_cursor = None;
+                    std::mem::take(&mut self.history_draft)
+                }
+                Some(idx) => {
+                    self.history_cursor = Some(idx - 1);
+                    self.query_history[idx - 1].clone()
+                }
+            }
+        };
+
+        self.query = next_query;
+        self.caret_char = self.query.chars().count();
+        self.sel_anchor = None;
+        self.query_scroll_x = 0;
+        self.help_mode = false;
+        self.action_target = None;
+        self.status_notice = None;
+        self.selected_idx = 0;
+        self.refresh_results();
+        true
+    }
+
+    fn open_action_menu(&mut self) -> bool {
+        let Some(item) = self.results.get(self.selected_idx).cloned() else {
+            return false;
+        };
+        if !can_open_action_menu(&item) {
+            return false;
+        }
+        self.action_target = Some(item);
+        self.help_mode = false;
+        self.status_notice = None;
+        self.selected_idx = 0;
+        self.refresh_results();
+        true
+    }
+
+    fn close_action_menu(&mut self) -> bool {
+        if self.action_target.take().is_some() {
+            self.status_notice = None;
+            self.selected_idx = 0;
+            self.refresh_results();
+            true
+        } else {
+            false
+        }
     }
 
     fn query_rect(&self) -> RECT {
@@ -439,7 +668,9 @@ impl OverlayState {
         let now = now_unix_secs();
         let trimmed = self.query.trim();
 
-        if self.is_help_active() {
+        if let Some(ref target) = self.action_target {
+            self.results = build_action_menu_results(target);
+        } else if self.is_help_active() {
             self.results = build_help_prefix_results();
         } else if trimmed.is_empty() {
             if let Ok(guard) = self.ram_index.read() {
@@ -447,8 +678,20 @@ impl OverlayState {
             } else {
                 self.results.clear();
             }
-        } else if let Some(cmd_results) = commands::match_system_commands(trimmed, limit) {
-            self.results = cmd_results;
+        } else if path_browser::is_path_query(trimmed) {
+            self.results = path_browser::browse_path(trimmed, limit).unwrap_or_default();
+        } else if trimmed.starts_with('>') {
+            if commands::is_kill_command_query(&self.query) && self.running_procs.is_none() {
+                self.running_procs = Some(commands::collect_running_processes());
+            }
+            let procs = self.running_procs.as_deref().unwrap_or(&[]);
+            if let Some(cmd_results) =
+                commands::match_system_commands_with_procs(&self.query, procs, limit)
+            {
+                self.results = cmd_results;
+            } else {
+                self.results.clear();
+            }
         } else {
             let (calc_exclusive, calc_results) = calc::evaluate_query(trimmed);
             if calc_exclusive {
@@ -459,6 +702,9 @@ impl OverlayState {
                     SearchFilter::Windows => {
                         self.results =
                             search_open_windows(&self.open_windows, clean_query, limit, true);
+                    }
+                    SearchFilter::Bookmarks => {
+                        self.results = self.bookmark_cache.search(clean_query, limit);
                     }
                     SearchFilter::Clipboard => {
                         let store_opt = self
@@ -515,6 +761,11 @@ impl OverlayState {
                         let remaining = limit.saturating_sub(merged.len());
                         merged.extend(ranked.into_iter().take(remaining));
                         merged.truncate(limit);
+                        if merged.is_empty() {
+                            if let Some(web_fb) = commands::build_web_search_fallback(trimmed) {
+                                merged.push(web_fb);
+                            }
+                        }
                         self.results = merged;
                     }
                 }
@@ -699,6 +950,10 @@ unsafe fn show_overlay(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.help_mode = false;
         state.help_btn_hovered = false;
         state.help_btn_pressed = false;
+        state.action_target = None;
+        state.running_procs = None;
+        state.history_cursor = None;
+        state.history_draft.clear();
         state.open_windows = open_windows;
         state.work_area = work;
         state.update_dpi(mon_dpi);
@@ -799,6 +1054,12 @@ unsafe fn hide_and_drop(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.high_surrogate = None;
         state.open_windows.clear();
         state.open_windows.shrink_to_fit();
+        state.bookmark_cache.clear_and_shrink();
+        state.running_procs = None;
+        state.action_target = None;
+        state.history_cursor = None;
+        state.history_draft.clear();
+        state.history_draft.shrink_to_fit();
         state.results.clear();
         state.results.shrink_to_fit();
         state.row_slots.clear();
@@ -811,6 +1072,7 @@ unsafe fn hide_and_drop(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.status_notice = None;
         state.icon_cache.clear_and_shrink();
         state.canvas = Canvas::empty();
+        state.layered_surface = None;
     }
 
     crate::ipc::trim_process_working_set();
@@ -966,6 +1228,58 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_SYSKEYDOWN => {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            let ctrl = key_down(VK_CONTROL.0);
+            let shift = key_down(VK_SHIFT.0);
+
+            if vk == VK_F4.0 {
+                hide_and_drop(hwnd, cell);
+                return LRESULT(0);
+            }
+            if !ctrl && !shift && (0x31..=0x39).contains(&vk) {
+                let target_idx = (vk - 0x31) as usize;
+                let valid = {
+                    let mut state = cell.borrow_mut();
+                    if target_idx < state.results.len() {
+                        state.selected_idx = target_idx;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if valid {
+                    execute_selected(hwnd, cell, LaunchMode::Normal);
+                }
+                return LRESULT(0);
+            }
+            if !ctrl && !shift && vk == VK_RETURN.0 {
+                if cell.borrow().action_target.is_none() {
+                    execute_selected(hwnd, cell, LaunchMode::OpenInTerminal);
+                }
+                return LRESULT(0);
+            }
+            if !ctrl && !shift && (vk == VK_UP.0 || vk == VK_DOWN.0) {
+                let older = vk == VK_UP.0;
+                let changed = {
+                    let mut state = cell.borrow_mut();
+                    state.navigate_history(older)
+                };
+                if changed {
+                    resize_to_content(hwnd, cell);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SYSCHAR => {
+            let unit = (wparam.0 & 0xFFFF) as u16;
+            // Suppress Windows system menu beep for Alt+1..9 and Alt+Enter.
+            if (0x31..=0x39).contains(&unit) || unit == 0x0D {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
             let ctrl = key_down(VK_CONTROL.0);
@@ -974,7 +1288,22 @@ unsafe extern "system" fn overlay_wnd_proc(
             let ctrl_only = ctrl && !alt;
 
             if vk == VK_ESCAPE.0 {
-                hide_and_drop(hwnd, cell);
+                let backed_out = {
+                    let mut state = cell.borrow_mut();
+                    if state.close_action_menu() {
+                        true
+                    } else if state.help_mode {
+                        state.toggle_help_mode();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if backed_out {
+                    resize_to_content(hwnd, cell);
+                } else {
+                    hide_and_drop(hwnd, cell);
+                }
                 return LRESULT(0);
             }
             if vk == VK_RETURN.0 {
@@ -982,10 +1311,32 @@ unsafe extern "system" fn overlay_wnd_proc(
                     LaunchMode::RunAsAdmin
                 } else if ctrl {
                     LaunchMode::OpenContainingFolder
+                } else if alt {
+                    LaunchMode::OpenInTerminal
                 } else {
                     LaunchMode::Normal
                 };
                 execute_selected(hwnd, cell, mode);
+                return LRESULT(0);
+            }
+            if ctrl_only && vk == VK_T.0 {
+                if cell.borrow().action_target.is_none() {
+                    execute_selected(hwnd, cell, LaunchMode::OpenInTerminal);
+                }
+                return LRESULT(0);
+            }
+            if (ctrl_only && vk == VK_OEM_PERIOD.0) || (!ctrl && !alt && vk == VK_APPS.0) {
+                let changed = {
+                    let mut state = cell.borrow_mut();
+                    if state.action_target.is_some() {
+                        state.close_action_menu()
+                    } else {
+                        state.open_action_menu()
+                    }
+                };
+                if changed {
+                    resize_to_content(hwnd, cell);
+                }
                 return LRESULT(0);
             }
             if ctrl_only && vk == VK_K.0 {
@@ -1002,37 +1353,74 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
             }
             if shift && !ctrl && !alt && vk == VK_DELETE.0 {
-                let removed = {
+                enum DelAction {
+                    None,
+                    ClipboardRemoved,
+                    ResetFrecency,
+                }
+                let action = {
                     let mut state = cell.borrow_mut();
-                    let clip_key = state
+                    let sel_kind_key = state
                         .results
                         .get(state.selected_idx)
-                        .filter(|r| r.kind == ItemKind::Clipboard)
-                        .map(|r| r.path_key.clone());
-                    if let Some(key) = clip_key {
-                        let store_opt = state
-                            .clipboard_store
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        if let Some(store) = store_opt {
-                            if store.remove_by_key(&key) {
-                                state.status_notice =
-                                    Some("Запись удалена из истории буфера".to_string());
-                                state.refresh_results();
-                                true
+                        .map(|r| (r.kind, r.path_key.clone()));
+                    match sel_kind_key {
+                        Some((ItemKind::Clipboard, key)) => {
+                            let store_opt = state
+                                .clipboard_store
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            if let Some(store) = store_opt {
+                                if store.remove_by_key(&key) {
+                                    state.status_notice =
+                                        Some("Запись удалена из истории буфера".to_string());
+                                    state.refresh_results();
+                                    DelAction::ClipboardRemoved
+                                } else {
+                                    DelAction::None
+                                }
                             } else {
-                                false
+                                DelAction::None
                             }
-                        } else {
-                            false
                         }
-                    } else {
-                        false
+                        Some((
+                            ItemKind::File
+                            | ItemKind::Folder
+                            | ItemKind::DesktopApp
+                            | ItemKind::UwpApp,
+                            _,
+                        )) => DelAction::ResetFrecency,
+                        _ => DelAction::None,
                     }
                 };
-                if removed {
-                    resize_to_content(hwnd, cell);
+                match action {
+                    DelAction::ClipboardRemoved => {
+                        resize_to_content(hwnd, cell);
+                        return LRESULT(0);
+                    }
+                    DelAction::ResetFrecency => {
+                        execute_selected(hwnd, cell, LaunchMode::ResetFrecency);
+                        return LRESULT(0);
+                    }
+                    DelAction::None => {}
+                }
+            }
+            if vk == VK_TAB.0 && !shift && !ctrl && !alt {
+                let tab_special = {
+                    let state = cell.borrow();
+                    if state.action_target.is_none() {
+                        state.results.get(state.selected_idx).map(|r| r.kind)
+                    } else {
+                        None
+                    }
+                };
+                if tab_special == Some(ItemKind::Folder) {
+                    execute_selected(hwnd, cell, LaunchMode::BrowseFolder);
+                    return LRESULT(0);
+                }
+                if tab_special == Some(ItemKind::HelpPrefix) {
+                    execute_selected(hwnd, cell, LaunchMode::Normal);
                     return LRESULT(0);
                 }
             }
@@ -1141,15 +1529,35 @@ unsafe extern "system" fn overlay_wnd_proc(
             if vk == VK_BACK.0 {
                 let changed = {
                     let mut state = cell.borrow_mut();
-                    state.status_notice = None;
-                    let was_help = state.help_mode;
-                    state.help_mode = false;
-                    if state.backspace(ctrl) || was_help {
-                        state.selected_idx = 0;
-                        state.refresh_results();
+                    if state.close_action_menu() {
                         true
                     } else {
-                        false
+                        state.status_notice = None;
+                        state.history_cursor = None;
+                        let was_help = state.help_mode;
+                        state.help_mode = false;
+                        let stepped_up = if !ctrl
+                            && state.selection_range().is_none()
+                            && state.caret_char == state.query_char_len()
+                        {
+                            if let Some(parent) = path_browser::parent_path_for_backspace(&state.query) {
+                                state.query = parent;
+                                state.caret_char = state.query.chars().count();
+                                state.query_scroll_x = 0;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if stepped_up || state.backspace(ctrl) || was_help {
+                            state.selected_idx = 0;
+                            state.refresh_results();
+                            true
+                        } else {
+                            false
+                        }
                     }
                 };
                 if changed {
@@ -1161,9 +1569,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let changed = {
                     let mut state = cell.borrow_mut();
                     state.status_notice = None;
+                    state.history_cursor = None;
+                    let was_action = state.action_target.take().is_some();
                     let was_help = state.help_mode;
                     state.help_mode = false;
-                    if state.delete_forward(ctrl) || was_help {
+                    if state.delete_forward(ctrl) || was_help || was_action {
                         state.selected_idx = 0;
                         state.refresh_results();
                         true
@@ -1200,6 +1610,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     {
                         let mut state = cell.borrow_mut();
                         state.status_notice = None;
+                        state.history_cursor = None;
+                        state.action_target = None;
                         state.help_mode = false;
                         state.delete_selection();
                         state.selected_idx = 0;
@@ -1210,12 +1622,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if ctrl_only && vk == VK_C.0 {
-                let (selected_q, calc_payload) = {
+                let (selected_q, copy_payload) = {
                     let state = cell.borrow();
                     let sel = state.selected_text();
-                    let calc_val = state
-                        .results
-                        .get(state.selected_idx)
+                    let target = if let Some(ref act_target) = state.action_target {
+                        Some(act_target)
+                    } else {
+                        state.results.get(state.selected_idx)
+                    };
+                    let val = target
                         .filter(|r| {
                             matches!(
                                 r.kind,
@@ -1223,41 +1638,26 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     | ItemKind::Color
                                     | ItemKind::Snippet
                                     | ItemKind::Clipboard
+                                    | ItemKind::File
+                                    | ItemKind::Folder
+                                    | ItemKind::DesktopApp
+                                    | ItemKind::UwpApp
+                                    | ItemKind::Url
+                                    | ItemKind::Bookmark
+                                    | ItemKind::OpenWindow
                             ) && !r.path_orig.is_empty()
                         })
                         .map(|r| r.path_orig.clone());
-                    (sel, calc_val)
+                    (sel, val)
                 };
                 if let Some(sel) = selected_q {
                     let _ = copy_text_to_clipboard(hwnd, &sel);
-                } else if let Some(val) = calc_payload {
+                } else if let Some(val) = copy_payload {
                     let ok = copy_text_to_clipboard(hwnd, &val);
                     {
                         let mut state = cell.borrow_mut();
                         state.status_notice = Some(if ok {
-                            let mut preview = String::with_capacity(64);
-                            let mut count = 0usize;
-                            for ch in val.chars() {
-                                if ch == '\r' {
-                                    continue;
-                                }
-                                if ch == '\n' {
-                                    for sub in [' ', '↵', ' '] {
-                                        if count >= 60 {
-                                            break;
-                                        }
-                                        preview.push(sub);
-                                        count += 1;
-                                    }
-                                } else {
-                                    preview.push(ch);
-                                    count += 1;
-                                }
-                                if count >= 60 {
-                                    break;
-                                }
-                            }
-                            format!("Скопировано: {}", preview)
+                            format!("Скопировано: {}", format_copy_preview(&val))
                         } else {
                             "Не удалось скопировать в буфер обмена".to_string()
                         });
@@ -1271,6 +1671,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let changed = {
                         let mut state = cell.borrow_mut();
                         state.status_notice = None;
+                        state.history_cursor = None;
+                        state.action_target = None;
                         state.help_mode = false;
                         if state.insert_str_at_caret(&pasted) {
                             state.selected_idx = 0;
@@ -1312,6 +1714,8 @@ unsafe extern "system" fn overlay_wnd_proc(
 
                 if let Some(ch) = decoded_char {
                     state.status_notice = None;
+                    state.history_cursor = None;
+                    state.action_target = None;
                     state.help_mode = false;
                     if state.insert_char_at_caret(ch) {
                         state.selected_idx = 0;
@@ -1638,14 +2042,45 @@ unsafe extern "system" fn overlay_wnd_proc(
             } else if clicked_row {
                 let ctrl = key_down(VK_CONTROL.0);
                 let shift = key_down(VK_SHIFT.0);
+                let alt = key_down(VK_MENU.0);
                 let mode = if ctrl && shift {
                     LaunchMode::RunAsAdmin
                 } else if ctrl {
                     LaunchMode::OpenContainingFolder
+                } else if alt {
+                    LaunchMode::OpenInTerminal
                 } else {
                     LaunchMode::Normal
                 };
                 execute_selected(hwnd, cell, mode);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let _ = SetFocus(hwnd);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let changed = {
+                let mut state = cell.borrow_mut();
+                if state.action_target.is_some() {
+                    state.close_action_menu()
+                } else if let Some(slot) = state.row_slots.iter().find(|slot| {
+                    mx >= slot.rect.left
+                        && mx < slot.rect.right
+                        && my >= slot.rect.top
+                        && my < slot.rect.bottom
+                }) {
+                    state.selected_idx = slot.result_idx;
+                    state.open_action_menu()
+                } else {
+                    false
+                }
+            };
+            if changed {
+                resize_to_content(hwnd, cell);
             }
             LRESULT(0)
         }

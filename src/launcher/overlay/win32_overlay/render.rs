@@ -1,22 +1,20 @@
 use super::*;
 
-/// Renders the overlay into a 32-bit top-down DIB with an anti-aliased 18 DIP rounded contour
-/// and commits position, size, and premultiplied alpha pixels atomically via `UpdateLayeredWindow`.
+/// Renders the overlay into a reusable 32-bit top-down DIB with an anti-aliased 18 DIP rounded
+/// contour and commits position, size, and premultiplied alpha pixels atomically via
+/// `UpdateLayeredWindow`. Surface ownership is moved onto the stack across `UpdateLayeredWindow`
+/// so nested window messages can never invalidate the DC/DIB mid-call.
 pub(super) unsafe fn present_layered(hwnd: HWND, cell: &RefCell<OverlayState>) {
-    let mem_dc = CreateCompatibleDC(HDC::default());
-    if mem_dc.0.is_null() {
-        return;
-    }
-
-    let Some((anchor_x, anchor_y, w, h, mem_bmp, old_bmp)) = ({
+    let (surface, anchor_x, anchor_y, w, h) = {
         let Ok(mut state) = cell.try_borrow_mut() else {
-            let _ = DeleteDC(mem_dc);
             return;
         };
-        render_to_layered_dib(mem_dc, &mut state)
-    }) else {
-        let _ = DeleteDC(mem_dc);
-        return;
+        let mut surface = state.layered_surface.take().unwrap_or_default();
+        let Some((anchor_x, anchor_y, w, h)) = render_to_layered_dib(&mut surface, &mut state)
+        else {
+            return;
+        };
+        (surface, anchor_x, anchor_y, w, h)
     };
 
     let pt_dst = POINT {
@@ -37,29 +35,24 @@ pub(super) unsafe fn present_layered(hwnd: HWND, cell: &RefCell<OverlayState>) {
         HDC::default(),
         Some(&pt_dst as *const _),
         Some(&wnd_size as *const _),
-        mem_dc,
+        surface.mem_dc,
         Some(&pt_src as *const _),
         COLORREF(0),
         Some(&blend as *const _),
         ULW_ALPHA,
     );
 
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(mem_bmp);
-    let _ = DeleteDC(mem_dc);
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        if state.visible {
+            state.layered_surface = Some(surface);
+        }
+    }
 }
 
 pub(super) unsafe fn render_to_layered_dib(
-    mem_dc: HDC,
+    surface: &mut OverlayLayeredSurface,
     state: &mut OverlayState,
-) -> Option<(
-    i32,
-    i32,
-    i32,
-    i32,
-    windows::Win32::Graphics::Gdi::HBITMAP,
-    windows::Win32::Graphics::Gdi::HGDIOBJ,
-)> {
+) -> Option<(i32, i32, i32, i32)> {
     let w = state.cur_w.max(1);
     let h = state.cur_h.max(1);
     let dpi = state.dpi;
@@ -173,11 +166,14 @@ pub(super) unsafe fn render_to_layered_dib(
                 ItemKind::Calculator => {
                     draw_icon_calc(&mut state.canvas, ix, iy, icon_px, dpi);
                 }
-                ItemKind::Command => {
+                ItemKind::Command | ItemKind::Action => {
                     draw_icon_command(&mut state.canvas, ix, iy, icon_px, dpi);
                 }
                 ItemKind::Url => {
                     draw_icon_globe(&mut state.canvas, cx, cy, scalef(1.05, dpi), COL_ACCENT);
+                }
+                ItemKind::Bookmark => {
+                    draw_icon_bookmark(&mut state.canvas, ix, iy, icon_px, dpi);
                 }
                 ItemKind::Snippet | ItemKind::Clipboard => {
                     draw_icon_file(&mut state.canvas, ix, iy, icon_px, dpi);
@@ -187,7 +183,8 @@ pub(super) unsafe fn render_to_layered_dib(
                     "> " => draw_icon_command(&mut state.canvas, ix, iy, icon_px, dpi),
                     "app:" => draw_icon_apps(&mut state.canvas, ix, iy, icon_px, dpi),
                     "file:" | "cb:" => draw_icon_file(&mut state.canvas, ix, iy, icon_px, dpi),
-                    "dir:" => draw_icon_folder(
+                    "bm:" => draw_icon_bookmark(&mut state.canvas, ix, iy, icon_px, dpi),
+                    "dir:" | r"~\" => draw_icon_folder(
                         &mut state.canvas,
                         cx,
                         cy,
@@ -257,38 +254,12 @@ pub(super) unsafe fn render_to_layered_dib(
         }
     }
 
-    // Create a 32-bit top-down DIB section for GDI ClearType text + per-pixel alpha rounding
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    let Ok(mem_bmp) = CreateDIBSection(
-        mem_dc,
-        &bmi,
-        DIB_RGB_COLORS,
-        &mut bits_ptr,
-        HANDLE::default(),
-        0,
-    ) else {
-        return None;
-    };
-    if mem_bmp.0.is_null() || bits_ptr.is_null() {
-        if !mem_bmp.0.is_null() {
-            let _ = DeleteObject(mem_bmp);
-        }
+    // Ensure reusable 32-bit top-down DIB section for GDI ClearType text + per-pixel alpha rounding
+    if !surface.ensure(w, h) {
         return None;
     }
-    let old_bmp = SelectObject(mem_dc, mem_bmp);
-    let _ = SetBkMode(mem_dc, TRANSPARENT);
+    let mem_dc = surface.mem_dc;
+    let bits_ptr = surface.bits_ptr;
 
     let pixel_count = (w as usize) * (h as usize);
     std::ptr::copy_nonoverlapping(
@@ -315,7 +286,14 @@ pub(super) unsafe fn render_to_layered_dib(
         // Caret at start of placeholder
         let caret_y0 = scale(14, dpi);
         let caret_y1 = search_h - scale(14, dpi);
-        draw_caret_rect(mem_dc, text_left, caret_y0, scale(2, dpi).max(2), caret_y1 - caret_y0);
+        fill_rect_brush(
+            mem_dc,
+            surface.caret_brush,
+            text_left,
+            caret_y0,
+            scale(2, dpi).max(2),
+            caret_y1 - caret_y0,
+        );
     } else {
         let total_w = measure_text_width(mem_dc, state.fonts.search, &state.query);
         let caret_byte = char_to_byte_idx(&state.query, state.caret_char);
@@ -354,8 +332,9 @@ pub(super) unsafe fn render_to_layered_dib(
             let sx0 = (query_rect.left - scroll_x + w0).max(query_rect.left);
             let sx1 = (query_rect.left - scroll_x + w1).min(query_rect.right);
             if sx1 > sx0 {
-                draw_selection_bg(
+                fill_rect_brush(
                     mem_dc,
+                    surface.sel_brush,
                     sx0,
                     scale(12, dpi),
                     sx1 - sx0,
@@ -384,8 +363,9 @@ pub(super) unsafe fn render_to_layered_dib(
                 .clamp(query_rect.left, query_rect.right - scale(2, dpi).max(2));
             let caret_y0 = scale(14, dpi);
             let caret_y1 = search_h - scale(14, dpi);
-            draw_caret_rect(
+            fill_rect_brush(
                 mem_dc,
+                surface.caret_brush,
                 caret_x,
                 caret_y0,
                 scale(2, dpi).max(2),
@@ -439,14 +419,18 @@ pub(super) unsafe fn render_to_layered_dib(
             } else {
                 "Начните вводить название или нажмите ? для списка префиксов"
             }
+        } else if path_browser::is_path_query(trimmed_q) {
+            "Папка не найдена или нет доступа"
         } else if trimmed_q.starts_with('>') {
-            "Команда не найдена (lock, sleep, settings, shot, restart explorer, empty bin)"
+            "Команда не найдена (lock, sleep, kill, history, ocr, play, reboot, shutdown)"
         } else if trimmed_q == "=" {
-            "Введите выражение, например: = 2 + 2 * 10"
+            "Введите выражение, единицы (25 c to f) или dev-утилиту (uuid, ts, b64, sha256)"
         } else if trimmed_q.starts_with('=') {
             "Не удалось вычислить выражение"
         } else if parse_search_filter(trimmed_q).0 == SearchFilter::Windows {
             "Открытые окна не найдены"
+        } else if parse_search_filter(trimmed_q).0 == SearchFilter::Bookmarks {
+            "Закладки браузеров не найдены"
         } else if parse_search_filter(trimmed_q).0 == SearchFilter::Clipboard {
             let enabled = state
                 .clipboard_store
@@ -481,10 +465,22 @@ pub(super) unsafe fn render_to_layered_dib(
                 continue;
             };
             if item.section != ResultSection::None && prev_section != Some(item.section) {
+                let custom_action_hdr: Option<String> =
+                    if item.section == ResultSection::Actions {
+                        state
+                            .action_target
+                            .as_ref()
+                            .map(|t| format!("ДЕЙСТВИЯ · {}", t.name_orig))
+                    } else {
+                        None
+                    };
                 let hdr_label = match item.section {
                     ResultSection::FrequentApps => "ЧАСТЫЕ ПРИЛОЖЕНИЯ",
                     ResultSection::RecentFiles => "НЕДАВНИЕ ФАЙЛЫ",
                     ResultSection::HelpPrefixes => "РЕЖИМЫ И ПРЕФИКСЫ",
+                    ResultSection::PathBrowse => "ОБЗОР ПУТИ",
+                    ResultSection::Bookmarks => "ЗАКЛАДКИ",
+                    ResultSection::Actions => custom_action_hdr.as_deref().unwrap_or("ДЕЙСТВИЯ"),
                     ResultSection::None => "",
                 };
                 let hdr_h = scale(SECTION_HDR_H_DIP, dpi);
@@ -499,14 +495,21 @@ pub(super) unsafe fn render_to_layered_dib(
                         bottom: slot.rect.top,
                     },
                     hdr_label,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
                 prev_section = Some(item.section);
             }
 
             let is_selected = slot.result_idx == state.selected_idx;
+            let show_alt_hint = !is_selected && slot.result_idx < 9;
             let text_x = slot.rect.left + icon_pad_l + icon_px + scale(12, dpi);
-            let badge_w = if is_selected { scale(96, dpi) } else { scale(12, dpi) };
+            let badge_w = if is_selected {
+                scale(112, dpi)
+            } else if show_alt_hint {
+                scale(50, dpi)
+            } else {
+                scale(12, dpi)
+            };
             let text_right = slot.rect.right - badge_w;
             let mid_y = slot.rect.top + scale(24, dpi);
 
@@ -546,12 +549,13 @@ pub(super) unsafe fn render_to_layered_dib(
             );
 
             if is_selected {
-                let kind_label =
-                    if item.kind == ItemKind::HelpPrefix && !item.path_key.is_empty() {
-                        item.path_key.as_str()
-                    } else {
-                        item.kind.display_label()
-                    };
+                let kind_label = if matches!(item.kind, ItemKind::HelpPrefix | ItemKind::Action)
+                    && !item.path_key.is_empty()
+                {
+                    item.path_key.as_str()
+                } else {
+                    item.kind.display_label()
+                };
                 draw_text_line(
                     mem_dc,
                     state.fonts.footer,
@@ -563,6 +567,23 @@ pub(super) unsafe fn render_to_layered_dib(
                         bottom: slot.rect.bottom,
                     },
                     kind_label,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else if show_alt_hint {
+                const ALT_HINTS: [&str; 9] = [
+                    "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5", "Alt+6", "Alt+7", "Alt+8", "Alt+9",
+                ];
+                draw_text_line(
+                    mem_dc,
+                    state.fonts.footer,
+                    COL_TEXT_DIM,
+                    RECT {
+                        left: text_right + scale(2, dpi),
+                        top: slot.rect.top,
+                        right: slot.rect.right - scale(12, dpi),
+                        bottom: slot.rect.bottom,
+                    },
+                    ALT_HINTS[slot.result_idx],
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
@@ -588,26 +609,35 @@ pub(super) unsafe fn render_to_layered_dib(
     }
 
     // 4. Context-aware footer keyboard shortcut legend
-    let footer_hint = if help_active {
-        "Enter  Выбрать префикс   ·   Esc  Закрыть"
+    let footer_hint = if state.action_target.is_some() {
+        "Enter  Выполнить   ·   Alt+1..9  Быстро   ·   Esc / Backspace  Назад"
+    } else if help_active {
+        "Enter / Tab  Выбрать префикс   ·   Alt+↑↓  История   ·   Esc  Закрыть"
     } else {
         match state.results.get(state.selected_idx).map(|r| r.kind) {
             Some(ItemKind::Calculator | ItemKind::Color | ItemKind::Snippet) => {
-                "Enter  Копировать   ·   Ctrl+C  Копировать без закрытия   ·   Esc  Закрыть"
+                "Enter  Копировать   ·   Ctrl+C  Без закрытия   ·   Alt+↑↓  История   ·   Esc  Закрыть"
             }
             Some(ItemKind::Clipboard) => {
                 "Enter  Копировать   ·   Ctrl+C  Без закрытия   ·   Shift+Del  Удалить   ·   Esc  Закрыть"
             }
-            Some(ItemKind::Command) => "Enter  Выполнить команду   ·   Esc  Закрыть",
-            Some(ItemKind::Url) => "Enter  Открыть в браузере   ·   Esc  Закрыть",
-            Some(ItemKind::UwpApp) => "Enter  Открыть   ·   Esc  Закрыть",
+            Some(ItemKind::Command) => "Enter  Выполнить   ·   Alt+1..9  Быстро   ·   Esc  Закрыть",
+            Some(ItemKind::Url | ItemKind::Bookmark) => {
+                "Enter  Открыть   ·   Ctrl+C  Ссылка   ·   Ctrl+. / ПКМ  Меню   ·   Esc  Закрыть"
+            }
+            Some(ItemKind::UwpApp) => {
+                "Enter  Открыть   ·   Shift+Del  Забыть   ·   Ctrl+. / ПКМ  Меню   ·   Esc  Закрыть"
+            }
+            Some(ItemKind::Folder) => {
+                "Enter  Открыть   ·   Tab  Обзор   ·   Ctrl+T  Терминал   ·   Ctrl+C  Путь   ·   Ctrl+.  Меню"
+            }
             Some(ItemKind::OpenWindow) => {
-                "Enter  Окно   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  Админ   ·   Ctrl+K  Завершить"
+                "Enter  Окно   ·   Ctrl+Enter  Папка   ·   Ctrl+K  Завершить   ·   Ctrl+. / ПКМ  Меню"
             }
             Some(ItemKind::DesktopApp) => {
-                "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  Админ   ·   Ctrl+K  Завершить"
+                "Enter  Запуск   ·   Ctrl+Enter  Папка   ·   Ctrl+K  Завершить   ·   Ctrl+. / ПКМ  Меню"
             }
-            _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+Shift+Enter  Админ   ·   Esc  Закрыть",
+            _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+T  Терминал   ·   Ctrl+C  Путь   ·   Ctrl+.  Меню",
         }
     };
     draw_text_line(
@@ -632,7 +662,7 @@ pub(super) unsafe fn render_to_layered_dib(
     let border_w = scalef(1.15, dpi).max(1.0);
     apply_rounded_window_mask(dib_pixels, w, h, radius, border_w, COL_MENU_BORDER);
 
-    Some((state.anchor_x, state.anchor_y, w, h, mem_bmp, old_bmp))
+    Some((state.anchor_x, state.anchor_y, w, h))
 }
 
 /// Applies an anti-aliased rounded-rectangle SDF mask with a crisp outer border and
@@ -749,15 +779,7 @@ pub(super) fn apply_rounded_window_mask(
     }
 }
 
-pub(super) unsafe fn draw_caret_rect(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-) {
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect};
-    let brush = CreateSolidBrush(COL_ACCENT);
+unsafe fn fill_rect_brush(hdc: HDC, brush: HBRUSH, x: i32, y: i32, w: i32, h: i32) {
     if !brush.0.is_null() {
         let r = RECT {
             left: x,
@@ -766,28 +788,6 @@ pub(super) unsafe fn draw_caret_rect(
             bottom: y + h,
         };
         let _ = FillRect(hdc, &r, brush);
-        let _ = DeleteObject(brush);
-    }
-}
-
-pub(super) unsafe fn draw_selection_bg(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-) {
-    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect};
-    let brush = CreateSolidBrush(COLORREF(crate::ui_common::rgb(36, 78, 112)));
-    if !brush.0.is_null() {
-        let r = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        let _ = FillRect(hdc, &r, brush);
-        let _ = DeleteObject(brush);
     }
 }
 
@@ -920,6 +920,34 @@ pub(super) fn draw_icon_file(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32
     canvas.draw_segment(cx - 4.2 * sc, cy - 3.2 * sc, cx + 4.2 * sc, cy - 3.2 * sc, stroke, COL_ACCENT);
     canvas.draw_segment(cx - 4.2 * sc, cy, cx + 4.2 * sc, cy, stroke, COL_ACCENT);
     canvas.draw_segment(cx - 4.2 * sc, cy + 3.2 * sc, cx + 1.6 * sc, cy + 3.2 * sc, stroke, COL_ACCENT);
+}
+
+pub(super) fn draw_icon_bookmark(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32, dpi: i32) {
+    let pad = scale(1, dpi);
+    canvas.draw_rounded_box(
+        RECT {
+            left: ix + pad,
+            top: iy + pad,
+            right: ix + icon_px - pad,
+            bottom: iy + icon_px - pad,
+        },
+        scalef(5.0, dpi),
+        COL_BG,
+        Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
+    );
+    let cx = (ix + icon_px / 2) as f32;
+    let cy = (iy + icon_px / 2) as f32;
+    let sc = scalef(1.0, dpi);
+    let stroke = (1.45 * sc).max(1.15);
+    let half_w = 3.6 * sc;
+    let top_y = cy - 4.8 * sc;
+    let bot_y = cy + 4.8 * sc;
+    let notch_y = cy + 2.0 * sc;
+    canvas.draw_segment(cx - half_w, top_y, cx + half_w, top_y, stroke, COL_ACCENT);
+    canvas.draw_segment(cx - half_w, top_y, cx - half_w, bot_y, stroke, COL_ACCENT);
+    canvas.draw_segment(cx + half_w, top_y, cx + half_w, bot_y, stroke, COL_ACCENT);
+    canvas.draw_segment(cx - half_w, bot_y, cx, notch_y, stroke, COL_ACCENT);
+    canvas.draw_segment(cx, notch_y, cx + half_w, bot_y, stroke, COL_ACCENT);
 }
 
 /// Renders `name` with fuzzy-matched character indices highlighted in `accent_col`.

@@ -1093,8 +1093,8 @@ unsafe extern "system" fn frame_wnd_proc(
                     let _ = FillRect(hdc, &ps.rcPaint, brush);
                     let _ = DeleteObject(brush);
                 }
-                let _ = EndPaint(hwnd, &ps);
             }
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2329,10 +2329,10 @@ mod tests {
             other => panic!("expected match for f2, got {:?}", other),
         }
 
+        assert_eq!(stitch.frames_stitched, 3);
         let out = stitch.finalize();
         assert_eq!(out.width, w as u32);
         assert_eq!(out.height, (h + 250) as u32);
-        assert_eq!(stitch.frames_stitched, 3);
 
         let check_y = hh + 280;
         let off = (check_y * w + 40) * 4;

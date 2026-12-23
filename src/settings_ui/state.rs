@@ -591,11 +591,9 @@ pub(super) fn format_taskbar_delay_ms(ms: u32) -> String {
     if ms >= 1000 && ms % 1000 == 0 {
         format!("{} с", ms / 1000)
     } else if ms >= 1000 {
-        format!("{:.2} с", ms as f32 / 1000.0)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-            + " с"
+        let secs = format!("{:.2}", ms as f32 / 1000.0);
+        let trimmed = secs.trim_end_matches('0').trim_end_matches('.');
+        format!("{} с", trimmed)
     } else {
         format!("{} мс", ms)
     }

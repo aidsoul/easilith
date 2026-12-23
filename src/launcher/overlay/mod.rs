@@ -1,25 +1,41 @@
+#[cfg(windows)]
+use super::bookmarks::BookmarkSessionCache;
+#[cfg(windows)]
 use super::calc;
-use super::commands;
+#[cfg(windows)]
+use super::commands::{self, RunningProcessEntry};
 #[cfg(windows)]
 use super::crawler::ComStaGuard;
-use super::db::{LauncherDbCmd, LauncherDbWorker};
+#[cfg(windows)]
+use super::db::LauncherDbCmd;
+use super::db::LauncherDbWorker;
+#[cfg(windows)]
 use super::icons::IconCache;
-use super::index::{
-    fold_lower, parse_search_filter, ItemKind, RamIndex, ResultSection, SearchFilter, SearchResult,
-};
+#[cfg(windows)]
+use super::index::{fold_lower, parse_search_filter, SearchFilter};
+use super::index::{ItemKind, RamIndex, ResultSection, SearchResult};
+#[cfg(windows)]
+use super::path_browser;
 use crate::clipboard_history::ClipboardHistoryStore;
 use crate::config::LauncherAlias;
+#[cfg(windows)]
 use super::windows_search::{
     activate_open_window, collect_open_windows, search_open_windows, OpenWindowEntry,
 };
+#[cfg(windows)]
 use crate::storage::now_unix_secs;
+#[cfg(windows)]
 use crate::ui_common::{
     create_ui_font, draw_icon_folder, draw_icon_search, draw_icon_windows, draw_text_line,
     measure_text_width, rgb, to_wide, ui_display_font_face, ui_font_face, Canvas, COL_ACCENT,
     COL_BG, COL_CARD_ROW_HOVER, COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER,
     COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
 };
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
+use std::collections::VecDeque;
+#[cfg(windows)]
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
@@ -27,27 +43,44 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
+#[cfg(windows)]
 const WM_APP_OVERLAY_TOGGLE: u32 = 0x8021;
+#[cfg(windows)]
 const WM_APP_OVERLAY_QUIT: u32 = 0x8022;
+#[cfg(windows)]
 const MAX_QUERY_CHARS: usize = 128;
 
 /// Logical (96-DPI) layout metrics for the Spotlight-style search overlay.
+#[cfg(windows)]
 const OVERLAY_WIDTH_DIP: i32 = 620;
+#[cfg(windows)]
 const WINDOW_RADIUS_DIP: f32 = 18.0;
+#[cfg(windows)]
 const SEARCH_BAR_H_DIP: i32 = 54;
+#[cfg(windows)]
 const SECTION_HDR_H_DIP: i32 = 24;
+#[cfg(windows)]
 const ROW_H_DIP: i32 = 46;
+#[cfg(windows)]
 const NOTICE_H_DIP: i32 = 26;
+#[cfg(windows)]
 const FOOTER_H_DIP: i32 = 30;
+#[cfg(windows)]
 const LIST_PAD_Y_DIP: i32 = 6;
+#[cfg(windows)]
 const EMPTY_HINT_H_DIP: i32 = 58;
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchMode {
     Normal,
     OpenContainingFolder,
+    OpenInTerminal,
     RunAsAdmin,
     KillProcess,
+    CopyPath,
+    ResetFrecency,
+    BrowseFolder,
 }
 
 /// Manages the dedicated `easilith-launcher-ui` Win32 message-loop thread for the Win+F overlay.
@@ -285,7 +318,7 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             path_key: "Расчёт".into(),
             path_orig: "= ".into(),
             name_orig: "=".into(),
-            subtitle: "Калькулятор и быстрые расчёты (пример: = 2 + 2 * 10)".into(),
+            subtitle: "Калькулятор, единицы (°C/км/ч/px), цвета и dev (uuid, ts, b64, sha256)".into(),
             kind: ItemKind::HelpPrefix,
             section: ResultSection::HelpPrefixes,
             match_positions: Vec::new(),
@@ -297,7 +330,7 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             path_key: "Команды".into(),
             path_orig: "> ".into(),
             name_orig: ">".into(),
-            subtitle: "Системные команды (сон, блокировка, очистка корзины, настройки)".into(),
+            subtitle: "Команды (lock, sleep, kill, history, ocr, play/next, reboot, shutdown)".into(),
             kind: ItemKind::HelpPrefix,
             section: ResultSection::HelpPrefixes,
             match_positions: Vec::new(),
@@ -321,7 +354,7 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             path_key: "Файлы".into(),
             path_orig: "file:".into(),
             name_orig: "file:".into(),
-            subtitle: "Поиск только по файлам".into(),
+            subtitle: "Поиск только по файлам (поддерживает ext:rs, *.pdf)".into(),
             kind: ItemKind::HelpPrefix,
             section: ResultSection::HelpPrefixes,
             match_positions: Vec::new(),
@@ -333,7 +366,7 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             path_key: "Папки".into(),
             path_orig: "dir:".into(),
             name_orig: "dir:".into(),
-            subtitle: "Поиск только по папкам".into(),
+            subtitle: "Поиск только по папкам (Tab — обзор содержимого)".into(),
             kind: ItemKind::HelpPrefix,
             section: ResultSection::HelpPrefixes,
             match_positions: Vec::new(),
@@ -354,6 +387,18 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             window_hwnd: 0,
         },
         SearchResult {
+            path_key: "Закладки".into(),
+            path_orig: "bm:".into(),
+            name_orig: "bm:".into(),
+            subtitle: "Закладки браузеров (Chrome, Edge, Brave, Opera, Vivaldi, Яндекс)".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
+        SearchResult {
             path_key: "Буфер".into(),
             path_orig: "cb:".into(),
             name_orig: "cb:".into(),
@@ -365,7 +410,267 @@ fn build_help_prefix_results() -> Vec<SearchResult> {
             color_swatch: None,
             window_hwnd: 0,
         },
+        SearchResult {
+            path_key: "Обзор".into(),
+            path_orig: r"~\".into(),
+            name_orig: r"~\".into(),
+            subtitle: r"Обзор папок и файлов напрямую (C:\, ~\, %APPDATA%\)".into(),
+            kind: ItemKind::HelpPrefix,
+            section: ResultSection::HelpPrefixes,
+            match_positions: Vec::new(),
+            score: 0,
+            color_swatch: None,
+            window_hwnd: 0,
+        },
     ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn can_open_action_menu(item: &SearchResult) -> bool {
+    !matches!(item.kind, ItemKind::HelpPrefix | ItemKind::Action)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn make_action_row(action_id: &str, title: &str, subtitle: String, shortcut: &str) -> SearchResult {
+    SearchResult {
+        path_key: shortcut.to_string(),
+        path_orig: action_id.to_string(),
+        name_orig: title.to_string(),
+        subtitle,
+        kind: ItemKind::Action,
+        section: ResultSection::Actions,
+        match_positions: Vec::new(),
+        score: 0,
+        color_swatch: None,
+        window_hwnd: 0,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_action_menu_results(target: &SearchResult) -> Vec<SearchResult> {
+    let mut actions = Vec::with_capacity(8);
+    match target.kind {
+        ItemKind::File => {
+            actions.push(make_action_row(
+                "act::open",
+                "Открыть файл",
+                target.path_orig.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::folder",
+                "Показать в Проводнике",
+                "Выделить файл в родительской папке".into(),
+                "Ctrl+Enter",
+            ));
+            actions.push(make_action_row(
+                "act::terminal",
+                "Открыть папку в терминале",
+                "Windows Terminal или PowerShell".into(),
+                "Ctrl+T",
+            ));
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать путь",
+                target.path_orig.clone(),
+                "Ctrl+C",
+            ));
+            actions.push(make_action_row(
+                "act::admin",
+                "Запустить от имени администратора",
+                "Запросить повышение прав (UAC)".into(),
+                "Ctrl+Shift+Enter",
+            ));
+            actions.push(make_action_row(
+                "act::forget",
+                "Сбросить рейтинг выдачи",
+                "Обнулить счётчик запусков и привязку запросов".into(),
+                "Shift+Del",
+            ));
+        }
+        ItemKind::Folder => {
+            actions.push(make_action_row(
+                "act::open",
+                "Открыть в Проводнике",
+                target.path_orig.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::browse",
+                "Обзор содержимого в поиске",
+                "Перейти внутрь папки без открытия Проводника".into(),
+                "Tab",
+            ));
+            actions.push(make_action_row(
+                "act::terminal",
+                "Открыть в терминале",
+                "Windows Terminal или PowerShell".into(),
+                "Ctrl+T",
+            ));
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать путь",
+                target.path_orig.clone(),
+                "Ctrl+C",
+            ));
+            actions.push(make_action_row(
+                "act::forget",
+                "Сбросить рейтинг выдачи",
+                "Обнулить счётчик открытий и привязку запросов".into(),
+                "Shift+Del",
+            ));
+        }
+        ItemKind::DesktopApp => {
+            actions.push(make_action_row(
+                "act::open",
+                "Запустить приложение",
+                target.path_orig.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::admin",
+                "Запустить от имени администратора",
+                "Запросить повышение прав (UAC)".into(),
+                "Ctrl+Shift+Enter",
+            ));
+            actions.push(make_action_row(
+                "act::folder",
+                "Показать расположение",
+                "Открыть папку приложения в Проводнике".into(),
+                "Ctrl+Enter",
+            ));
+            actions.push(make_action_row(
+                "act::terminal",
+                "Открыть папку в терминале",
+                "Windows Terminal или PowerShell".into(),
+                "Ctrl+T",
+            ));
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать путь",
+                target.path_orig.clone(),
+                "Ctrl+C",
+            ));
+            actions.push(make_action_row(
+                "act::kill",
+                "Завершить процесс",
+                "Принудительно остановить исполняемый файл".into(),
+                "Ctrl+K",
+            ));
+            actions.push(make_action_row(
+                "act::forget",
+                "Сбросить рейтинг выдачи",
+                "Обнулить счётчик запусков и привязку запросов".into(),
+                "Shift+Del",
+            ));
+        }
+        ItemKind::UwpApp => {
+            actions.push(make_action_row(
+                "act::open",
+                "Запустить приложение",
+                target.subtitle.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать AUMID",
+                target.path_orig.clone(),
+                "Ctrl+C",
+            ));
+            actions.push(make_action_row(
+                "act::forget",
+                "Сбросить рейтинг выдачи",
+                "Обнулить счётчик запусков и привязку запросов".into(),
+                "Shift+Del",
+            ));
+        }
+        ItemKind::OpenWindow => {
+            actions.push(make_action_row(
+                "act::open",
+                "Переключиться на окно",
+                target.name_orig.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::kill",
+                "Завершить процесс окна",
+                "Принудительно закрыть процесс (taskkill /f)".into(),
+                "Ctrl+K",
+            ));
+            if !target.path_orig.is_empty() {
+                actions.push(make_action_row(
+                    "act::folder",
+                    "Показать исполняемый файл",
+                    target.path_orig.clone(),
+                    "Ctrl+Enter",
+                ));
+                actions.push(make_action_row(
+                    "act::terminal",
+                    "Открыть папку процесса в терминале",
+                    "Windows Terminal или PowerShell".into(),
+                    "Ctrl+T",
+                ));
+                actions.push(make_action_row(
+                    "act::admin",
+                    "Запустить экземпляр от админа",
+                    target.path_orig.clone(),
+                    "Ctrl+Shift+Enter",
+                ));
+                actions.push(make_action_row(
+                    "act::copy",
+                    "Копировать путь процесса",
+                    target.path_orig.clone(),
+                    "Ctrl+C",
+                ));
+            }
+        }
+        ItemKind::Url | ItemKind::Bookmark => {
+            actions.push(make_action_row(
+                "act::open",
+                "Открыть в браузере",
+                target.path_orig.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать ссылку",
+                target.path_orig.clone(),
+                "Ctrl+C",
+            ));
+        }
+        ItemKind::Calculator | ItemKind::Color | ItemKind::Snippet => {
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать в буфер обмена",
+                target.path_orig.clone(),
+                "Enter",
+            ));
+        }
+        ItemKind::Clipboard => {
+            actions.push(make_action_row(
+                "act::copy",
+                "Копировать в буфер обмена",
+                target.subtitle.clone(),
+                "Enter",
+            ));
+            actions.push(make_action_row(
+                "act::clip_del",
+                "Удалить из истории буфера",
+                "Удалить выбранную запись из ОЗУ".into(),
+                "Shift+Del",
+            ));
+        }
+        ItemKind::Command => {
+            actions.push(make_action_row(
+                "act::open",
+                "Выполнить команду",
+                target.subtitle.clone(),
+                "Enter",
+            ));
+        }
+        ItemKind::HelpPrefix | ItemKind::Action => {}
+    }
+    actions
 }
 
 // ============================================================================
@@ -432,14 +737,38 @@ mod tests {
     #[test]
     fn help_prefix_results_contain_all_prefixes() {
         let items = build_help_prefix_results();
-        assert_eq!(items.len(), 7);
+        assert_eq!(items.len(), 9);
         let prefixes: Vec<&str> = items.iter().map(|i| i.path_orig.as_str()).collect();
         assert_eq!(
             prefixes,
-            vec!["= ", "> ", "app:", "file:", "dir:", "win:", "cb:"]
+            vec!["= ", "> ", "app:", "file:", "dir:", "win:", "bm:", "cb:", r"~\"]
         );
         assert!(items.iter().all(|i| i.kind == ItemKind::HelpPrefix));
         assert!(items.iter().all(|i| i.section == ResultSection::HelpPrefixes));
+    }
+
+    #[test]
+    fn action_menu_builds_contextual_actions() {
+        let folder = SearchResult {
+            path_key: r"c:\projects".into(),
+            path_orig: r"C:\Projects".into(),
+            name_orig: "Projects".into(),
+            subtitle: r"C:\".into(),
+            kind: ItemKind::Folder,
+            section: ResultSection::None,
+            match_positions: Vec::new(),
+            score: 100,
+            color_swatch: None,
+            window_hwnd: 0,
+        };
+        assert!(can_open_action_menu(&folder));
+        let actions = build_action_menu_results(&folder);
+        let ids: Vec<&str> = actions.iter().map(|a| a.path_orig.as_str()).collect();
+        assert!(ids.contains(&"act::open"));
+        assert!(ids.contains(&"act::browse"));
+        assert!(ids.contains(&"act::terminal"));
+        assert!(ids.contains(&"act::copy"));
+        assert!(ids.contains(&"act::forget"));
     }
 }
 

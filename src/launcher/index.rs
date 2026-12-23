@@ -19,6 +19,8 @@ pub enum ItemKind {
     HelpPrefix = 9,
     Snippet = 10,
     Clipboard = 11,
+    Bookmark = 12,
+    Action = 13,
 }
 
 impl ItemKind {
@@ -56,6 +58,8 @@ impl ItemKind {
             ItemKind::HelpPrefix => "Префикс",
             ItemKind::Snippet => "Сниппет",
             ItemKind::Clipboard => "Буфер обмена",
+            ItemKind::Bookmark => "Закладка",
+            ItemKind::Action => "Действие",
         }
     }
 }
@@ -68,6 +72,7 @@ pub enum SearchFilter {
     Dirs,
     Windows,
     Clipboard,
+    Bookmarks,
 }
 
 impl SearchFilter {
@@ -78,12 +83,12 @@ impl SearchFilter {
             SearchFilter::Apps => kind.is_app(),
             SearchFilter::Files => kind == ItemKind::File,
             SearchFilter::Dirs => kind == ItemKind::Folder,
-            SearchFilter::Windows | SearchFilter::Clipboard => false,
+            SearchFilter::Windows | SearchFilter::Clipboard | SearchFilter::Bookmarks => false,
         }
     }
 }
 
-/// Parses optional leading filter prefixes (`app:`, `file:`, `dir:`, `win:`, `cb:`) case-insensitively.
+/// Parses optional leading filter prefixes (`app:`, `file:`, `dir:`, `win:`, `cb:`, `bm:`) case-insensitively.
 pub fn parse_search_filter(raw_query: &str) -> (SearchFilter, &str) {
     let trimmed = raw_query.trim();
     let Some(colon_idx) = trimmed.find(':') else {
@@ -107,6 +112,11 @@ pub fn parse_search_filter(raw_query: &str) -> (SearchFilter, &str) {
         || prefix.eq_ignore_ascii_case("clipboard")
     {
         (SearchFilter::Clipboard, rest)
+    } else if prefix.eq_ignore_ascii_case("bm")
+        || prefix.eq_ignore_ascii_case("bookmark")
+        || prefix.eq_ignore_ascii_case("bookmarks")
+    {
+        (SearchFilter::Bookmarks, rest)
     } else {
         (SearchFilter::All, trimmed)
     }
@@ -118,6 +128,9 @@ pub enum ResultSection {
     FrequentApps,
     RecentFiles,
     HelpPrefixes,
+    PathBrowse,
+    Bookmarks,
+    Actions,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +337,339 @@ pub fn swap_ru_en_layout(input: &str) -> Option<String> {
     }
 }
 
+/// Generates up to 2 phonetic transliteration variants for a lowercased query (RU -> EN or EN -> RU)
+/// so queries like `телеграм` -> `telegram`, `дискорд` -> `discord`, `хром` -> `hrom` (matches `chrome`),
+/// `ворд` -> `word`, `фотошоп` -> `photoshop`, or `bloknot` -> `блокнот` find targets naturally.
+/// Computed once per query before scanning the RAM index (zero per-entry heap allocations).
+pub fn transliterate_query_variants(input_lower: &str) -> Vec<String> {
+    let mut has_cyrillic = false;
+    let mut has_latin = false;
+    for ch in input_lower.chars() {
+        if ('а'..='я').contains(&ch) || ch == 'ё' {
+            has_cyrillic = true;
+        } else if ch.is_ascii_alphabetic() {
+            has_latin = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(2);
+    if has_cyrillic && !has_latin {
+        let mut primary = String::with_capacity(input_lower.len());
+        let mut loanword = String::with_capacity(input_lower.len());
+        let mut has_loan_diff = false;
+        for ch in input_lower.chars() {
+            let p = match ch {
+                'а' => "a",
+                'б' => "b",
+                'в' => "v",
+                'г' => "g",
+                'д' => "d",
+                'е' | 'ё' | 'э' => "e",
+                'ж' => "zh",
+                'з' => "z",
+                'и' => "i",
+                'й' => "y",
+                'к' => "k",
+                'л' => "l",
+                'м' => "m",
+                'н' => "n",
+                'о' => "o",
+                'п' => "p",
+                'р' => "r",
+                'с' => "s",
+                'т' => "t",
+                'у' => "u",
+                'ф' => "f",
+                'х' => "h",
+                'ц' => "c",
+                'ч' => "ch",
+                'ш' | 'щ' => "sh",
+                'ъ' | 'ь' => "",
+                'ы' => "y",
+                'ю' => "yu",
+                'я' => "ya",
+                other => {
+                    primary.push(other);
+                    loanword.push(other);
+                    continue;
+                }
+            };
+            let l = match ch {
+                'к' => {
+                    has_loan_diff = true;
+                    "c"
+                }
+                'в' => {
+                    has_loan_diff = true;
+                    "w"
+                }
+                'ф' => {
+                    has_loan_diff = true;
+                    "ph"
+                }
+                _ => p,
+            };
+            primary.push_str(p);
+            loanword.push_str(l);
+        }
+        if !primary.is_empty() && primary != input_lower {
+            out.push(primary);
+        }
+        if has_loan_diff && !loanword.is_empty() && !out.iter().any(|s| s == &loanword) {
+            out.push(loanword);
+        }
+    } else if has_latin && !has_cyrillic {
+        let bytes = input_lower.as_bytes();
+        let mut ru = String::with_capacity(input_lower.len() * 2);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let rest = &input_lower[i..];
+            if rest.starts_with("shch") {
+                ru.push('щ');
+                i += 4;
+            } else if rest.starts_with("zh") {
+                ru.push('ж');
+                i += 2;
+            } else if rest.starts_with("ch") {
+                ru.push('ч');
+                i += 2;
+            } else if rest.starts_with("sh") {
+                ru.push('ш');
+                i += 2;
+            } else if rest.starts_with("kh") {
+                ru.push('х');
+                i += 2;
+            } else if rest.starts_with("ts") {
+                ru.push('ц');
+                i += 2;
+            } else if rest.starts_with("yu") {
+                ru.push('ю');
+                i += 2;
+            } else if rest.starts_with("ya") {
+                ru.push('я');
+                i += 2;
+            } else if rest.starts_with("yo") {
+                ru.push('ё');
+                i += 2;
+            } else if let Some(ch) = rest.chars().next() {
+                let mapped = match ch {
+                    'a' => 'а',
+                    'b' => 'б',
+                    'v' | 'w' => 'в',
+                    'g' => 'г',
+                    'd' => 'д',
+                    'e' => 'е',
+                    'z' => 'з',
+                    'i' => 'и',
+                    'y' => 'й',
+                    'k' | 'c' => 'к',
+                    'l' => 'л',
+                    'm' => 'м',
+                    'n' => 'н',
+                    'o' => 'о',
+                    'p' => 'п',
+                    'r' => 'р',
+                    's' => 'с',
+                    't' => 'т',
+                    'u' => 'у',
+                    'f' => 'ф',
+                    'h' => 'х',
+                    other => other,
+                };
+                ru.push(mapped);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !ru.is_empty() && ru != input_lower {
+            out.push(ru);
+        }
+    }
+    out
+}
+
+/// Precomputed query variants (original + optional RU/EN layout swap + phonetic transliteration)
+/// for zero-allocation-per-entry fuzzy matching.
+struct QueryTokenMatcher {
+    raw_fold: String,
+    raw_chars: Vec<char>,
+    raw_is_ascii: bool,
+    swap_fold: Option<String>,
+    swap_chars: Option<Vec<char>>,
+    swap_is_ascii: bool,
+    translit: Vec<(String, Vec<char>, bool)>,
+}
+
+impl QueryTokenMatcher {
+    fn new(token_fold: String) -> Self {
+        let raw_is_ascii = token_fold.is_ascii();
+        let raw_chars: Vec<char> = token_fold.chars().collect();
+        let swap_fold = swap_ru_en_layout(&token_fold);
+        let swap_is_ascii = swap_fold.as_deref().is_some_and(str::is_ascii);
+        let swap_chars = swap_fold.as_deref().map(|s| s.chars().collect());
+        let translit = transliterate_query_variants(&token_fold)
+            .into_iter()
+            .filter(|v| Some(v.as_str()) != swap_fold.as_deref())
+            .map(|v| {
+                let is_ascii = v.is_ascii();
+                let chars: Vec<char> = v.chars().collect();
+                (v, chars, is_ascii)
+            })
+            .collect();
+        Self {
+            raw_fold: token_fold,
+            raw_chars,
+            raw_is_ascii,
+            swap_fold,
+            swap_chars,
+            swap_is_ascii,
+            translit,
+        }
+    }
+
+    #[inline]
+    fn fast_precheck(&self, hay_fold: &str) -> (bool, bool, bool) {
+        let hay_bytes = hay_fold.as_bytes();
+        let mut hay_ascii: Option<bool> = None;
+
+        let direct = if self.raw_is_ascii {
+            contains_ascii_bytes_in_order(hay_bytes, self.raw_fold.as_bytes())
+        } else if *hay_ascii.get_or_insert_with(|| hay_fold.is_ascii()) {
+            false
+        } else {
+            contains_chars_in_order(hay_fold, &self.raw_chars)
+        };
+
+        let swap = match self.swap_fold.as_deref() {
+            Some(sw) if self.swap_is_ascii => {
+                contains_ascii_bytes_in_order(hay_bytes, sw.as_bytes())
+            }
+            Some(_) if *hay_ascii.get_or_insert_with(|| hay_fold.is_ascii()) => false,
+            Some(_) => self
+                .swap_chars
+                .as_deref()
+                .is_some_and(|chars| contains_chars_in_order(hay_fold, chars)),
+            None => false,
+        };
+
+        let mut tr_hit = false;
+        for (tv, tchars, t_ascii) in &self.translit {
+            let hit = if *t_ascii {
+                contains_ascii_bytes_in_order(hay_bytes, tv.as_bytes())
+            } else if *hay_ascii.get_or_insert_with(|| hay_fold.is_ascii()) {
+                false
+            } else {
+                contains_chars_in_order(hay_fold, tchars)
+            };
+            if hit {
+                tr_hit = true;
+                break;
+            }
+        }
+        (direct, swap, tr_hit)
+    }
+
+    fn score_against(
+        &self,
+        hay_fold: &str,
+        hay_orig: &str,
+        chars_buf: &mut Vec<char>,
+        pos_best: &mut Vec<u16>,
+        pos_tmp: &mut Vec<u16>,
+    ) -> Option<i32> {
+        let (direct_hit, swap_hit, tr_hit) = self.fast_precheck(hay_fold);
+        if !direct_hit && !swap_hit && !tr_hit {
+            return None;
+        }
+        chars_buf.clear();
+        chars_buf.extend(hay_fold.chars());
+
+        let mut best: Option<i32> = None;
+        pos_best.clear();
+
+        if direct_hit && chars_buf.len() >= self.raw_chars.len() {
+            pos_tmp.clear();
+            if let Some(sc) = fuzzy_score(&self.raw_chars, chars_buf, hay_orig, pos_tmp) {
+                best = Some(sc);
+                std::mem::swap(pos_best, pos_tmp);
+            }
+        }
+        if swap_hit {
+            if let Some(ref sw) = self.swap_chars {
+                if chars_buf.len() >= sw.len() {
+                    pos_tmp.clear();
+                    if let Some(sc) = fuzzy_score(sw, chars_buf, hay_orig, pos_tmp) {
+                        let adj = sc - 15;
+                        if best.map(|cur| adj > cur).unwrap_or(true) {
+                            best = Some(adj);
+                            std::mem::swap(pos_best, pos_tmp);
+                        }
+                    }
+                }
+            }
+        }
+        if tr_hit {
+            for (_, tchars, _) in &self.translit {
+                if chars_buf.len() >= tchars.len() {
+                    pos_tmp.clear();
+                    if let Some(sc) = fuzzy_score(tchars, chars_buf, hay_orig, pos_tmp) {
+                        let adj = sc - 30;
+                        if best.map(|cur| adj > cur).unwrap_or(true) {
+                            best = Some(adj);
+                            std::mem::swap(pos_best, pos_tmp);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Parses optional `ext:<ext>` or `*.<ext>` extension constraints and splits remaining
+/// whitespace/slash-separated query tokens.
+fn parse_query_tokens_and_ext(raw_fold: &str) -> (Option<String>, Vec<String>, bool) {
+    let mut ext_filter: Option<String> = None;
+    let mut tokens: Vec<String> = Vec::with_capacity(4);
+    let mut has_path_sep = false;
+
+    for part in raw_fold.split_whitespace() {
+        if let Some(rest) = part.strip_prefix("ext:") {
+            let cleaned = rest.trim_start_matches('.').trim();
+            if !cleaned.is_empty()
+                && cleaned.len() <= 16
+                && cleaned.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                ext_filter = Some(format!(".{}", cleaned));
+                continue;
+            }
+        }
+        if let Some(rest) = part.strip_prefix("*.") {
+            let cleaned = rest.trim();
+            if !cleaned.is_empty()
+                && cleaned.len() <= 16
+                && cleaned.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                ext_filter = Some(format!(".{}", cleaned));
+                continue;
+            }
+        }
+        if part.contains('/') || part.contains('\\') {
+            has_path_sep = true;
+            for seg in part.split(['/', '\\']) {
+                if !seg.is_empty() {
+                    tokens.push(seg.to_string());
+                }
+            }
+        } else if !part.is_empty() {
+            tokens.push(part.to_string());
+        }
+    }
+
+    (ext_filter, tokens, has_path_sep)
+}
+
 /// Compact directory node interned inside `RamIndex` so 50k+ files never duplicate parent paths.
 struct DirNode {
     orig: Box<str>,
@@ -416,12 +762,16 @@ impl IndexEntry {
 
 fn shorten_display_dir(dir: &str) -> String {
     // Strip `C:\Users\<Name>\` prefix visually for cleaner Spotlight-like subtitles.
-    let lower = dir.to_lowercase();
-    if let Some(after_users) = lower.strip_prefix("c:\\users\\") {
+    const PREFIX: &str = "c:\\users\\";
+    if dir
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+    {
+        let after_users = &dir[PREFIX.len()..];
         if let Some(slash_idx) = after_users.find('\\') {
-            let cut = "c:\\users\\".len() + slash_idx + 1;
-            if cut < dir.len() {
-                return format!("~\\{}", &dir[cut..]);
+            let tail = &after_users[slash_idx + 1..];
+            if !tail.is_empty() {
+                return format!("~\\{}", tail);
             }
             return "~".into();
         }
@@ -631,26 +981,48 @@ impl RamIndex {
 
         if check_existing {
             if let Some(idx) = self.find_idx_by_path_key(&path_key) {
-                let entry = &mut self.entries[idx];
-                if row.id > 0 {
-                    entry.id = row.id;
+                let (parent_id, raw_leaf) = if row.kind == ItemKind::UwpApp {
+                    (0u32, Some(row.path_orig.into_boxed_str()))
+                } else {
+                    let (parent, leaf) = split_parent_and_leaf(&row.path_orig);
+                    let pid = self.intern_dir(parent);
+                    let raw_leaf = if leaf == row.name_orig {
+                        None
+                    } else {
+                        Some(leaf.into())
+                    };
+                    (pid, raw_leaf)
+                };
+
+                let old_id = self.entries[idx].id;
+                let new_id = {
+                    let entry = &mut self.entries[idx];
+                    if row.id > 0 {
+                        entry.id = row.id;
+                    }
+                    entry.parent_id = parent_id;
+                    entry.name_orig = row.name_orig.into_boxed_str();
+                    entry.name_fold = row.name_fold.into_boxed_str();
+                    entry.raw_leaf = raw_leaf;
+                    entry.kind = row.kind;
+                    entry.source_root = row.source_root;
+                    entry.mtime_unix = row.mtime_unix;
+                    if row.launch_count > entry.launch_count {
+                        entry.launch_count = row.launch_count;
+                    }
+                    if row.frecency_score > entry.frecency_score {
+                        entry.frecency_score = row.frecency_score;
+                    }
+                    if row.last_launched > entry.last_launched {
+                        entry.last_launched = row.last_launched;
+                    }
+                    entry.id
+                };
+                if old_id != 0 && old_id != new_id {
+                    self.id_to_idx.remove(&old_id);
                 }
-                entry.name_orig = row.name_orig.into_boxed_str();
-                entry.name_fold = row.name_fold.into_boxed_str();
-                entry.kind = row.kind;
-                entry.source_root = row.source_root;
-                entry.mtime_unix = row.mtime_unix;
-                if row.launch_count > entry.launch_count {
-                    entry.launch_count = row.launch_count;
-                }
-                if row.frecency_score > entry.frecency_score {
-                    entry.frecency_score = row.frecency_score;
-                }
-                if row.last_launched > entry.last_launched {
-                    entry.last_launched = row.last_launched;
-                }
-                if entry.id != 0 {
-                    self.id_to_idx.insert(entry.id, idx as u32);
+                if new_id != 0 {
+                    self.id_to_idx.insert(new_id, idx as u32);
                 }
                 return;
             }
@@ -913,6 +1285,27 @@ impl RamIndex {
         Some((item_id, new_score, launch_count))
     }
 
+    /// Resets learned frecency, launch count, and query aliases for `path_key` in RAM.
+    pub fn reset_frecency_in_ram(&mut self, path_key: &str) -> bool {
+        let Some(idx) = self.find_idx_by_path_key(path_key) else {
+            return false;
+        };
+        let item_id = {
+            let entry = &mut self.entries[idx];
+            entry.frecency_score = 0.0;
+            entry.launch_count = 0;
+            entry.last_launched = 0;
+            entry.id
+        };
+        if item_id != 0 {
+            self.aliases.retain(|_, list| {
+                list.retain(|&(id, _)| id != item_id);
+                !list.is_empty()
+            });
+        }
+        true
+    }
+
     /// Returns the empty-query zero-state list: top `max_apps` (3–4) frequent apps + `max_recent` (4–5) recent files.
     pub fn query_zero_state(
         &self,
@@ -1082,6 +1475,10 @@ impl RamIndex {
     }
 
     /// Runs fuzzy search restricted to `filter` (`All`, `Apps`, `Files`, `Dirs`).
+    /// Supports:
+    /// - extension filters (`ext:pdf`, `*.rs`)
+    /// - multi-token & parent-folder disambiguation (`easilith config`, `src/main`)
+    /// - automatic RU/EN QWERTY↔ЙЦУКЕН layout swap + phonetic transliteration (`телеграм` -> `telegram`)
     pub fn search_filtered(
         &self,
         raw_query: &str,
@@ -1089,7 +1486,10 @@ impl RamIndex {
         max_results: usize,
         now_secs: u64,
     ) -> Vec<SearchResult> {
-        if matches!(filter, SearchFilter::Windows | SearchFilter::Clipboard) {
+        if matches!(
+            filter,
+            SearchFilter::Windows | SearchFilter::Clipboard | SearchFilter::Bookmarks
+        ) {
             return Vec::new();
         }
         let trimmed = raw_query.trim();
@@ -1102,24 +1502,35 @@ impl RamIndex {
                 SearchFilter::Files | SearchFilter::Dirs => {
                     self.query_top_by_filter(filter, max_out, now_secs)
                 }
-                SearchFilter::Windows | SearchFilter::Clipboard => Vec::new(),
+                SearchFilter::Windows | SearchFilter::Clipboard | SearchFilter::Bookmarks => {
+                    Vec::new()
+                }
             };
         }
 
         let q_fold = fold_lower(trimmed);
-        let q_chars: Vec<char> = q_fold.chars().collect();
-        if q_chars.is_empty() {
+        let (ext_filter, raw_tokens, has_path_sep) = parse_query_tokens_and_ext(&q_fold);
+
+        // Extension-only query (e.g. `*.pdf` or `ext:rs`): list top matching files by frecency/mtime.
+        if raw_tokens.is_empty() {
+            if let Some(ref ext) = ext_filter {
+                if filter.matches_index_kind(ItemKind::File) {
+                    return self.query_top_by_ext(ext, max_out, now_secs);
+                }
+            }
             return Vec::new();
         }
-        let q_is_ascii = q_fold.is_ascii();
-        let q_bytes = q_fold.as_bytes();
-        let swapped_q_str = swap_ru_en_layout(&q_fold);
-        let sw_is_ascii = swapped_q_str.as_deref().is_some_and(str::is_ascii);
-        let q_swapped_chars: Option<Vec<char>> =
-            swapped_q_str.as_deref().map(|s| s.chars().collect());
 
-        // Pre-lookup aliases for both raw and swapped layout queries.
+        let matchers: Vec<QueryTokenMatcher> = raw_tokens
+            .into_iter()
+            .take(5)
+            .map(QueryTokenMatcher::new)
+            .collect();
+        let single_token = matchers.len() == 1;
+
+        // Pre-lookup learned query aliases for single-token or full query string.
         let direct_aliases = self.aliases.get(q_fold.as_str());
+        let swapped_q_str = swap_ru_en_layout(&q_fold);
         let swapped_aliases = swapped_q_str
             .as_deref()
             .and_then(|s| self.aliases.get(s));
@@ -1127,68 +1538,131 @@ impl RamIndex {
         let mut top: Vec<(usize, i32, Vec<u16>)> = Vec::with_capacity(max_out + 1);
         let mut min_score_in_top = i32::MIN;
 
-        let mut name_chars_buf: Vec<char> = Vec::with_capacity(64);
-        let mut pos_buf_a: Vec<u16> = Vec::with_capacity(32);
-        let mut pos_buf_b: Vec<u16> = Vec::with_capacity(32);
+        let mut chars_buf: Vec<char> = Vec::with_capacity(64);
+        let mut pos_best: Vec<u16> = Vec::with_capacity(32);
+        let mut pos_tmp: Vec<u16> = Vec::with_capacity(32);
+        let mut pos_dir_best: Vec<u16> = Vec::with_capacity(16);
+        let mut pos_dir_tmp: Vec<u16> = Vec::with_capacity(16);
+        let mut combined_pos: Vec<u16> = Vec::with_capacity(32);
 
         for (idx, entry) in self.entries.iter().enumerate() {
             if !filter.matches_index_kind(entry.kind) {
                 continue;
             }
-            // Fast byte/UTF-8 subsequence pre-filter before decoding chars into `name_chars_buf`.
-            let name_bytes = entry.name_fold.as_bytes();
-            let name_is_ascii = entry.name_fold.is_ascii();
-            let direct_hit = if q_is_ascii {
-                contains_ascii_bytes_in_order(name_bytes, q_bytes)
-            } else if name_is_ascii {
-                false
+            if let Some(ref ext) = ext_filter {
+                if entry.kind != ItemKind::File || !entry.name_fold.ends_with(ext.as_str()) {
+                    continue;
+                }
+            }
+
+            let base_score_opt: Option<i32> = if single_token {
+                combined_pos.clear();
+                let sc = matchers[0].score_against(
+                    &entry.name_fold,
+                    &entry.name_orig,
+                    &mut chars_buf,
+                    &mut combined_pos,
+                    &mut pos_tmp,
+                );
+                sc
             } else {
-                contains_chars_in_order(&entry.name_fold, &q_chars)
-            };
-            let swap_hit = match swapped_q_str.as_deref() {
-                Some(sw_str) if sw_is_ascii => {
-                    contains_ascii_bytes_in_order(name_bytes, sw_str.as_bytes())
-                }
-                Some(_) if name_is_ascii => false,
-                Some(_) => q_swapped_chars
-                    .as_deref()
-                    .is_some_and(|sw| contains_chars_in_order(&entry.name_fold, sw)),
-                None => false,
-            };
-            if !direct_hit && !swap_hit {
-                continue;
-            }
+                // Multi-token / parent-directory matching:
+                // Every token must match either `name_fold` or `parent_dir.fold`,
+                // and at least one token must match `name_fold` (when `has_path_sep`, the last token strongly favors `name_fold`).
+                let dir_node = self.dirs.get(entry.parent_id as usize);
+                let dir_fold = dir_node.map(|d| d.fold.as_ref()).unwrap_or("");
+                let dir_orig = dir_node.map(|d| d.orig.as_ref()).unwrap_or("");
 
-            name_chars_buf.clear();
-            name_chars_buf.extend(entry.name_fold.chars());
-            if name_chars_buf.len() < q_chars.len() {
-                continue;
-            }
+                let mut total = 0i32;
+                let mut name_hits = 0usize;
+                let mut all_ok = true;
+                combined_pos.clear();
+                let last_tok_idx = matchers.len() - 1;
 
-            let mut best_match: Option<(i32, bool)> = None;
-            if direct_hit {
-                pos_buf_a.clear();
-                if let Some(sc) =
-                    fuzzy_score(&q_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_a)
-                {
-                    best_match = Some((sc, false));
-                }
-            }
-            if swap_hit {
-                if let Some(ref sw_chars) = q_swapped_chars {
-                    pos_buf_b.clear();
-                    if let Some(sc_sw) =
-                        fuzzy_score(sw_chars, &name_chars_buf, &entry.name_orig, &mut pos_buf_b)
-                    {
-                        let adjusted = sc_sw - 15;
-                        if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
-                            best_match = Some((adjusted, true));
+                for (ti, m) in matchers.iter().enumerate() {
+                    let name_sc = m.score_against(
+                        &entry.name_fold,
+                        &entry.name_orig,
+                        &mut chars_buf,
+                        &mut pos_best,
+                        &mut pos_tmp,
+                    );
+                    let dir_sc = if !dir_fold.is_empty() {
+                        let (d1, d2, d3) = m.fast_precheck(dir_fold);
+                        if d1 || d2 || d3 {
+                            m.score_against(
+                                dir_fold,
+                                dir_orig,
+                                &mut chars_buf,
+                                &mut pos_dir_best,
+                                &mut pos_dir_tmp,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if has_path_sep && ti == last_tok_idx {
+                        // Last segment of `dir/file` must match the file/folder name.
+                        if let Some(ns) = name_sc {
+                            total += ns + 120;
+                            name_hits += 1;
+                            combined_pos.extend_from_slice(&pos_best);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    } else if has_path_sep {
+                        // Earlier segments of `dir/file` match parent directory (or name if dir empty).
+                        if let Some(ds) = dir_sc {
+                            total += (ds / 2).max(80) + 140;
+                        } else if let Some(ns) = name_sc {
+                            total += ns;
+                            name_hits += 1;
+                            combined_pos.extend_from_slice(&pos_best);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        match (name_sc, dir_sc) {
+                            (Some(ns), Some(ds)) => {
+                                if ns >= ds - 80 {
+                                    total += ns;
+                                    name_hits += 1;
+                                    combined_pos.extend_from_slice(&pos_best);
+                                } else {
+                                    total += (ds / 2).max(80) + 140;
+                                }
+                            }
+                            (Some(ns), None) => {
+                                total += ns;
+                                name_hits += 1;
+                                combined_pos.extend_from_slice(&pos_best);
+                            }
+                            (None, Some(ds)) => {
+                                total += (ds / 2).max(80) + 140;
+                            }
+                            (None, None) => {
+                                all_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
-            }
 
-            let Some((base_score, used_swap)) = best_match else {
+                if all_ok && name_hits > 0 {
+                    combined_pos.sort_unstable();
+                    combined_pos.dedup();
+                    Some(total / (matchers.len() as i32) + (name_hits as i32) * 40)
+                } else {
+                    None
+                }
+            };
+
+            let Some(base_score) = base_score_opt else {
                 continue;
             };
 
@@ -1206,9 +1680,12 @@ impl RamIndex {
                 if let Some(&(_, cnt)) = list.iter().find(|&&(id, _)| id == entry.id) {
                     alias_bonus = 1800 + (cnt.min(20) as i32) * 80;
                 }
-            } else if let Some(list) = swapped_aliases {
-                if let Some(&(_, cnt)) = list.iter().find(|&&(id, _)| id == entry.id) {
-                    alias_bonus = 1700 + (cnt.min(20) as i32) * 70;
+            }
+            if alias_bonus == 0 {
+                if let Some(list) = swapped_aliases {
+                    if let Some(&(_, cnt)) = list.iter().find(|&&(id, _)| id == entry.id) {
+                        alias_bonus = 1700 + (cnt.min(20) as i32) * 70;
+                    }
                 }
             }
 
@@ -1218,11 +1695,7 @@ impl RamIndex {
                 continue;
             }
 
-            let positions = if used_swap {
-                pos_buf_b.clone()
-            } else {
-                pos_buf_a.clone()
-            };
+            let positions = combined_pos.clone();
 
             // Insert sorted into tiny top-K buffer (K <= 10).
             let insert_pos = top
@@ -1264,90 +1737,210 @@ impl RamIndex {
         }
 
         if matches!(filter, SearchFilter::All | SearchFilter::Files) {
-        for rec in &self.recent_files {
-            if seen.contains(&rec.path_key) {
-                continue;
-            }
-            let rec_fold = fold_lower(&rec.name_orig);
-            name_chars_buf.clear();
-            name_chars_buf.extend(rec_fold.chars());
-            if name_chars_buf.len() < q_chars.len() {
-                continue;
-            }
+            for rec in &self.recent_files {
+                if seen.contains(&rec.path_key) {
+                    continue;
+                }
+                let rec_fold = fold_lower(&rec.name_orig);
+                if let Some(ref ext) = ext_filter {
+                    if !rec_fold.ends_with(ext.as_str()) {
+                        continue;
+                    }
+                }
+                let (parent_orig, _) = split_parent_and_leaf(&rec.path_orig);
+                let parent_fold = if !single_token {
+                    fold_lower(parent_orig)
+                } else {
+                    String::new()
+                };
 
-            let mut best_match: Option<(i32, bool)> = None;
-            pos_buf_a.clear();
-            if let Some(sc) =
-                fuzzy_score(&q_chars, &name_chars_buf, &rec.name_orig, &mut pos_buf_a)
-            {
-                best_match = Some((sc, false));
-            }
-            if let Some(ref sw_chars) = q_swapped_chars {
-                pos_buf_b.clear();
-                if let Some(sc_sw) =
-                    fuzzy_score(sw_chars, &name_chars_buf, &rec.name_orig, &mut pos_buf_b)
+                combined_pos.clear();
+                let base_score_opt = if single_token {
+                    matchers[0].score_against(
+                        &rec_fold,
+                        &rec.name_orig,
+                        &mut chars_buf,
+                        &mut combined_pos,
+                        &mut pos_tmp,
+                    )
+                } else {
+                    let mut total = 0i32;
+                    let mut name_hits = 0usize;
+                    let mut all_ok = true;
+                    for m in &matchers {
+                        let ns = m.score_against(
+                            &rec_fold,
+                            &rec.name_orig,
+                            &mut chars_buf,
+                            &mut pos_best,
+                            &mut pos_tmp,
+                        );
+                        if let Some(s) = ns {
+                            total += s;
+                            name_hits += 1;
+                            combined_pos.extend_from_slice(&pos_best);
+                        } else if !parent_fold.is_empty() {
+                            if let Some(ds) = m.score_against(
+                                &parent_fold,
+                                parent_orig,
+                                &mut chars_buf,
+                                &mut pos_best,
+                                &mut pos_tmp,
+                            ) {
+                                total += (ds / 2).max(80) + 140;
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok && name_hits > 0 {
+                        combined_pos.sort_unstable();
+                        combined_pos.dedup();
+                        Some(total / (matchers.len() as i32) + (name_hits as i32) * 40)
+                    } else {
+                        None
+                    }
+                };
+
+                let Some(base_score) = base_score_opt else {
+                    continue;
+                };
+                // Mild recency boost so Windows Recent files outside indexed roots rank sensibly.
+                let total_score = base_score + 60;
+                if results.len() >= max_out
+                    && results
+                        .last()
+                        .map(|last| total_score <= last.score)
+                        .unwrap_or(false)
                 {
-                    let adjusted = sc_sw - 15;
-                    if best_match.map(|(cur, _)| adjusted > cur).unwrap_or(true) {
-                        best_match = Some((adjusted, true));
+                    continue;
+                }
+
+                if seen.insert(rec.path_key.clone()) {
+                    let subtitle = if parent_orig.is_empty() {
+                        "Недавний файл".into()
+                    } else {
+                        shorten_display_dir(parent_orig)
+                    };
+                    let positions = combined_pos.clone();
+                    let insert_pos = results
+                        .iter()
+                        .position(|r| total_score > r.score)
+                        .unwrap_or(results.len());
+                    if insert_pos < max_out {
+                        results.insert(
+                            insert_pos,
+                            SearchResult {
+                                path_key: rec.path_key.clone(),
+                                path_orig: rec.path_orig.clone(),
+                                name_orig: rec.name_orig.clone(),
+                                subtitle,
+                                kind: ItemKind::File,
+                                section: ResultSection::None,
+                                match_positions: positions,
+                                score: total_score,
+                                color_swatch: None,
+                                window_hwnd: 0,
+                            },
+                        );
+                        if results.len() > max_out {
+                            results.pop();
+                        }
                     }
                 }
             }
+        }
 
-            let Some((base_score, used_swap)) = best_match else {
+        results
+    }
+
+    fn query_top_by_ext(&self, ext: &str, max_out: usize, now_secs: u64) -> Vec<SearchResult> {
+        let cmp_cand = |a: (usize, f64, u64), b: (usize, f64, u64)| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| self.entries[a.0].name_fold.cmp(&self.entries[b.0].name_fold))
+        };
+        let mut candidates: Vec<(usize, f64, u64)> = Vec::with_capacity(max_out + 1);
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.kind != ItemKind::File || !e.name_fold.ends_with(ext) {
                 continue;
-            };
-            // Mild recency boost so Windows Recent files outside indexed roots rank sensibly.
-            let total_score = base_score + 60;
-            if results.len() >= max_out
-                && results
-                    .last()
-                    .map(|last| total_score <= last.score)
-                    .unwrap_or(false)
+            }
+            let cand = (
+                i,
+                compute_live_frecency(e.frecency_score, e.last_launched, now_secs),
+                e.mtime_unix,
+            );
+            if candidates.len() == max_out
+                && cmp_cand(cand, candidates[max_out - 1]) != std::cmp::Ordering::Less
             {
                 continue;
             }
-
-            if seen.insert(rec.path_key.clone()) {
-                let (parent, _) = split_parent_and_leaf(&rec.path_orig);
-                let subtitle = if parent.is_empty() {
-                    "Недавний файл".into()
-                } else {
-                    shorten_display_dir(parent)
-                };
-                let positions = if used_swap {
-                    pos_buf_b.clone()
-                } else {
-                    pos_buf_a.clone()
-                };
-                let insert_pos = results
-                    .iter()
-                    .position(|r| total_score > r.score)
-                    .unwrap_or(results.len());
-                if insert_pos < max_out {
-                    results.insert(
-                        insert_pos,
-                        SearchResult {
-                            path_key: rec.path_key.clone(),
-                            path_orig: rec.path_orig.clone(),
-                            name_orig: rec.name_orig.clone(),
-                            subtitle,
-                            kind: ItemKind::File,
-                            section: ResultSection::None,
-                            match_positions: positions,
-                            score: total_score,
-                            color_swatch: None,
-                            window_hwnd: 0,
-                        },
-                    );
-                    if results.len() > max_out {
-                        results.pop();
-                    }
+            let pos = candidates
+                .iter()
+                .position(|&existing| cmp_cand(cand, existing) == std::cmp::Ordering::Less)
+                .unwrap_or(candidates.len());
+            if pos < max_out {
+                candidates.insert(pos, cand);
+                if candidates.len() > max_out {
+                    candidates.pop();
                 }
             }
         }
+        let mut results = Vec::with_capacity(max_out);
+        let mut seen: HashSet<String> = HashSet::with_capacity(max_out * 2);
+        for (idx, score, _) in candidates {
+            let e = &self.entries[idx];
+            let pk = e.reconstruct_path_key(&self.dirs);
+            if seen.insert(pk.clone()) {
+                results.push(SearchResult {
+                    path_key: pk,
+                    path_orig: e.reconstruct_orig_path(&self.dirs),
+                    name_orig: e.name_orig.to_string(),
+                    subtitle: e.display_subtitle(&self.dirs),
+                    kind: e.kind,
+                    section: ResultSection::None,
+                    match_positions: Vec::new(),
+                    score: (score * 10.0) as i32,
+                    color_swatch: None,
+                    window_hwnd: 0,
+                });
+            }
         }
-
+        if results.len() < max_out {
+            for rec in &self.recent_files {
+                if results.len() >= max_out {
+                    break;
+                }
+                if !fold_lower(&rec.name_orig).ends_with(ext) {
+                    continue;
+                }
+                if seen.insert(rec.path_key.clone()) {
+                    let (parent, _) = split_parent_and_leaf(&rec.path_orig);
+                    let subtitle = if parent.is_empty() {
+                        "Недавний файл".into()
+                    } else {
+                        shorten_display_dir(parent)
+                    };
+                    results.push(SearchResult {
+                        path_key: rec.path_key.clone(),
+                        path_orig: rec.path_orig.clone(),
+                        name_orig: rec.name_orig.clone(),
+                        subtitle,
+                        kind: ItemKind::File,
+                        section: ResultSection::None,
+                        match_positions: Vec::new(),
+                        score: 0,
+                        color_swatch: None,
+                        window_hwnd: 0,
+                    });
+                }
+            }
+        }
         results
     }
 
@@ -1767,6 +2360,57 @@ mod tests {
         let all_dirs = idx.search("dir:", 8, now);
         assert_eq!(all_dirs.len(), 1);
         assert_eq!(all_dirs[0].kind, ItemKind::Folder);
+
+        assert_eq!(parse_search_filter("bm: rust"), (SearchFilter::Bookmarks, "rust"));
+    }
+
+    #[test]
+    fn transliteration_parent_folder_ext_filter_and_frecency_reset() {
+        let now = 1_700_000_000u64;
+        let mut idx = RamIndex::new();
+        idx.hydrate(
+            vec![
+                make_row(1, r"C:\Apps\Telegram.exe", "Telegram", ItemKind::DesktopApp, 0.0, 0),
+                make_row(2, r"C:\Apps\Discord.exe", "Discord", ItemKind::DesktopApp, 0.0, 0),
+                make_row(3, r"C:\Apps\Chrome.exe", "Google Chrome", ItemKind::DesktopApp, 0.0, 0),
+                make_row(4, r"C:\Projects\Easilith\config.toml", "config.toml", ItemKind::File, 0.0, 0),
+                make_row(5, r"C:\Projects\OtherApp\config.toml", "config.toml", ItemKind::File, 50.0, now),
+                make_row(6, r"C:\Docs\report.pdf", "report.pdf", ItemKind::File, 0.0, 0),
+            ],
+            Vec::new(),
+        );
+
+        // Phonetic RU -> EN transliteration
+        let tg = idx.search("телеграм", 5, now);
+        assert_eq!(tg.first().map(|r| r.name_orig.as_str()), Some("Telegram"));
+
+        let dc = idx.search("дискорд", 5, now);
+        assert_eq!(dc.first().map(|r| r.name_orig.as_str()), Some("Discord"));
+
+        let ch = idx.search("хром", 5, now);
+        assert_eq!(ch.first().map(|r| r.name_orig.as_str()), Some("Google Chrome"));
+
+        // Multi-token parent directory disambiguation
+        let cfg = idx.search("easilith config", 5, now);
+        assert_eq!(cfg.len(), 1);
+        assert!(cfg[0].path_orig.contains("Easilith"));
+
+        let slash_cfg = idx.search("easilith/config", 5, now);
+        assert_eq!(slash_cfg.len(), 1);
+        assert!(slash_cfg[0].path_orig.contains("Easilith"));
+
+        // Extension filter (*.pdf / ext:toml)
+        let pdfs = idx.search("*.pdf", 5, now);
+        assert_eq!(pdfs.len(), 1);
+        assert_eq!(pdfs[0].name_orig, "report.pdf");
+
+        let tomls = idx.search("ext:toml easilith", 5, now);
+        assert_eq!(tomls.len(), 1);
+        assert!(tomls[0].path_orig.contains("Easilith"));
+
+        // Frecency reset
+        assert!(idx.reset_frecency_in_ram(r"c:\projects\otherapp\config.toml"));
+        assert!(!idx.reset_frecency_in_ram(r"c:\nonexistent.txt"));
     }
 }
 

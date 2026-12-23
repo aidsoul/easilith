@@ -94,6 +94,83 @@ pub const SYSTEM_COMMANDS: &[SystemCommandDef] = &[
         description: "Выбрать цвет пикселя и скопировать HEX / RGB",
         aliases: &["color picker", "picker", "color", "eyedropper", "пипетка", "цвет"],
     },
+    SystemCommandDef {
+        id: "shot_window",
+        keyword: "shot window",
+        title: "Скриншот окна",
+        description: "Сделать снимок выбранного окна",
+        aliases: &["shot window", "window shot", "скрин окна", "окно", "снимок окна"],
+    },
+    SystemCommandDef {
+        id: "shot_ocr",
+        keyword: "shot ocr",
+        title: "Распознать текст (OCR)",
+        description: "Выделить область экрана и скопировать текст",
+        aliases: &["shot ocr", "ocr", "text", "распознать", "текст", "скан текста"],
+    },
+    SystemCommandDef {
+        id: "history",
+        keyword: "history",
+        title: "История скриншотов",
+        description: "Открыть галерею сохранённых скриншотов",
+        aliases: &["history", "screenshots", "gallery", "история", "галерея", "скриншоты"],
+    },
+    SystemCommandDef {
+        id: "kill_hint",
+        keyword: "kill <процесс>",
+        title: "Завершить процесс",
+        description: "Выбрать запущенный процесс и принудительно завершить его",
+        aliases: &["kill", "taskkill", "убить", "завершить", "процесс"],
+    },
+    SystemCommandDef {
+        id: "kill_pick",
+        keyword: "kill pick",
+        title: "Убить окно кликом",
+        description: "Выбрать зависшее окно курсором для завершения процесса",
+        aliases: &["kill pick", "xkill", "убить окно", "клик", "зависшее"],
+    },
+    SystemCommandDef {
+        id: "media_play",
+        keyword: "play",
+        title: "Медиа: пауза / воспроизведение",
+        description: "Переключить воспроизведение текущего плеера",
+        aliases: &["play", "pause", "media", "пауза", "плей", "музыка", "медиа"],
+    },
+    SystemCommandDef {
+        id: "media_next",
+        keyword: "next",
+        title: "Медиа: следующий трек",
+        description: "Переключиться на следующую композицию",
+        aliases: &["next", "skip", "следующий", "трек", "дальше"],
+    },
+    SystemCommandDef {
+        id: "media_prev",
+        keyword: "prev",
+        title: "Медиа: предыдущий трек",
+        description: "Вернуться к предыдущей композиции",
+        aliases: &["prev", "previous", "предыдущий", "назад трек"],
+    },
+    SystemCommandDef {
+        id: "hibernate",
+        keyword: "hibernate",
+        title: "Гибернация",
+        description: "Сохранить состояние на диск и выключить ПК (с подтверждением)",
+        aliases: &["hibernate", "гибернация", "глубокий сон"],
+    },
+    SystemCommandDef {
+        id: "reboot",
+        keyword: "reboot",
+        title: "Перезагрузить ПК",
+        description: "Перезагрузить Windows (с подтверждением)",
+        aliases: &["reboot", "restart", "перезагрузка", "перезагрузить"],
+    },
+    SystemCommandDef {
+        id: "shutdown",
+        keyword: "shutdown",
+        title: "Выключить ПК",
+        description: "Завершить работу Windows (с подтверждением)",
+        aliases: &["shutdown", "poweroff", "выключить", "выключение", "завершение работы"],
+    },
 ];
 
 const CRITICAL_SYSTEM_PROCESSES: &[&str] = &[
@@ -173,7 +250,73 @@ pub(crate) fn split_alias_command(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Matches user-configured `[[launcher_aliases]]` (URLs, paths, commands, and text snippets).
+fn alias_is_parametric_url(alias: &LauncherAlias) -> bool {
+    alias.resolved_kind() == LauncherAliasKind::Url
+        && (alias.value.contains("{query}") || alias.value.contains("{q}"))
+}
+
+fn expand_parametric_url(template: &str, arg: &str) -> Option<String> {
+    let encoded = super::calc::percent_encode_query(arg);
+    let expanded = template
+        .replace("{query}", &encoded)
+        .replace("{q}", &encoded);
+    normalize_safe_url(&expanded)
+}
+
+fn extract_url_base_fallback(template: &str) -> Option<String> {
+    let stripped = template
+        .replace("{query}", "")
+        .replace("{q}", "");
+    if let Some(url) = normalize_safe_url(&stripped) {
+        if let Some(scheme_end) = url.find("://") {
+            let after = &url[scheme_end + 3..];
+            let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            return Some(url[..scheme_end + 3 + host_end].to_string());
+        }
+        return Some(url);
+    }
+    None
+}
+
+/// Builds a safe Google web-search fallback row when no local results match `raw_query`.
+pub fn build_web_search_fallback(raw_query: &str) -> Option<SearchResult> {
+    let trimmed = raw_query.trim();
+    if trimmed.chars().count() < 2 || trimmed.len() > 256 {
+        return None;
+    }
+    if trimmed.starts_with(['>', '=', '?', '/', '\\']) {
+        return None;
+    }
+    if super::path_browser::is_path_query(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "app:", "apps:", "file:", "files:", "dir:", "folder:", "win:", "w:", "cb:", "clip:",
+        "bm:", "bookmark:", "bookmarks:", "ext:",
+    ] {
+        if lower.starts_with(prefix) {
+            return None;
+        }
+    }
+    let encoded = super::calc::percent_encode_query(trimmed);
+    let url = format!("https://www.google.com/search?q={}", encoded);
+    Some(SearchResult {
+        path_key: format!("web_fallback::{}", fold_lower(trimmed)),
+        path_orig: url.clone(),
+        name_orig: format!("Искать «{}» в браузере", trimmed),
+        subtitle: format!("Веб-поиск · {}", url),
+        kind: ItemKind::Url,
+        section: ResultSection::None,
+        match_positions: Vec::new(),
+        score: 100,
+        color_swatch: None,
+        window_hwnd: 0,
+    })
+}
+
+/// Matches user-configured `[[launcher_aliases]]` (URLs, parametric `{query}`/`{q}` URLs,
+/// paths, commands, and text snippets).
 /// Exact alias matches receive top priority so short triggers like `gh` or `mail` appear first.
 pub fn match_launcher_aliases(
     raw_query: &str,
@@ -192,6 +335,16 @@ pub fn match_launcher_aliases(
     let q_chars: Vec<char> = q_fold.chars().collect();
     let q_swap_chars: Option<Vec<char>> = q_swapped.as_deref().map(|s| s.chars().collect());
 
+    let (trigger_raw, arg_opt) = match trimmed.split_once(char::is_whitespace) {
+        Some((t, rest)) => {
+            let r = rest.trim();
+            (t, if r.is_empty() { None } else { Some(r) })
+        }
+        None => (trimmed, None),
+    };
+    let trigger_fold = fold_lower(trigger_raw);
+    let trigger_swapped = swap_ru_en_layout(&trigger_fold);
+
     let mut scored: Vec<SearchResult> = Vec::new();
     let mut name_chars: Vec<char> = Vec::with_capacity(32);
     let mut desc_chars: Vec<char> = Vec::with_capacity(64);
@@ -200,6 +353,37 @@ pub fn match_launcher_aliases(
     for alias in aliases {
         let name_fold = fold_lower(&alias.name);
         let desc_fold = fold_lower(&alias.description);
+
+        // Parametric URL alias with argument: `<alias> <query>` -> substitutes `{query}` / `{q}`.
+        if alias_is_parametric_url(alias) {
+            if let Some(arg) = arg_opt {
+                if trigger_fold == name_fold
+                    || trigger_swapped.as_deref() == Some(name_fold.as_str())
+                {
+                    if let Some(safe_url) = expand_parametric_url(&alias.value, arg) {
+                        let label = if alias.description.is_empty() {
+                            alias.name.as_str()
+                        } else {
+                            alias.description.as_str()
+                        };
+                        scored.push(SearchResult {
+                            path_key: format!("alias_q::{}::{}", name_fold, fold_lower(arg)),
+                            path_orig: safe_url.clone(),
+                            name_orig: format!("{} — {}", label, arg),
+                            subtitle: format!("Поиск · {}", safe_url),
+                            kind: ItemKind::Url,
+                            section: ResultSection::None,
+                            match_positions: Vec::new(),
+                            score: 9_950,
+                            color_swatch: None,
+                            window_hwnd: 0,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
         let mut best_score = i32::MIN;
         let mut best_pos = Vec::new();
 
@@ -256,15 +440,30 @@ pub fn match_launcher_aliases(
         let resolved = alias.resolved_kind();
         let (kind, path_orig, subtitle) = match resolved {
             LauncherAliasKind::Url => {
-                let Some(safe_url) = normalize_safe_url(&alias.value) else {
-                    continue;
-                };
-                let sub = if alias.description.is_empty() {
-                    format!("Алиас · {}", safe_url)
+                if alias_is_parametric_url(alias) {
+                    let Some(base_url) = extract_url_base_fallback(&alias.value) else {
+                        continue;
+                    };
+                    let sub = if alias.description.is_empty() {
+                        format!("Поиск по шаблону · введите «{} запрос»", alias.name)
+                    } else {
+                        format!(
+                            "{} · введите «{} запрос»",
+                            alias.description, alias.name
+                        )
+                    };
+                    (ItemKind::Url, base_url, sub)
                 } else {
-                    format!("{} · {}", alias.description, safe_url)
-                };
-                (ItemKind::Url, safe_url, sub)
+                    let Some(safe_url) = normalize_safe_url(&alias.value) else {
+                        continue;
+                    };
+                    let sub = if alias.description.is_empty() {
+                        format!("Алиас · {}", safe_url)
+                    } else {
+                        format!("{} · {}", alias.description, safe_url)
+                    };
+                    (ItemKind::Url, safe_url, sub)
+                }
             }
             LauncherAliasKind::Path => {
                 let sub = if alias.description.is_empty() {
@@ -285,7 +484,13 @@ pub fn match_launcher_aliases(
                         continue;
                     }
                     let matched = match_system_commands(&alias.value, 1);
-                    if let Some(cmd_res) = matched.and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) }) {
+                    if let Some(cmd_res) = matched.and_then(|mut v| {
+                        if v.is_empty() {
+                            None
+                        } else {
+                            Some(v.remove(0))
+                        }
+                    }) {
                         let sub = if alias.description.is_empty() {
                             format!("Команда · {}", cmd_res.title_or_desc_fallback())
                         } else {
@@ -357,31 +562,250 @@ impl SearchResultDescExt for SearchResult {
     }
 }
 
-fn parse_kill_command_arg(rest: &str) -> Option<&str> {
-    let lower = fold_lower(rest);
+/// Snapshot entry of a running non-critical user process for `> kill <filter>`.
+#[derive(Clone, Debug)]
+pub struct RunningProcessEntry {
+    pub exe_name: String,
+    pub exe_fold: String,
+    pub count: u32,
+    pub sample_pid: u32,
+}
+
+fn parse_kill_command_arg(after_gt: &str) -> Option<&str> {
+    let lower = fold_lower(after_gt);
     for prefix in ["kill ", "убить ", "завершить "] {
         if lower.starts_with(prefix) {
-            // Find exact byte offset in `rest` via char count so UTF-8 slicing is always safe.
+            // Find exact byte offset via char count so UTF-8 slicing is always safe.
             let char_count = prefix.chars().count();
-            let byte_idx = rest
+            let byte_idx = after_gt
                 .char_indices()
                 .nth(char_count)
                 .map(|(i, _)| i)
-                .unwrap_or(rest.len());
-            let arg = rest[byte_idx..].trim();
-            if !arg.is_empty() {
-                return Some(arg);
-            }
+                .unwrap_or(after_gt.len());
+            return Some(after_gt[byte_idx..].trim());
         }
     }
     None
 }
 
+/// Returns `true` when `raw_query` is a `> kill ...` command that benefits from a live process list.
+pub fn is_kill_command_query(raw_query: &str) -> bool {
+    let Some(after_gt) = raw_query.trim_start().strip_prefix('>') else {
+        return false;
+    };
+    parse_kill_command_arg(after_gt.trim_start()).is_some()
+}
+
+/// Collects running user processes on demand via `CreateToolhelp32Snapshot`, filtering out
+/// protected system processes and Easilith itself. Never kept alive in the background.
+#[cfg(windows)]
+pub fn collect_running_processes() -> Vec<RunningProcessEntry> {
+    use std::collections::HashMap;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+    }
+
+    struct SnapshotGuard(HANDLE);
+    impl Drop for SnapshotGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0 .0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.0.is_null() {
+        return Vec::new();
+    }
+    let _guard = SnapshotGuard(snap);
+
+    let self_pid = std::process::id();
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0u16; 260],
+    };
+
+    let mut map: HashMap<String, RunningProcessEntry> = HashMap::with_capacity(64);
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) != 0 };
+    while ok {
+        let pid = entry.th32_process_id;
+        if pid != 0 && pid != 4 && pid != self_pid {
+            let nul = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            if nul > 0 {
+                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+                if !exe_name.is_empty() && validate_kill_target(&exe_name).is_ok() {
+                    let exe_fold = fold_lower(&exe_name);
+                    map.entry(exe_fold.clone())
+                        .and_modify(|e| e.count = e.count.saturating_add(1))
+                        .or_insert(RunningProcessEntry {
+                            exe_name,
+                            exe_fold,
+                            count: 1,
+                            sample_pid: pid,
+                        });
+                }
+            }
+        }
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        ok = unsafe { Process32NextW(snap, &mut entry) != 0 };
+    }
+
+    let mut out: Vec<RunningProcessEntry> = map.into_values().collect();
+    out.sort_unstable_by(|a, b| a.exe_fold.cmp(&b.exe_fold));
+    out
+}
+
+#[cfg(not(windows))]
+pub fn collect_running_processes() -> Vec<RunningProcessEntry> {
+    Vec::new()
+}
+
+fn match_kill_processes(
+    filter_raw: &str,
+    running_procs: &[RunningProcessEntry],
+    max_out: usize,
+) -> Vec<SearchResult> {
+    if !running_procs.is_empty() {
+        let mut results: Vec<(i32, Vec<u16>, &RunningProcessEntry)> = Vec::new();
+        if filter_raw.is_empty() {
+            for (i, proc_entry) in running_procs.iter().take(max_out).enumerate() {
+                results.push((10_400 - (i as i32) * 10, Vec::new(), proc_entry));
+            }
+        } else {
+            let q_fold = fold_lower(filter_raw);
+            let q_chars: Vec<char> = q_fold.chars().collect();
+            let q_swapped: Option<Vec<char>> =
+                swap_ru_en_layout(&q_fold).map(|s| s.chars().collect());
+            let mut name_buf: Vec<char> = Vec::with_capacity(64);
+            let mut pos_buf: Vec<u16> = Vec::with_capacity(32);
+
+            for proc_entry in running_procs {
+                name_buf.clear();
+                name_buf.extend(proc_entry.exe_fold.chars());
+                pos_buf.clear();
+                let mut best: Option<(i32, Vec<u16>)> = None;
+                if let Some(sc) = fuzzy_score(&q_chars, &name_buf, &proc_entry.exe_name, &mut pos_buf)
+                {
+                    best = Some((sc, pos_buf.clone()));
+                }
+                if let Some(ref sw) = q_swapped {
+                    pos_buf.clear();
+                    if let Some(sc) = fuzzy_score(sw, &name_buf, &proc_entry.exe_name, &mut pos_buf)
+                    {
+                        let adj = sc - 15;
+                        if best.as_ref().map(|(cur, _)| adj > *cur).unwrap_or(true) {
+                            best = Some((adj, pos_buf.clone()));
+                        }
+                    }
+                }
+                if let Some((sc, pos)) = best {
+                    results.push((10_000 + sc, pos, proc_entry));
+                }
+            }
+            results.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.exe_fold.cmp(&b.2.exe_fold)));
+        }
+
+        if !results.is_empty() {
+            return results
+                .into_iter()
+                .take(max_out)
+                .map(|(sc, pos, p)| {
+                    let count_str = if p.count > 1 {
+                        format!("{} процессов · PID {}", p.count, p.sample_pid)
+                    } else {
+                        format!("PID {}", p.sample_pid)
+                    };
+                    SearchResult {
+                        path_key: format!("cmd::kill::{}", p.exe_fold),
+                        path_orig: format!("kill::{}", p.exe_name),
+                        name_orig: format!("Завершить {}", p.exe_name),
+                        subtitle: format!("> kill {}  ·  {}  ·  taskkill /f", p.exe_name, count_str),
+                        kind: ItemKind::Command,
+                        section: ResultSection::None,
+                        match_positions: pos,
+                        score: sc,
+                        color_swatch: None,
+                        window_hwnd: 0,
+                    }
+                })
+                .collect();
+        }
+    }
+
+    // Fallback: manual process name validation when no live match exists (or non-Windows tests).
+    if !filter_raw.is_empty() {
+        if let Ok(exe_name) = validate_kill_target(filter_raw) {
+            return vec![SearchResult {
+                path_key: format!("cmd::kill::{}", exe_name.to_ascii_lowercase()),
+                path_orig: format!("kill::{}", exe_name),
+                name_orig: format!("Завершить {}", exe_name),
+                subtitle: format!(
+                    "> kill {}  ·  Принудительно завершить процесс (taskkill /f)",
+                    exe_name
+                ),
+                kind: ItemKind::Command,
+                section: ResultSection::None,
+                match_positions: Vec::new(),
+                score: 10_500,
+                color_swatch: None,
+                window_hwnd: 0,
+            }];
+        }
+    }
+
+    Vec::new()
+}
+
 /// Matches `>` prefixed system commands (with fuzzy + RU/EN layout fallback).
 /// Returns `Some(results)` whenever `raw_query` starts with `>`, or `None` otherwise.
 pub fn match_system_commands(raw_query: &str, max_results: usize) -> Option<Vec<SearchResult>> {
-    let trimmed = raw_query.trim();
-    let rest = trimmed.strip_prefix('>')?.trim();
+    match_system_commands_with_procs(raw_query, &[], max_results)
+}
+
+/// Same as `match_system_commands`, additionally providing live running processes for `> kill `.
+pub fn match_system_commands_with_procs(
+    raw_query: &str,
+    running_procs: &[RunningProcessEntry],
+    max_results: usize,
+) -> Option<Vec<SearchResult>> {
+    let after_gt = raw_query.trim_start().strip_prefix('>')?.trim_start();
+    let rest = after_gt.trim();
     let max_out = max_results.clamp(1, 12);
 
     if rest.is_empty() {
@@ -406,22 +830,8 @@ pub fn match_system_commands(raw_query: &str, max_results: usize) -> Option<Vec<
         );
     }
 
-    if let Some(target_raw) = parse_kill_command_arg(rest) {
-        if let Ok(exe_name) = validate_kill_target(target_raw) {
-            return Some(vec![SearchResult {
-                path_key: format!("cmd::kill::{}", exe_name.to_ascii_lowercase()),
-                path_orig: format!("kill::{}", exe_name),
-                name_orig: format!("Завершить {}", exe_name),
-                subtitle: format!("> kill {}  ·  Принудительно завершить процесс (taskkill /f)", exe_name),
-                kind: ItemKind::Command,
-                section: ResultSection::None,
-                match_positions: Vec::new(),
-                score: 10_500,
-                color_swatch: None,
-                window_hwnd: 0,
-            }]);
-        }
-        return Some(Vec::new());
+    if let Some(target_raw) = parse_kill_command_arg(after_gt) {
+        return Some(match_kill_processes(target_raw, running_procs, max_out));
     }
 
     let q_fold = fold_lower(rest);
@@ -671,6 +1081,66 @@ fn is_known_web_tld(tld: &str) -> bool {
 // ============================================================================
 
 #[cfg(windows)]
+fn confirm_power_dialog(title: &str, body: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_TOPMOST, MB_YESNO,
+    };
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let body_w: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST,
+        )
+    };
+    res == IDYES
+}
+
+#[cfg(windows)]
+fn spawn_easilith_tool(arg: &'static str, delay_ms: u64) -> Result<(), &'static str> {
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().map_err(|_| "Не удалось найти easilith.exe")?;
+    let log = crate::diag_log::is_file_logging_enabled();
+    if delay_ms == 0 {
+        let mut cmd = Command::new(exe);
+        cmd.arg(arg);
+        if log {
+            cmd.arg("--log");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map(|child| {
+                crate::ipc::allow_foreground_for_pid(child.id());
+            })
+            .map_err(|_| "Не удалось запустить инструмент Easilith")
+    } else {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let mut cmd = Command::new(exe);
+            cmd.arg(arg);
+            if log {
+                cmd.arg("--log");
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(child) = cmd.spawn() {
+                crate::ipc::allow_foreground_for_pid(child.id());
+            }
+        });
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
 pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -694,6 +1164,9 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const VK_VOLUME_MUTE: u8 = 0xAD;
+    const VK_MEDIA_NEXT_TRACK: u8 = 0xB0;
+    const VK_MEDIA_PREV_TRACK: u8 = 0xB1;
+    const VK_MEDIA_PLAY_PAUSE: u8 = 0xB3;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
 
     match cmd_id {
@@ -714,6 +1187,55 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
             });
             Ok(())
         }
+        "hibernate" => {
+            std::thread::spawn(|| {
+                if confirm_power_dialog(
+                    "Easilith — Гибернация",
+                    "Перевести компьютер в режим гибернации?",
+                ) {
+                    unsafe {
+                        let _ = SetSuspendState(1, 0, 0);
+                    }
+                }
+            });
+            Ok(())
+        }
+        "reboot" => {
+            let shutdown_path = crate::config::system32_directory().join("shutdown.exe");
+            std::thread::spawn(move || {
+                if confirm_power_dialog(
+                    "Easilith — Перезагрузка",
+                    "Перезагрузить компьютер сейчас? Несохранённые данные могут быть потеряны.",
+                ) {
+                    let _ = Command::new(&shutdown_path)
+                        .args(["/r", "/t", "0"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+            Ok(())
+        }
+        "shutdown" => {
+            let shutdown_path = crate::config::system32_directory().join("shutdown.exe");
+            std::thread::spawn(move || {
+                if confirm_power_dialog(
+                    "Easilith — Выключение",
+                    "Выключить компьютер сейчас? Несохранённые данные могут быть потеряны.",
+                ) {
+                    let _ = Command::new(&shutdown_path)
+                        .args(["/s", "/t", "0"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+            Ok(())
+        }
         "settings" => {
             unsafe {
                 if let Ok(existing) = FindWindowW(w!("EasilithSettingsWindow"), PCWSTR::null()) {
@@ -726,44 +1248,18 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
                     }
                 }
             }
-            let exe = std::env::current_exe().map_err(|_| "Не удалось найти easilith.exe")?;
-            let mut cmd = Command::new(exe);
-            cmd.arg("--settings");
-            if crate::diag_log::is_file_logging_enabled() {
-                cmd.arg("--log");
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            cmd.spawn()
-                .map(|child| {
-                    crate::ipc::allow_foreground_for_pid(child.id());
-                })
-                .map_err(|_| "Не удалось открыть настройки")
+            spawn_easilith_tool("--settings", 0)
         }
-        "shot" | "shot_screen" => {
-            let arg = if cmd_id == "shot_screen" {
-                "--shot-screen"
-            } else {
-                "--shot-region"
-            };
-            let exe = std::env::current_exe().map_err(|_| "Не удалось найти easilith.exe")?;
-            let log = crate::diag_log::is_file_logging_enabled();
-            // Short delay ensures DWM hides the launcher overlay before DXGI/WGC captures the desktop.
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                let mut cmd = Command::new(exe);
-                cmd.arg(arg);
-                if log {
-                    cmd.arg("--log");
-                }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let _ = cmd.spawn();
-            });
+        "history" => {
+            crate::screenshots::open_or_spawn_history();
             Ok(())
         }
+        "shot" => spawn_easilith_tool("--shot-region", 120),
+        "shot_screen" => spawn_easilith_tool("--shot-screen", 120),
+        "shot_window" => spawn_easilith_tool("--shot-window", 120),
+        "shot_ocr" => spawn_easilith_tool("--shot-ocr", 120),
+        "color_picker" => spawn_easilith_tool("--color-picker", 120),
+        "kill_pick" => spawn_easilith_tool("--kill-pick", 120),
         "restart_explorer" => {
             let taskkill_path = crate::config::system32_directory().join("taskkill.exe");
             let explorer_path = crate::config::windows_directory().join("explorer.exe");
@@ -798,6 +1294,27 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
             unsafe {
                 keybd_event(VK_VOLUME_MUTE, 0, 0, 0);
                 keybd_event(VK_VOLUME_MUTE, 0, KEYEVENTF_KEYUP, 0);
+            }
+            Ok(())
+        }
+        "media_play" => {
+            unsafe {
+                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, 0);
+                keybd_event(VK_MEDIA_PLAY_PAUSE, 0, KEYEVENTF_KEYUP, 0);
+            }
+            Ok(())
+        }
+        "media_next" => {
+            unsafe {
+                keybd_event(VK_MEDIA_NEXT_TRACK, 0, 0, 0);
+                keybd_event(VK_MEDIA_NEXT_TRACK, 0, KEYEVENTF_KEYUP, 0);
+            }
+            Ok(())
+        }
+        "media_prev" => {
+            unsafe {
+                keybd_event(VK_MEDIA_PREV_TRACK, 0, 0, 0);
+                keybd_event(VK_MEDIA_PREV_TRACK, 0, KEYEVENTF_KEYUP, 0);
             }
             Ok(())
         }
@@ -860,23 +1377,6 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
             } else {
                 Err("Не удалось скопировать IP в буфер обмена")
             }
-        }
-        "color_picker" => {
-            let exe = std::env::current_exe().map_err(|_| "Не удалось найти easilith.exe")?;
-            let log = crate::diag_log::is_file_logging_enabled();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                let mut cmd = Command::new(exe);
-                cmd.arg("--color-picker");
-                if log {
-                    cmd.arg("--log");
-                }
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let _ = cmd.spawn();
-            });
-            Ok(())
         }
         other if other.starts_with("kill::") => {
             let target_raw = &other["kill::".len()..];
@@ -1024,7 +1524,7 @@ mod tests {
     #[test]
     fn matches_system_commands_and_ru_en_layout() {
         let all = match_system_commands(">", 10).unwrap();
-        assert_eq!(all.len(), SYSTEM_COMMANDS.len());
+        assert_eq!(all.len(), 10.min(SYSTEM_COMMANDS.len()));
 
         let lock = match_system_commands("> lock", 10).unwrap();
         assert_eq!(lock[0].path_orig, "lock");
@@ -1035,6 +1535,15 @@ mod tests {
 
         let bin = match_system_commands("> корзина", 10).unwrap();
         assert_eq!(bin[0].path_orig, "empty_bin");
+
+        let ocr = match_system_commands("> ocr", 10).unwrap();
+        assert_eq!(ocr[0].path_orig, "shot_ocr");
+
+        let play = match_system_commands("> play", 10).unwrap();
+        assert_eq!(play[0].path_orig, "media_play");
+
+        let reboot = match_system_commands("> reboot", 10).unwrap();
+        assert_eq!(reboot[0].path_orig, "reboot");
 
         assert!(match_system_commands("lock", 10).is_none());
     }
@@ -1088,6 +1597,27 @@ mod tests {
         let blocked = match_system_commands("> kill lsass", 10).unwrap();
         assert!(blocked.is_empty());
 
+        let procs = vec![
+            RunningProcessEntry {
+                exe_name: "chrome.exe".into(),
+                exe_fold: "chrome.exe".into(),
+                count: 5,
+                sample_pid: 1234,
+            },
+            RunningProcessEntry {
+                exe_name: "notepad.exe".into(),
+                exe_fold: "notepad.exe".into(),
+                count: 1,
+                sample_pid: 4321,
+            },
+        ];
+        assert!(is_kill_command_query("> kill "));
+        assert!(is_kill_command_query("> kill chr"));
+        let live_all = match_system_commands_with_procs("> kill ", &procs, 10).unwrap();
+        assert_eq!(live_all.len(), 2);
+        let live_filtered = match_system_commands_with_procs("> kill chr", &procs, 10).unwrap();
+        assert_eq!(live_filtered[0].path_orig, "kill::chrome.exe");
+
         let mute = match_system_commands("> mute", 10).unwrap();
         assert_eq!(mute[0].path_orig, "mute");
 
@@ -1096,11 +1626,11 @@ mod tests {
     }
 
     #[test]
-    fn matches_custom_aliases_and_snippets() {
+    fn matches_custom_aliases_parametric_urls_and_web_fallback() {
         let aliases = vec![
             LauncherAlias {
                 name: "gh".into(),
-                value: "https://github.com".into(),
+                value: "https://github.com/search?q={query}".into(),
                 kind: LauncherAliasKind::Auto,
                 description: "GitHub".into(),
             },
@@ -1124,10 +1654,14 @@ mod tests {
             },
         ];
 
-        let r_gh = match_launcher_aliases("gh", &aliases, 5);
-        assert_eq!(r_gh.len(), 1);
-        assert_eq!(r_gh[0].kind, ItemKind::Url);
-        assert_eq!(r_gh[0].path_orig, "https://github.com");
+        let r_gh_q = match_launcher_aliases("gh rust win32", &aliases, 5);
+        assert_eq!(r_gh_q.len(), 1);
+        assert_eq!(r_gh_q[0].kind, ItemKind::Url);
+        assert_eq!(r_gh_q[0].path_orig, "https://github.com/search?q=rust%20win32");
+
+        let r_gh_bare = match_launcher_aliases("gh", &aliases, 5);
+        assert_eq!(r_gh_bare.len(), 1);
+        assert_eq!(r_gh_bare[0].path_orig, "https://github.com");
 
         let r_sig = match_launcher_aliases("sig", &aliases, 5);
         assert_eq!(r_sig[0].kind, ItemKind::Snippet);
@@ -1139,6 +1673,13 @@ mod tests {
         let r_cmd = match_launcher_aliases("bye", &aliases, 5);
         assert_eq!(r_cmd[0].kind, ItemKind::Command);
         assert_eq!(r_cmd[0].path_orig, "lock");
+
+        let fb = build_web_search_fallback("rust lifetimes").unwrap();
+        assert_eq!(fb.kind, ItemKind::Url);
+        assert!(fb.path_orig.contains("rust%20lifetimes"));
+        assert!(build_web_search_fallback("> lock").is_none());
+        assert!(build_web_search_fallback("bm:github").is_none());
+        assert!(build_web_search_fallback(r"C:\Windows").is_none());
 
         assert!(is_critical_process_name(r"C:\Windows\System32\csrss.exe"));
         assert!(!is_critical_process_name(r"C:\Tools\notepad.exe"));

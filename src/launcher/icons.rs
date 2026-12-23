@@ -73,7 +73,9 @@ fn extract_icon_rgba(path_orig: &str, kind: ItemKind, target_px: i32) -> Option<
         | ItemKind::Url
         | ItemKind::HelpPrefix
         | ItemKind::Snippet
-        | ItemKind::Clipboard => None,
+        | ItemKind::Clipboard
+        | ItemKind::Bookmark
+        | ItemKind::Action => None,
     }
 }
 

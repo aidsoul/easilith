@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_CRAWL_DEPTH: usize = 12;
 const MAX_RECENT_FILES: usize = 32;
@@ -556,14 +556,39 @@ pub fn is_drive_root(path: &Path) -> bool {
     }
 }
 
+fn contains_ascii_ci(set: &HashSet<&'static str>, s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || !s.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).is_ok_and(|lower| set.contains(lower))
+}
+
+fn ignored_dir_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| IGNORED_DIR_NAMES.iter().copied().collect())
+}
+
+fn ignored_file_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| IGNORED_FILE_NAMES.iter().copied().collect())
+}
+
+fn ignored_ext_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| IGNORED_EXTENSIONS.iter().copied().collect())
+}
+
 /// Checks if a directory name belongs to the balanced built-in ignore list or is a hidden dot-dir.
 pub fn is_ignored_dir_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with('.') {
         return true;
     }
-    IGNORED_DIR_NAMES
-        .iter()
-        .any(|&ig| ig.eq_ignore_ascii_case(name))
+    contains_ascii_ci(ignored_dir_set(), name)
 }
 
 pub fn is_ignored_file_name(name: &str) -> bool {
@@ -577,16 +602,13 @@ pub fn is_ignored_file_name(name: &str) -> bool {
     }) {
         return true;
     }
-    if IGNORED_FILE_NAMES
-        .iter()
-        .any(|&ig| ig.eq_ignore_ascii_case(name))
-    {
+    if contains_ascii_ci(ignored_file_set(), name) {
         return true;
     }
     if Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| IGNORED_EXTENSIONS.iter().any(|&ig| ig.eq_ignore_ascii_case(ext)))
+        .is_some_and(|ext| contains_ascii_ci(ignored_ext_set(), ext))
     {
         return true;
     }
