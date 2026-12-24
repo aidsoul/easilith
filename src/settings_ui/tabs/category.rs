@@ -3,14 +3,14 @@ use crate::settings_ui::layout::{
     MODULE_CHEVRON_CX, MODULE_DOT_CX, MODULE_TEXT_LEFT, MODULE_TOGGLE_RIGHT,
 };
 use crate::settings_ui::state::{
-    list_modules_for_category, ActivePage, ModuleCategory, ModuleListBuf, SettingsDialogState,
-    SharedSettingsCore, ShellHitTarget,
+    list_modules_for_category, ActivePage, ModuleCategory, ModuleDotState, ModuleListBuf,
+    SettingsDialogState, SharedSettingsCore, ShellHitTarget,
 };
 use crate::ui_common::{
     draw_chevron_right, draw_text_line, draw_toggle_row_shapes_with_track, Canvas, COL_ACCENT,
-    COL_ACCENT_HOVER, COL_BTN_BORDER, COL_CARD, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DIVIDER,
-    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    COL_ACCENT_HOVER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER,
+    COL_CARD_ROW_HOVER, COL_DIVIDER, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -49,14 +49,17 @@ pub(in crate::settings_ui) fn draw_category_header_shapes(
                 Some((COL_CARD_BORDER, border_w)),
             );
 
+            let filter_active_bg = COL_BTN_HOVER;
+            let filter_active_border = COL_BTN_BORDER_HOVER;
+
             let all_selected = !p.only_active;
             let all_hovered = state.hovered == Some(ShellHitTarget::FilterAll);
             if all_selected {
                 canvas.draw_rounded_box(
                     sh.btn_filter_all,
                     sf(4.0),
-                    COL_SEGMENT_ACTIVE,
-                    Some((COL_BTN_BORDER, border_w)),
+                    filter_active_bg,
+                    Some((filter_active_border, border_w)),
                 );
             } else if all_hovered {
                 canvas.draw_rounded_box(sh.btn_filter_all, sf(4.0), COL_CARD_ROW_HOVER, None);
@@ -68,8 +71,8 @@ pub(in crate::settings_ui) fn draw_category_header_shapes(
                 canvas.draw_rounded_box(
                     sh.btn_filter_active,
                     sf(4.0),
-                    COL_SEGMENT_ACTIVE,
-                    Some((COL_BTN_BORDER, border_w)),
+                    filter_active_bg,
+                    Some((filter_active_border, border_w)),
                 );
             } else if act_hovered {
                 canvas.draw_rounded_box(sh.btn_filter_active, sf(4.0), COL_CARD_ROW_HOVER, None);
@@ -131,11 +134,12 @@ pub(in crate::settings_ui) unsafe fn draw_category_header_text(
             );
 
             if p.category == ModuleCategory::All {
-                let all_col = if !p.only_active || state.hovered == Some(ShellHitTarget::FilterAll)
-                {
+                let all_col = if !p.only_active {
                     COL_TEXT_PRIMARY
+                } else if state.hovered == Some(ShellHitTarget::FilterAll) {
+                    COL_TEXT_SECONDARY
                 } else {
-                    COL_TEXT_MUTED
+                    COL_TEXT_DIM
                 };
                 draw_text_line(
                     mem_dc,
@@ -146,11 +150,12 @@ pub(in crate::settings_ui) unsafe fn draw_category_header_text(
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
 
-                let act_col = if p.only_active || state.hovered == Some(ShellHitTarget::FilterActive)
-                {
+                let act_col = if p.only_active {
                     COL_TEXT_PRIMARY
+                } else if state.hovered == Some(ShellHitTarget::FilterActive) {
+                    COL_TEXT_SECONDARY
                 } else {
-                    COL_TEXT_MUTED
+                    COL_TEXT_DIM
                 };
                 draw_text_line(
                     mem_dc,
@@ -243,12 +248,12 @@ pub(in crate::settings_ui) fn draw_category_content_shapes(
 
     for (idx, &module) in list.as_slice().iter().enumerate() {
         let row = sh.category_row_rect(idx, scroll_y);
-        if row.bottom < sh.viewport_rect.top || row.top > sh.viewport_rect.bottom {
+        if row.bottom < sh.viewport_rect.top || row.top > sh.category_viewport_bottom {
             continue;
         }
         let row_hovered = state.hovered == Some(ShellHitTarget::OpenModuleSettings(module));
         let toggle_hovered = state.hovered == Some(ShellHitTarget::ToggleModule(module));
-        let dot_col = core.module_row_dot_color(module);
+        let dot_state = core.module_row_dot_state(module);
 
         if idx > 0 {
             canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), row.top, COL_DIVIDER);
@@ -268,13 +273,20 @@ pub(in crate::settings_ui) fn draw_category_content_shapes(
             s(MODULE_TOGGLE_RIGHT),
         );
 
-        // Status dot vertically centered on line 1 (title: row.top + 6 .. row.top + 26 -> center row.top + 16)
-        canvas.draw_circle(
-            s(MODULE_DOT_CX) as f32,
-            (row.top + s(16)) as f32,
-            sf(3.2),
-            dot_col,
-        );
+        // Status indicator vertically centered on line 1 (title center row.top + 16)
+        let dot_cx = s(MODULE_DOT_CX) as f32;
+        let dot_cy = (row.top + s(16)) as f32;
+        match dot_state {
+            ModuleDotState::ActiveInMemory(col) => {
+                canvas.draw_circle(dot_cx, dot_cy, sf(3.2), col);
+            }
+            ModuleDotState::OnDemand(col) => {
+                canvas.draw_circle_ring(dot_cx, dot_cy, sf(3.0), sf(1.3).max(1.0), col);
+            }
+            ModuleDotState::Disabled => {
+                canvas.draw_circle(dot_cx, dot_cy, sf(3.0), COL_TEXT_DIM);
+            }
+        }
 
         // Right chevron at MODULE_CHEVRON_CX (776)
         let chevron_col = if row_hovered || toggle_hovered {
@@ -345,7 +357,7 @@ pub(in crate::settings_ui) unsafe fn draw_category_content_text(
     let text_right = s(MODULE_TOGGLE_RIGHT - 50); // 12px buffer before 38px toggle track
     for (idx, &module) in list.as_slice().iter().enumerate() {
         let row = sh.category_row_rect(idx, scroll_y);
-        if row.bottom < sh.viewport_rect.top || row.top > sh.viewport_rect.bottom {
+        if row.bottom < sh.viewport_rect.top || row.top > sh.category_viewport_bottom {
             continue;
         }
         let enabled = core.module_enabled(module);

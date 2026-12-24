@@ -8,10 +8,11 @@ use crate::settings_ui::state::{
 };
 use crate::shortcuts::{ShortcutLocation, ShortcutStatus, ShortcutTarget};
 use crate::ui_common::{
-    draw_action_button_shape, draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes,
+    draw_action_button_shape, draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes,
     measure_text_width, Canvas, COL_ACCENT, COL_ACCENT_HOVER, COL_CARD, COL_CARD_BORDER,
-    COL_CARD_ROW_HOVER, COL_DIVIDER, COL_ERROR_TEXT, COL_SEGMENT_WELL, COL_SUCCESS_TEXT,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_CARD_ROW_HOVER, COL_DANGER_HOVER_ALPHA, COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT,
+    COL_SEGMENT_WELL, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY,
 };
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
@@ -194,13 +195,11 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
     );
     match core.update_status.phase {
         UpdatePhase::Available => {
-            draw_bind_button_shape(
+            draw_subtle_button_shape(
                 canvas,
                 sr(lay.btn_skip_update),
                 sf(4.0),
                 border_w,
-                true,
-                false,
                 state.hovered == Some(ShellHitTarget::SkipUpdate),
                 state.pressed == Some(ShellHitTarget::SkipUpdate),
             );
@@ -215,27 +214,21 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
             );
         }
         UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
-            draw_bind_button_shape(
+            draw_subtle_button_shape(
                 canvas,
                 sr(lay.btn_check_updates),
                 sf(4.0),
                 border_w,
-                true,
-                false,
                 state.hovered == Some(ShellHitTarget::CheckUpdates),
                 state.pressed == Some(ShellHitTarget::CheckUpdates),
             );
         }
         UpdatePhase::Checking => {
-            draw_bind_button_shape(
-                canvas,
+            canvas.draw_rounded_box(
                 sr(lay.btn_check_updates),
                 sf(4.0),
-                border_w,
-                false,
-                false,
-                false,
-                false,
+                COL_SEGMENT_WELL,
+                Some((COL_DIVIDER, border_w)),
             );
         }
         UpdatePhase::Downloading | UpdatePhase::Verifying | UpdatePhase::ReadyToApply => {
@@ -311,16 +304,7 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
         if hovered || pressed {
             canvas.draw_rounded_box(row, sf(4.0), COL_CARD_ROW_HOVER, None);
         }
-        draw_bind_button_shape(
-            canvas,
-            btn,
-            sf(4.0),
-            border_w,
-            true,
-            false,
-            hovered,
-            pressed,
-        );
+        draw_subtle_button_shape(canvas, btn, sf(4.0), border_w, hovered, pressed);
     }
 
     // Card 3: Process Resources (always open)
@@ -349,23 +333,19 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
     if exp_hovered || exp_pressed || imp_hovered || imp_pressed {
         canvas.draw_rounded_box(sr(lay.row_backup), sf(4.0), COL_CARD_ROW_HOVER, None);
     }
-    draw_bind_button_shape(
+    draw_subtle_button_shape(
         canvas,
         sr(lay.btn_export_config),
         sf(4.0),
         border_w,
-        true,
-        false,
         exp_hovered,
         exp_pressed,
     );
-    draw_bind_button_shape(
+    draw_subtle_button_shape(
         canvas,
         sr(lay.btn_import_config),
         sf(4.0),
         border_w,
-        true,
-        false,
         imp_hovered,
         imp_pressed,
     );
@@ -382,16 +362,27 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
     if reset_hovered || reset_pressed {
         canvas.draw_rounded_box(row_reset, sf(4.0), COL_CARD_ROW_HOVER, None);
     }
-    draw_bind_button_shape(
+    let btn_reset_r = sr(lay.btn_reset_all);
+    draw_subtle_button_shape(
         canvas,
-        sr(lay.btn_reset_all),
+        btn_reset_r,
         sf(4.0),
         border_w,
-        true,
-        false,
         reset_hovered,
         reset_pressed,
     );
+    if reset_hovered || reset_pressed {
+        canvas.draw_rounded_box_alpha(
+            btn_reset_r,
+            sf(4.0),
+            COL_DANGER_TINT,
+            if reset_pressed {
+                COL_DANGER_HOVER_ALPHA + 0.08
+            } else {
+                COL_DANGER_HOVER_ALPHA
+            },
+        );
+    }
 
     // Card 5: Hotkey audit
     canvas.draw_rounded_box(
@@ -414,16 +405,22 @@ pub(in crate::settings_ui) fn draw_system_content_shapes(
         (lay.btn_diag_copy, ShellHitTarget::CopyDiagLogs),
         (lay.btn_diag_clear, ShellHitTarget::ClearDiagLogs),
     ] {
-        draw_bind_button_shape(
-            canvas,
-            sr(btn),
-            sf(4.0),
-            border_w,
-            true,
-            false,
-            state.hovered == Some(target),
-            state.pressed == Some(target),
-        );
+        let btn_r = sr(btn);
+        let hovered = state.hovered == Some(target);
+        let pressed = state.pressed == Some(target);
+        draw_subtle_button_shape(canvas, btn_r, sf(4.0), border_w, hovered, pressed);
+        if target == ShellHitTarget::ClearDiagLogs && (hovered || pressed) {
+            canvas.draw_rounded_box_alpha(
+                btn_r,
+                sf(4.0),
+                COL_DANGER_TINT,
+                if pressed {
+                    COL_DANGER_HOVER_ALPHA + 0.08
+                } else {
+                    COL_DANGER_HOVER_ALPHA
+                },
+            );
+        }
     }
     canvas.draw_hline(
         s(CARD_INNER_LEFT),
@@ -455,22 +452,52 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
     let sr = |r: RECT| shift_rect_y(r, dy);
 
     let card_auto = sr(lay.card_autostart);
-    let sec_rect = |card: RECT, left_px: i32, right_px: i32| RECT {
-        left: s(left_px),
-        top: card.top - s(20),
-        right: s(right_px),
-        bottom: card.top - s(4),
+    let draw_sec_header = |card: RECT, title: &str, right: Option<(&str, COLORREF)>| {
+        let left_edge = s(CONTENT_LEFT);
+        let right_edge = s(CONTENT_RIGHT - 4);
+        let y_top = card.top - s(20);
+        let y_bot = card.top - s(4);
+        unsafe {
+            let title_right = if let Some((badge, col)) = right {
+                let bw = (measure_text_width(mem_dc, state.fonts.small, badge) + s(6))
+                    .min(s(320))
+                    .max(s(40));
+                let badge_left = (right_edge - bw).max(left_edge + s(120));
+                draw_text_line(
+                    mem_dc,
+                    state.fonts.small,
+                    col,
+                    RECT {
+                        left: badge_left,
+                        top: y_top,
+                        right: right_edge,
+                        bottom: y_bot,
+                    },
+                    badge,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                badge_left - s(12)
+            } else {
+                right_edge
+            };
+            draw_text_line(
+                mem_dc,
+                state.fonts.section,
+                COL_TEXT_SECONDARY,
+                RECT {
+                    left: left_edge,
+                    top: y_top,
+                    right: title_right,
+                    bottom: y_bot,
+                },
+                title,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
     };
 
     // Section 1: Autostart
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_auto, CONTENT_LEFT, CONTENT_RIGHT),
-        "Запуск",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_sec_header(card_auto, "Запуск", None);
     let row_auto = sr(lay.row_autostart);
     draw_text_line(
         mem_dc,
@@ -493,14 +520,6 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
     // Section 2: Updates
     let card_upd = sr(lay.card_updates);
     let upd = &core.update_status;
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_upd, CONTENT_LEFT, 520),
-        "Обновления",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let (upd_badge, upd_badge_col): (String, COLORREF) = match upd.phase {
         UpdatePhase::Idle => (format!("v{}", env!("CARGO_PKG_VERSION")), COL_TEXT_MUTED),
         UpdatePhase::Checking => ("Проверка…".into(), COL_ACCENT),
@@ -511,14 +530,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         UpdatePhase::ReadyToApply => ("Установка…".into(), COL_SUCCESS_TEXT),
         UpdatePhase::Error => ("Ошибка обновления".into(), COL_ERROR_TEXT),
     };
-    draw_text_line(
-        mem_dc,
-        state.fonts.small,
-        upd_badge_col,
-        sec_rect(card_upd, 520, CONTENT_RIGHT),
-        &upd_badge,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_sec_header(card_upd, "Обновления", Some((&upd_badge, upd_badge_col)));
 
     let row_auto_upd = sr(lay.row_auto_updates);
     draw_text_line(
@@ -557,7 +569,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
             btn_chk.left - s(12),
         ),
         UpdatePhase::Checking => (
-            "Поиск нового релиза на GitHub...".into(),
+            "Поиск нового релиза на GitHub…".into(),
             COL_TEXT_PRIMARY,
             "Учитываются только стабильные релизы aidsoul/easilith".into(),
             COL_TEXT_MUTED,
@@ -611,7 +623,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
                 SharedSettingsCore::format_size_bytes(upd.downloaded_bytes, false)
             };
             (
-                format!("Загрузка обновления v{}...", upd.available_version),
+                format!("Загрузка обновления v{}…", upd.available_version),
                 COL_TEXT_PRIMARY,
                 progress_sub,
                 COL_TEXT_SECONDARY,
@@ -619,7 +631,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
             )
         }
         UpdatePhase::Verifying => (
-            format!("Проверка файла v{}...", upd.available_version),
+            format!("Проверка файла v{}…", upd.available_version),
             COL_TEXT_PRIMARY,
             "Проверка контрольной суммы SHA-256 и заголовка PE64".into(),
             COL_TEXT_SECONDARY,
@@ -628,7 +640,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         UpdatePhase::ReadyToApply => (
             format!("Обновление v{} готово", upd.available_version),
             COL_SUCCESS_TEXT,
-            "Перезапуск Easilith и замена исполняемого файла...".into(),
+            "Перезапуск Easilith и замена исполняемого файла…".into(),
             COL_TEXT_SECONDARY,
             s(CARD_INNER_RIGHT),
         ),
@@ -752,14 +764,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
 
     // Section 3: Shortcuts
     let card_sc = sr(lay.card_shortcuts);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_sc, CONTENT_LEFT, CONTENT_RIGHT),
-        "Ярлыки Windows",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_sec_header(card_sc, "Ярлыки Windows", None);
     let row_auto_sc = sr(lay.row_auto_shortcuts);
     draw_text_line(
         mem_dc,
@@ -858,30 +863,22 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
 
     // Section 4: Process Resources (always open, live-updated while System page is open)
     let card_res = sr(lay.card_resources);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_res, CONTENT_LEFT, 480),
-        "Ресурсы процесса",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let daemon_badge = if core.runtime_synced {
         "Фоновый процесс активен"
     } else {
         "Фоновый процесс не запущен"
     };
-    draw_text_line(
-        mem_dc,
-        state.fonts.small,
-        if core.runtime_synced {
-            COL_SUCCESS_TEXT
-        } else {
-            COL_TEXT_MUTED
-        },
-        sec_rect(card_res, 480, CONTENT_RIGHT),
-        daemon_badge,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    draw_sec_header(
+        card_res,
+        "Ресурсы процесса",
+        Some((
+            daemon_badge,
+            if core.runtime_synced {
+                COL_SUCCESS_TEXT
+            } else {
+                COL_TEXT_MUTED
+            },
+        )),
     );
 
     let m = &core.runtime_modules;
@@ -971,14 +968,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
 
     // Section 5: Configuration (export / import / reset)
     let card_cfg = sr(lay.card_reset);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_cfg, CONTENT_LEFT, CONTENT_RIGHT),
-        "Конфигурация",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_sec_header(card_cfg, "Конфигурация", None);
     let row_backup = sr(lay.row_backup);
     let btn_exp = sr(lay.btn_export_config);
     let btn_imp = sr(lay.btn_import_config);
@@ -1025,7 +1015,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
             COL_TEXT_SECONDARY
         },
         btn_exp,
-        "Экспорт...",
+        "Экспорт…",
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     draw_text_line(
@@ -1037,7 +1027,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
             COL_TEXT_SECONDARY
         },
         btn_imp,
-        "Импорт...",
+        "Импорт…",
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
@@ -1079,7 +1069,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         mem_dc,
         state.fonts.small,
         if reset_active {
-            COL_TEXT_PRIMARY
+            COL_ERROR_TEXT
         } else {
             COL_TEXT_SECONDARY
         },
@@ -1091,30 +1081,22 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
     // Section 6: Hotkey audit
     let hotkey_issues = core.merged_hotkey_issues();
     let card_hk = sr(lay.card_hotkeys_audit);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_hk, CONTENT_LEFT, 560),
-        "Проверка горячих клавиш",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let hk_badge = if hotkey_issues.is_empty() {
         "Ошибок нет".to_string()
     } else {
         format!("Замечаний: {}", hotkey_issues.len())
     };
-    draw_text_line(
-        mem_dc,
-        state.fonts.small,
-        if hotkey_issues.is_empty() {
-            COL_SUCCESS_TEXT
-        } else {
-            COL_ERROR_TEXT
-        },
-        sec_rect(card_hk, 560, CONTENT_RIGHT),
-        &hk_badge,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    draw_sec_header(
+        card_hk,
+        "Проверка горячих клавиш",
+        Some((
+            &hk_badge,
+            if hotkey_issues.is_empty() {
+                COL_SUCCESS_TEXT
+            } else {
+                COL_ERROR_TEXT
+            },
+        )),
     );
     if hotkey_issues.is_empty() {
         draw_text_line(
@@ -1169,21 +1151,10 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
     // Section 7: In-memory diagnostic log viewer
     let diag_entries = core.merged_diag_logs();
     let card_diag = sr(lay.card_diag);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_diag, CONTENT_LEFT, 560),
+    draw_sec_header(
+        card_diag,
         "Журнал диагностики (в памяти)",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        state.fonts.small,
-        COL_TEXT_MUTED,
-        sec_rect(card_diag, 560, CONTENT_RIGHT),
-        "0 байт записи на диск",
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some(("0 байт записи на диск", COL_TEXT_MUTED)),
     );
     let diag_summary = if diag_entries.is_empty() {
         "Записей: 0".to_string()
@@ -1209,14 +1180,17 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
         (lay.btn_diag_clear, ShellHitTarget::ClearDiagLogs, "Очистить"),
     ] {
         let active = state.hovered == Some(target) || state.pressed == Some(target);
+        let text_col = if target == ShellHitTarget::ClearDiagLogs && active {
+            COL_ERROR_TEXT
+        } else if active {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_SECONDARY
+        };
         draw_text_line(
             mem_dc,
             state.fonts.small,
-            if active {
-                COL_TEXT_PRIMARY
-            } else {
-                COL_TEXT_SECONDARY
-            },
+            text_col,
             sr(btn),
             label,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -1265,14 +1239,7 @@ pub(in crate::settings_ui) unsafe fn draw_system_content_text(
 
     // Section 8: About
     let card_about = sr(lay.card_about);
-    draw_text_line(
-        mem_dc,
-        state.fonts.section,
-        COL_TEXT_SECONDARY,
-        sec_rect(card_about, CONTENT_LEFT, CONTENT_RIGHT),
-        "О программе",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_sec_header(card_about, "О программе", None);
     let version = format!("Easilith v{}", env!("CARGO_PKG_VERSION"));
     draw_text_line(
         mem_dc,

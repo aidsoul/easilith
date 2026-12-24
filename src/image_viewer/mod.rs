@@ -28,7 +28,7 @@ use crate::ui_common::{
     apply_dark_dwm_frame_colors, clear_window_app_user_model_id, load_module_hicon,
     load_shared_module_hicon, pt_in_rect, set_window_app_user_model_id,
     set_window_app_user_model_relaunch, show_dark_popup_menu, unpack_lparam_coords, PopupMenuItem,
-    COL_CARD, COL_CARD_BORDER,
+    COL_BG, COL_CARD_BORDER,
 };
 use std::ffi::OsStr;
 use std::mem::size_of;
@@ -53,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed,
     KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL,
     IDC_ARROW, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE,
@@ -69,8 +70,10 @@ const VIEWER_MUTEX: &str = "Local\\EasilithImageViewerMutex";
 const VIEWER_STATUS_TIMER_ID: usize = 2;
 const VIEWER_ZOOM_TIMER_ID: usize = 3;
 const VIEWER_ANIM_TIMER_ID: usize = 4;
+pub(super) const VIEWER_TOOLTIP_TIMER_ID: usize = 5;
 const VIEWER_TOAST_MS: u32 = 2400;
 const VIEWER_ZOOM_TICK_MS: u32 = 15;
+const VIEWER_TOOLTIP_DELAY_MS: u32 = 420;
 const VIEWER_TOPBAR_DP: i32 = 46;
 const VIEWER_STATUS_DP: i32 = 26;
 const VIEWER_MIN_W_DP: i32 = 660;
@@ -620,7 +623,7 @@ fn run_viewer_window(
         };
 
         apply_viewer_app_user_model(hwnd);
-        apply_dark_dwm_frame_colors(hwnd, COL_CARD, COL_CARD_BORDER);
+        apply_dark_dwm_frame_colors(hwnd, COL_BG, COL_CARD_BORDER);
         #[cfg(windows)]
         enable_drag_accept_files(hwnd);
 
@@ -733,6 +736,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             {
                 let st = &mut *ptr;
                 st.stop_zoom_anim(hwnd);
+                st.clear_tooltip(hwnd);
                 st.dpi = new_dpi;
                 st.fonts = ViewerFonts::new(new_dpi);
             }
@@ -767,6 +771,7 @@ unsafe extern "system" fn viewer_wnd_proc(
             let h = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if w > 0 && h > 0 {
                 st.stop_zoom_anim(hwnd);
+                st.clear_tooltip(hwnd);
                 st.client_w = w;
                 st.client_h = h;
                 st.relayout();
@@ -859,8 +864,22 @@ unsafe extern "system" fn viewer_wnd_proc(
                 return LRESULT(0);
             }
             let next_hov = st.hit_test_toolbar(mx, my);
+            let mut need_repaint = false;
             if next_hov != st.hovered_btn {
                 st.hovered_btn = next_hov;
+                need_repaint = true;
+            }
+            let next_pending = next_hov.and_then(|hit| st.toolbar_button_rect(hit).map(|r| (hit, r)));
+            if next_pending != st.pending_tooltip {
+                if st.clear_tooltip(hwnd) {
+                    need_repaint = true;
+                }
+                if let Some((hit, rect)) = next_pending {
+                    st.pending_tooltip = Some((hit, rect));
+                    let _ = SetTimer(hwnd, VIEWER_TOOLTIP_TIMER_ID, VIEWER_TOOLTIP_DELAY_MS, None);
+                }
+            }
+            if need_repaint {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -868,7 +887,8 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_MOUSELEAVE => {
             let st = &mut *ptr;
             st.tracking_mouse = false;
-            if st.hovered_btn.take().is_some() {
+            let changed = st.hovered_btn.take().is_some() | st.clear_tooltip(hwnd);
+            if changed {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -876,6 +896,7 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_LBUTTONDOWN => {
             let (needs_capture, needs_repaint) = {
                 let st = &mut *ptr;
+                let tip_cleared = st.clear_tooltip(hwnd);
                 let (mx, my) = unpack_lparam_coords(lparam);
                 if let Some(hit) = st.hit_test_toolbar(mx, my) {
                     st.pressed_btn = Some(hit);
@@ -889,9 +910,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                     st.panning = true;
                     st.pan_last_x = mx;
                     st.pan_last_y = my;
-                    (true, false)
+                    (true, tip_cleared)
                 } else {
-                    (false, false)
+                    (false, tip_cleared)
                 }
             };
             if needs_capture {
@@ -1036,6 +1057,9 @@ unsafe extern "system" fn viewer_wnd_proc(
             let mut title_changed = false;
             {
                 let st = &mut *ptr;
+                if st.clear_tooltip(hwnd) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
                 if delta != 0 {
                     let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -1085,7 +1109,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.tracking_mouse = false;
                 st.panning = false;
                 st.dragging_split = false;
-                let changed = st.hovered_btn.take().is_some() | st.pressed_btn.take().is_some();
+                let changed = st.hovered_btn.take().is_some()
+                    | st.pressed_btn.take().is_some()
+                    | st.clear_tooltip(hwnd);
                 if changed {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1093,6 +1119,9 @@ unsafe extern "system" fn viewer_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN => {
+            if (&mut *ptr).clear_tooltip(hwnd) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             let vk = wparam.0 as u16;
             let is_repeat = (lparam.0 & (1 << 30)) != 0;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -1222,6 +1251,22 @@ unsafe extern "system" fn viewer_wnd_proc(
                 if st.status_msg.take().is_some() {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            } else if wparam.0 == VIEWER_TOOLTIP_TIMER_ID {
+                let _ = KillTimer(hwnd, VIEWER_TOOLTIP_TIMER_ID);
+                let st = &mut *ptr;
+                if let Some((hit, anchor)) = st.pending_tooltip {
+                    let mut cur = POINT::default();
+                    let still_inside = GetCursorPos(&mut cur).is_ok()
+                        && ScreenToClient(hwnd, &mut cur).as_bool()
+                        && pt_in_rect(anchor, cur.x, cur.y);
+                    if still_inside && st.hovered_btn == Some(hit) && st.pressed_btn.is_none() {
+                        st.tooltip_hit = Some(hit);
+                        st.tooltip_anchor = anchor;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else {
+                        st.pending_tooltip = None;
+                    }
+                }
             } else if wparam.0 == VIEWER_ZOOM_TIMER_ID {
                 (&mut *ptr).step_zoom_anim(hwnd, None);
             } else if wparam.0 == VIEWER_ANIM_TIMER_ID {
@@ -1236,6 +1281,7 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_DESTROY => {
             clear_window_app_user_model_id(hwnd);
             let _ = KillTimer(hwnd, VIEWER_STATUS_TIMER_ID);
+            let _ = KillTimer(hwnd, VIEWER_TOOLTIP_TIMER_ID);
             let _ = KillTimer(hwnd, VIEWER_ZOOM_TIMER_ID);
             let _ = KillTimer(hwnd, VIEWER_ANIM_TIMER_ID);
             PostQuitMessage(0);

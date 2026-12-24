@@ -1,19 +1,19 @@
-use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-};
+use super::super::layout::{shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_RIGHT};
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, StatusKind, UiFonts};
 use super::super::virtual_list::{row_delete_btn_rect, InnerListId};
-use super::running_picker;
+use super::{
+    draw_clean_list_row_shapes, draw_refresh_icon_button, draw_row_delete_button,
+    draw_section_header, running_picker,
+};
 use crate::ui_common::{
-    draw_close_x, draw_subtle_button_shape, draw_text_line, pt_in_rect, Canvas, COL_ACCENT,
-    COL_CARD, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DANGER_BG, COL_DIVIDER, COL_ROW_HOVER,
-    COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_text_line, pt_in_rect, Canvas, COL_ACCENT, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
+    COL_ROW_HOVER, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use crate::window_memory::list_running_window_exes;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
 const RULE_LABELS: [&str; 4] = ["Рамка", "Курсор", "−Snap", "−Память"];
@@ -51,6 +51,12 @@ pub(in crate::settings_ui) fn tooltip_at(
     y: i32,
 ) -> Option<(&'static str, RECT)> {
     let lay = &view.layout;
+    if pt_in_rect(lay.btn_profiles_refresh, x, y) {
+        return Some((
+            "Обновить",
+            shift_rect_y(lay.btn_profiles_refresh, -view.scroll_y),
+        ));
+    }
     if let Some((_abs_idx, row_rect)) = view.list_profiles.hit_test_row(x, y) {
         for rule in 0..4usize {
             let r = lay.profile_rule_rect_in_row(row_rect, rule);
@@ -236,6 +242,7 @@ pub(in crate::settings_ui) fn draw_shapes(
     );
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(190), COL_DIVIDER);
 
+    let first_vis = view.list_profiles.first_visible();
     for abs_idx in view.list_profiles.visible_range() {
         let Some(rec) = core.app_profiles.get(abs_idx) else {
             continue;
@@ -248,16 +255,8 @@ pub(in crate::settings_ui) fn draw_shapes(
                 | Some(ModuleHitTarget::ToggleProfileRule { idx: i, .. })
                 if i == abs_idx
         );
-        canvas.draw_rounded_box(
-            row,
-            sf(4.0),
-            if row_hov {
-                COL_CARD_ROW_HOVER
-            } else {
-                COL_SEGMENT_WELL
-            },
-            Some((COL_CARD_BORDER, border_w)),
-        );
+        let div_y = (abs_idx > first_vis).then_some(row.top - s(2));
+        draw_clean_list_row_shapes(canvas, row, div_y, sf(4.0), row_hov, false);
 
         let flags = [
             rec.force_borderless,
@@ -290,20 +289,7 @@ pub(in crate::settings_ui) fn draw_shapes(
 
         let rm_rect = row_delete_btn_rect(row, lay.dpi);
         let rm_hov = view.hovered == Some(ModuleHitTarget::DeleteProfile(abs_idx));
-        if rm_hov {
-            canvas.draw_rounded_box(rm_rect, sf(4.0), COL_DANGER_BG, None);
-        }
-        draw_close_x(
-            canvas,
-            (rm_rect.left + rm_rect.right) as f32 * 0.5,
-            (rm_rect.top + rm_rect.bottom) as f32 * 0.5,
-            sf(0.85),
-            if rm_hov {
-                COL_TEXT_PRIMARY
-            } else {
-                COL_TEXT_MUTED
-            },
-        );
+        draw_row_delete_button(canvas, rm_rect, sf(4.0), sf(0.85), rm_hov);
     }
     view.list_profiles.draw_scrollbar(
         canvas,
@@ -320,10 +306,11 @@ pub(in crate::settings_ui) fn draw_shapes(
         COL_CARD,
         Some((COL_CARD_BORDER, border_w)),
     );
-    draw_subtle_button_shape(
+    draw_refresh_icon_button(
         canvas,
         sr(lay.btn_profiles_refresh),
         sf(4.0),
+        sf(0.95),
         border_w,
         view.hovered == Some(ModuleHitTarget::RefreshProfileRunningExes),
         view.pressed == Some(ModuleHitTarget::RefreshProfileRunningExes),
@@ -345,35 +332,20 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let sy = |px: i32| lay.scale(px) + dy;
     let sr = |r: RECT| shift_rect_y(r, dy);
 
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(520),
-            bottom: sy(160),
-        },
-        "Правила по приложениям",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    let profiles_meta = format!(
+        "{} / {}",
+        core.app_profiles.len(),
+        crate::storage::MAX_APP_PROFILES
     );
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(520),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
-        &format!(
-            "{} / {}",
-            core.app_profiles.len(),
-            crate::storage::MAX_APP_PROFILES
-        ),
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
+        "Правила по приложениям",
+        Some(&profiles_meta),
     );
 
     // Table headers
@@ -472,18 +444,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Add from running windows card
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(378),
-            right: s(680),
-            bottom: sy(396),
-        },
+        lay,
+        fonts,
+        dy,
+        378,
+        396,
         "Добавить из открытых окон",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
     let btn_ref = sr(lay.btn_profiles_refresh);
     draw_text_line(
@@ -499,23 +468,11 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         "Быстрое добавление профилей (сохраняется локально в SQLite)",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        if view.hovered == Some(ModuleHitTarget::RefreshProfileRunningExes) {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_SECONDARY
-        },
-        btn_ref,
-        "Обновить",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 
     let count_rect = RECT {
         left: s(680),
         top: s(378),
-        right: s(CONTENT_RIGHT),
+        right: s(CONTENT_RIGHT - 4),
         bottom: s(396),
     };
     running_picker::draw_text(

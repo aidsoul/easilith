@@ -1,18 +1,19 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_W,
     CURSOR_INTERVAL_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{CaptureTarget, SharedSettingsCore, UiFonts};
+use super::{draw_info_note_icon, draw_info_note_text, draw_section_header};
 use crate::hotkeys::CommandAction;
 use crate::ui_common::{
-    draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas, COL_ACCENT,
-    COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_bind_button_shape_ex, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
+    COL_ACCENT, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE,
+    COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
 pub(in crate::settings_ui) fn hit_test(
@@ -130,13 +131,18 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(211), COL_DIVIDER);
 
-    draw_bind_button_shape(
+    let fc_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::ToggleFreeCursor)
+        .is_some();
+    draw_bind_button_shape_ex(
         canvas,
         sr(lay.btn_fc_hotkey),
         sf(4.0),
         border_w,
         core.draft_cfg
             .is_hotkey_action_enabled(CommandAction::ToggleFreeCursor),
+        fc_assigned,
         core.capturing == Some(CaptureTarget::Hotkey(hk_idx)),
         view.hovered == Some(ModuleHitTarget::BindHotkey(hk_idx)),
         view.pressed == Some(ModuleHitTarget::BindHotkey(hk_idx)),
@@ -151,6 +157,14 @@ pub(in crate::settings_ui) fn draw_shapes(
         view.hovered == Some(ModuleHitTarget::ToggleCursorEdgeSmoothing),
         border_w,
     );
+
+    let note_rect = RECT {
+        left: s(CONTENT_LEFT),
+        top: s(304),
+        right: s(CONTENT_LEFT + CONTENT_W),
+        bottom: s(324),
+    };
+    draw_info_note_icon(canvas, lay, dy, note_rect);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -162,40 +176,19 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let lay = &view.layout;
     let dy = -view.scroll_y;
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let sr = |r: RECT| shift_rect_y(r, dy);
     let fc_mod = core.draft_cfg.enable_free_cursor_module;
     let hk_idx = CommandAction::ToggleFreeCursor.index();
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(480),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Параметры работы",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
-        if fc_mod {
-            "Нажмите на клавишу для смены"
-        } else {
-            "Отключается вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Нажмите для смены"),
     );
 
     let row_int = sr(lay.row_fc_interval);
@@ -264,10 +257,22 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    let (hk_col, hk_label) = if is_capturing {
-        (COL_ACCENT, "Нажмите клавиши...".to_string())
+    let fc_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::ToggleFreeCursor)
+        .is_some();
+    let (hk_font, hk_col, hk_label) = if is_capturing {
+        (fonts.small, COL_ACCENT, "Нажмите клавиши…".to_string())
+    } else if !fc_assigned {
+        (
+            fonts.small,
+            COL_TEXT_MUTED,
+            core.draft_cfg
+                .hotkey_label_for_action(CommandAction::ToggleFreeCursor),
+        )
     } else {
         (
+            fonts.keycap,
             if hotkey_enabled {
                 COL_TEXT_PRIMARY
             } else {
@@ -279,11 +284,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     };
     draw_text_line(
         mem_dc,
-        if is_capturing {
-            fonts.small
-        } else {
-            fonts.keycap
-        },
+        hk_font,
         hk_col,
         btn_hk,
         &hk_label,
@@ -305,17 +306,18 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    draw_text_line(
+    let note_rect = RECT {
+        left: s(CONTENT_LEFT),
+        top: s(304),
+        right: s(CONTENT_LEFT + CONTENT_W),
+        bottom: s(324),
+    };
+    draw_info_note_text(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(CONTENT_LEFT + 2),
-            top: sy(304),
-            right: s(CONTENT_RIGHT - 2),
-            bottom: sy(322),
-        },
+        lay,
+        fonts,
+        dy,
+        note_rect,
         "Меньший интервал — быстрее реакция в играх. В выключенном состоянии — 0% CPU.",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 }

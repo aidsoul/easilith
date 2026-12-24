@@ -404,7 +404,9 @@ fn build_history_entry(
 
 /// Parses `<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>_<proc>` as well as legacy
 /// `<MM>-<DD>-<YYYY>_<HH>-<MM>-<SS>_<proc>` and `Screenshot_<YYYY>-<MM>-<DD>_<HH>-<MM>-<SS>`.
-fn parse_filename_timestamp_and_proc(stem: &str) -> Option<((u16, u8, u8), u8, u8, u8, String)> {
+pub(super) fn parse_filename_timestamp_and_proc(
+    stem: &str,
+) -> Option<((u16, u8, u8), u8, u8, u8, String)> {
     let body = stem
         .strip_prefix("Screenshot_")
         .or_else(|| stem.strip_prefix("screenshot_"))

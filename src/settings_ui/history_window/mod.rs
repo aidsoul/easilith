@@ -21,12 +21,12 @@ use crate::screenshots::history::{
 };
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, color, draw_close_x, draw_icon_copy, draw_icon_folder,
-    draw_icon_pencil, draw_icon_search, draw_subtle_button_shape, draw_text_line,
-    draw_tooltip_overlay, load_app_hicon, load_shared_app_hicon, pt_in_rect, to_wide,
-    unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG, COL_BTN_BG, COL_BTN_BORDER,
-    COL_BTN_BORDER_HOVER, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_ERROR_TEXT,
-    COL_ROW_HOVER, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    draw_icon_pencil, draw_icon_refresh, draw_icon_search, draw_subtle_button_shape,
+    draw_text_line, draw_tooltip_overlay, load_app_hicon, load_shared_app_hicon,
+    measure_text_width, pt_in_rect, to_wide, unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG,
+    COL_BTN_BORDER_HOVER, COL_BTN_PRESS, COL_CAPTURE_BG, COL_CARD, COL_CARD_BORDER,
+    COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT, COL_OVERLAY_LIGHT, COL_ROW_HOVER,
+    COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -153,6 +153,11 @@ impl ScreenshotsHistoryView {
                 .filter_map(|(idx, e)| {
                     let f_low = e.file_name.to_lowercase();
                     let p_low = e.process_label.to_lowercase();
+                    let p_disp_low = if p_low == "unknown" {
+                        "рабочий стол"
+                    } else {
+                        p_low.as_str()
+                    };
                     let d_low = e.date_label.to_lowercase();
                     let t_low = e.time_label.to_lowercase();
                     let iso_date = format!("{:04}-{:02}-{:02}", e.date_key.0, e.date_key.1, e.date_key.2);
@@ -160,6 +165,7 @@ impl ScreenshotsHistoryView {
                     let matches_all = tokens.iter().all(|tok| {
                         f_low.contains(tok)
                             || p_low.contains(tok)
+                            || p_disp_low.contains(tok)
                             || d_low.contains(tok)
                             || t_low.contains(tok)
                             || iso_date.contains(tok)
@@ -261,7 +267,7 @@ fn compute_history_grid(
 ) -> (Vec<HistoryGroupHeader>, Vec<HistoryCardLayout>, i32) {
     let vp = lay.viewport;
     let s = |px: i32| lay.scale(px);
-    let scrollbar_reserve = s(10);
+    let scrollbar_reserve = s(14);
     let inner_w = (vp.right - vp.left - scrollbar_reserve).max(s(240));
     let gap_x = s(10);
     let gap_y = s(10);
@@ -736,6 +742,9 @@ impl HistoryWindowState {
         if !self.history.search_query.is_empty() && pt_in_rect(self.layout.btn_search_clear, x, y)
         {
             return Some(("Очистить поиск", self.layout.btn_search_clear));
+        }
+        if pt_in_rect(self.layout.btn_refresh, x, y) {
+            return Some(("Обновить", self.layout.btn_refresh));
         }
         self.ensure_grid_cache();
         if let Some(sb) = self.scrollbar_metrics_for_height(self.grid_cache.total_h) {

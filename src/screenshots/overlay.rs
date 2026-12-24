@@ -3,20 +3,23 @@ use super::window_map::{hit_test_window, WindowSnap};
 use super::{set_active_overlay_hwnd, CapturedFrame};
 use crate::monitors::enumerate_monitors_fast;
 use crate::ui_common::{
-    create_ui_font, draw_text_line, ui_font_face, unpack_lparam_coords, COL_SUCCESS_TEXT,
-    COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    color, create_ui_font, draw_text_line, measure_text_width, ui_font_face, unpack_lparam_coords,
+    COL_CARD, COL_MENU_BORDER, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY,
 };
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
     GdiFlush, InvalidateRect, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER,
-    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC,
-    HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+    HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,16 +35,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+#[inline]
+const fn colorref_to_argb(c: COLORREF) -> u32 {
+    let r = c.0 & 0xFF;
+    let g = (c.0 >> 8) & 0xFF;
+    let b = (c.0 >> 16) & 0xFF;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
 const DRAG_THRESHOLD_PX: i32 = 4;
 const OVERLAY_BAND_HEIGHT: i32 = 128;
 const COL_BORDER_ACCENT: u32 = 0xFF4C_C2FF;
 const COL_BORDER_WINDOW: u32 = 0xFF60_CDFF;
 const COL_BORDER_OUTLINE: u32 = 0xFF0A_0E14;
-const COL_BADGE_BG: u32 = 0xFF18_1C22;
-const COL_BADGE_BORDER: u32 = 0xFF3A_424E;
+const COL_BADGE_BG: u32 = colorref_to_argb(COL_CARD); // #2B2B2B neutral graphite
+const COL_BADGE_BORDER: u32 = colorref_to_argb(COL_MENU_BORDER); // #3D3D3D delicate hairline
+const COL_LOUPE_GRID_BG: u32 = 0xFF14_1414; // matches COL_CANVAS_BG
+const COL_LOUPE_GRID_BORDER: u32 = 0xFF44_4444;
+const COL_LOUPE_SWATCH_BORDER: u32 = 0xFF5A_5A5A;
+const COL_RETICLE_OUTER: u32 = 0xFF00_0000;
+const COL_RETICLE_INNER: u32 = 0xFFFF_FFFF;
+const COL_HINT_DESC: COLORREF = color(138, 138, 138); // #8A8A8A neutral muted hint text
 const COL_CROSSHAIR: u32 = 0xFF4C_C2FF;
-const LOUPE_GRID_CELLS: i32 = 13; // odd count so exact center pixel is highlighted
-const LOUPE_HALF_CELLS: i32 = LOUPE_GRID_CELLS / 2;
+const LOUPE_GRID_COLS: i32 = 19; // odd count so exact center pixel is highlighted
+const LOUPE_GRID_ROWS: i32 = 11; // odd count so exact center pixel is highlighted
+const LOUPE_HALF_COLS: i32 = LOUPE_GRID_COLS / 2;
+const LOUPE_HALF_ROWS: i32 = LOUPE_GRID_ROWS / 2;
+const LOUPE_CARD_ALPHA: u32 = 246;
 
 static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -142,6 +162,10 @@ impl OverlayFont {
     fn new(dpi: i32, pt: i32, weight: i32) -> Self {
         Self(unsafe { create_ui_font(dpi, pt, weight, ui_font_face()) })
     }
+
+    fn new_face(dpi: i32, pt: i32, weight: i32, face: PCWSTR) -> Self {
+        Self(unsafe { create_ui_font(dpi, pt, weight, face) })
+    }
 }
 
 impl Drop for OverlayFont {
@@ -169,6 +193,8 @@ struct OverlayState {
     fallback_fg_stem: String,
     backbuffer: Option<OverlayBackbuffer>,
     font_badge: OverlayFont,
+    font_loupe_code: OverlayFont,
+    font_loupe_key: OverlayFont,
     font_loupe_small: OverlayFont,
     badge_dpi: i32,
     cursor_cross: HCURSOR,
@@ -240,7 +266,9 @@ impl OverlayState {
             fallback_fg_stem,
             backbuffer,
             font_badge: OverlayFont::new(primary_dpi, 10, 600),
-            font_loupe_small: OverlayFont::new(primary_dpi, 8, 500),
+            font_loupe_code: OverlayFont::new_face(primary_dpi, 9, 600, w!("Consolas")),
+            font_loupe_key: OverlayFont::new(primary_dpi, 8, 600),
+            font_loupe_small: OverlayFont::new(primary_dpi, 8, 400),
             badge_dpi: primary_dpi,
             cursor_cross,
             mouse_x,
@@ -344,14 +372,22 @@ impl OverlayState {
         badge_rect: Option<RECT>,
     ) -> LoupeLayout {
         let s = |px: i32| ((px * dpi) + 48) / 96;
-        let cell = s(9).clamp(6, 18);
-        let grid_sz = cell * LOUPE_GRID_CELLS;
-        let pad = s(8);
-        let info_h = s(44);
-        let card_w = (grid_sz + pad * 2).max(s(176));
-        let card_h = pad + grid_sz + s(6) + info_h + pad;
+        let cell = s(12).clamp(8, 28);
+        let grid_w = cell * LOUPE_GRID_COLS;
+        let grid_h = cell * LOUPE_GRID_ROWS;
+        let pad = s(10);
+        let gap_grid_info = s(9);
+        let info_row_h = s(20);
+        let gap_info_hint = s(6);
+        let hint_row_h = s(16);
+        let pad_bottom = s(9);
+
+        let card_w = grid_w + pad * 2;
+        let card_h = pad + grid_h + gap_grid_info + info_row_h + gap_info_hint + hint_row_h + pad_bottom;
         let offset = s(22);
-        let edge_pad = s(10);
+        let edge_pad = s(12);
+        let shadow_pad = s(16);
+        let shadow_offset_y = s(3);
 
         let mut x = self.mouse_x + offset;
         let mut y = self.mouse_y + offset;
@@ -372,12 +408,12 @@ impl OverlayState {
         // Avoid overlapping the dragging size badge when both sit near the cursor.
         if let Some(br) = badge_rect {
             if rects_intersect(card, br) {
-                let alt_y = br.bottom + s(6);
+                let alt_y = br.bottom + s(8);
                 if alt_y + card_h <= mon_r.bottom - edge_pad {
                     card.top = alt_y;
                     card.bottom = alt_y + card_h;
                 } else {
-                    let alt_above = br.top - s(6) - card_h;
+                    let alt_above = br.top - s(8) - card_h;
                     if alt_above >= mon_r.top + edge_pad {
                         card.top = alt_above;
                         card.bottom = alt_above + card_h;
@@ -386,42 +422,63 @@ impl OverlayState {
             }
         }
 
-        let grid_left = card.left + (card_w - grid_sz) / 2;
-        let grid_top = card.top + pad;
-        let grid_rect = RECT {
-            left: grid_left,
-            top: grid_top,
-            right: grid_left + grid_sz,
-            bottom: grid_top + grid_sz,
+        let paint_bounds = RECT {
+            left: (card.left - shadow_pad).clamp(0, self.width),
+            top: (card.top - shadow_pad).clamp(0, self.height),
+            right: (card.right + shadow_pad).clamp(0, self.width),
+            bottom: (card.bottom + shadow_pad + shadow_offset_y).clamp(0, self.height),
         };
-        let swatch_sz = s(16);
-        let info_top = grid_rect.bottom + s(6);
+
+        let grid_rect = RECT {
+            left: card.left + pad,
+            top: card.top + pad,
+            right: card.right - pad,
+            bottom: card.top + pad + grid_h,
+        };
+        let swatch_sz = s(18);
+        let info_top = grid_rect.bottom + gap_grid_info;
+        let swatch_top = info_top + (info_row_h - swatch_sz) / 2;
         let swatch_rect = RECT {
             left: card.left + pad,
-            top: info_top + s(2),
+            top: swatch_top,
             right: card.left + pad + swatch_sz,
-            bottom: info_top + s(2) + swatch_sz,
+            bottom: swatch_top + swatch_sz,
         };
-        let primary_text_rect = RECT {
-            left: swatch_rect.right + s(7),
+        let code_text_rect = RECT {
+            left: swatch_rect.right + s(8),
             top: info_top,
             right: card.right - pad,
-            bottom: info_top + s(20),
+            bottom: info_top + info_row_h,
         };
+        let coords_text_rect = RECT {
+            left: swatch_rect.right + s(8),
+            top: info_top,
+            right: card.right - pad,
+            bottom: info_top + info_row_h,
+        };
+        let hint_top = info_top + info_row_h + gap_info_hint;
         let hint_text_rect = RECT {
             left: card.left + pad,
-            top: info_top + s(22),
+            top: hint_top,
             right: card.right - pad,
-            bottom: card.bottom - s(4),
+            bottom: hint_top + hint_row_h,
         };
 
         LoupeLayout {
             card,
+            paint_bounds,
             grid_rect,
             swatch_rect,
-            primary_text_rect,
+            code_text_rect,
+            coords_text_rect,
             hint_text_rect,
             cell,
+            card_radius: s(8) as f32,
+            grid_radius: s(4) as f32,
+            swatch_radius: s(4) as f32,
+            shadow_scale: (dpi as f32) / 96.0,
+            hint_gap_key: s(3),
+            hint_gap_dot: s(4),
         }
     }
 
@@ -549,7 +606,9 @@ impl OverlayState {
             .unwrap_or_else(|| self.badge_dpi.max(96));
         if active_dpi != self.badge_dpi {
             self.font_badge = OverlayFont::new(active_dpi, 10, 600);
-            self.font_loupe_small = OverlayFont::new(active_dpi, 8, 500);
+            self.font_loupe_code = OverlayFont::new_face(active_dpi, 9, 600, w!("Consolas"));
+            self.font_loupe_key = OverlayFont::new(active_dpi, 8, 600);
+            self.font_loupe_small = OverlayFont::new(active_dpi, 8, 400);
             self.badge_dpi = active_dpi;
         }
 
@@ -577,21 +636,17 @@ impl OverlayState {
             );
             let (r, g, b) = self.sample_rgb(mouse_x, mouse_y);
             let color_str = if self.prefer_rgb_format {
-                format!("rgb({},{},{})", r, g, b)
+                format!("rgb({}, {}, {})", r, g, b)
             } else {
                 format!("#{:02X}{:02X}{:02X}", r, g, b)
             };
-            let primary_label = format!("{}  ({},{})", color_str, mouse_x, mouse_y);
-            let (hint_label, hint_is_success) =
-                if let Some((ref copied, _)) = self.color_copied_feedback {
-                    (format!("Скопировано: {}", copied), true)
-                } else if self.color_picker_only {
-                    ("ЛКМ/Enter: копир. · Tab: HEX/RGB · Esc".to_string(), false)
-                } else {
-                    ("C: копир. · Tab: HEX/RGB · L: лупа".to_string(), false)
-                };
-            self.last_loupe_rect = Some(layout.card);
-            Some((layout, (r, g, b), primary_label, hint_label, hint_is_success))
+            let coords_str = format!("{}, {}", mouse_x, mouse_y);
+            let copied_label = self
+                .color_copied_feedback
+                .as_ref()
+                .map(|(copied, _)| format!("Скопировано: {}", copied));
+            self.last_loupe_rect = Some(layout.paint_bounds);
+            Some((layout, (r, g, b), color_str, coords_str, copied_label))
         } else {
             self.last_loupe_rect = None;
             None
@@ -733,7 +788,8 @@ impl OverlayState {
                     }
 
                     if let Some((ref layout, swatch_rgb, _, _, _)) = loupe_data {
-                        if layout.card.bottom > band_y0 && layout.card.top < band_y1 {
+                        if layout.paint_bounds.bottom > band_y0 && layout.paint_bounds.top < band_y1
+                        {
                             draw_loupe_band(
                                 dst,
                                 width,
@@ -773,50 +829,99 @@ impl OverlayState {
                     if let Some((
                         ref layout,
                         _,
-                        ref primary_label,
-                        ref hint_label,
-                        hint_is_success,
+                        ref color_str,
+                        ref coords_str,
+                        ref copied_label,
                     )) = loupe_data
                     {
                         if layout.card.bottom > band_y0 && layout.card.top < band_y1 {
                             SetBkMode(bb.dc, TRANSPARENT);
-                            if layout.primary_text_rect.bottom > band_y0
-                                && layout.primary_text_rect.top < band_y1
+                            if layout.code_text_rect.bottom > band_y0
+                                && layout.code_text_rect.top < band_y1
                             {
                                 draw_text_line(
                                     bb.dc,
-                                    self.font_loupe_small.0,
+                                    self.font_loupe_code.0,
                                     COL_TEXT_PRIMARY,
                                     RECT {
-                                        left: layout.primary_text_rect.left,
-                                        top: layout.primary_text_rect.top - band_y0,
-                                        right: layout.primary_text_rect.right,
-                                        bottom: layout.primary_text_rect.bottom - band_y0,
+                                        left: layout.code_text_rect.left,
+                                        top: layout.code_text_rect.top - band_y0,
+                                        right: layout.code_text_rect.right,
+                                        bottom: layout.code_text_rect.bottom - band_y0,
                                     },
-                                    primary_label,
+                                    color_str,
                                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                                draw_text_line(
+                                    bb.dc,
+                                    self.font_loupe_small.0,
+                                    COL_TEXT_MUTED,
+                                    RECT {
+                                        left: layout.coords_text_rect.left,
+                                        top: layout.coords_text_rect.top - band_y0,
+                                        right: layout.coords_text_rect.right,
+                                        bottom: layout.coords_text_rect.bottom - band_y0,
+                                    },
+                                    coords_str,
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                                 );
                             }
                             if layout.hint_text_rect.bottom > band_y0
                                 && layout.hint_text_rect.top < band_y1
                             {
-                                draw_text_line(
-                                    bb.dc,
-                                    self.font_loupe_small.0,
-                                    if hint_is_success {
-                                        COL_SUCCESS_TEXT
-                                    } else {
-                                        COL_TEXT_MUTED
-                                    },
-                                    RECT {
-                                        left: layout.hint_text_rect.left,
-                                        top: layout.hint_text_rect.top - band_y0,
-                                        right: layout.hint_text_rect.right,
-                                        bottom: layout.hint_text_rect.bottom - band_y0,
-                                    },
-                                    hint_label,
-                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                                );
+                                let hint_rect = RECT {
+                                    left: layout.hint_text_rect.left,
+                                    top: layout.hint_text_rect.top - band_y0,
+                                    right: layout.hint_text_rect.right,
+                                    bottom: layout.hint_text_rect.bottom - band_y0,
+                                };
+                                if let Some(ref copied) = copied_label {
+                                    draw_text_line(
+                                        bb.dc,
+                                        self.font_loupe_small.0,
+                                        COL_SUCCESS_TEXT,
+                                        hint_rect,
+                                        copied,
+                                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                    );
+                                } else if self.color_picker_only {
+                                    draw_loupe_hint_segments(
+                                        bb.dc,
+                                        self.font_loupe_key.0,
+                                        self.font_loupe_small.0,
+                                        hint_rect,
+                                        layout.hint_gap_key,
+                                        layout.hint_gap_dot,
+                                        &[
+                                            ("ЛКМ/Enter", true),
+                                            ("копировать", false),
+                                            ("·", false),
+                                            ("Tab", true),
+                                            ("формат", false),
+                                            ("·", false),
+                                            ("Esc", true),
+                                        ],
+                                    );
+                                } else {
+                                    draw_loupe_hint_segments(
+                                        bb.dc,
+                                        self.font_loupe_key.0,
+                                        self.font_loupe_small.0,
+                                        hint_rect,
+                                        layout.hint_gap_key,
+                                        layout.hint_gap_dot,
+                                        &[
+                                            ("C", true),
+                                            ("копировать", false),
+                                            ("·", false),
+                                            ("Tab", true),
+                                            ("формат", false),
+                                            ("·", false),
+                                            ("L", true),
+                                            ("лупа", false),
+                                        ],
+                                    );
+                                }
                             }
                         }
                     }
@@ -1098,7 +1203,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         let badge_rect = state
                             .compute_badge_box(state.active_local_rect(), mon_r, dpi)
                             .map(|(r, _)| r);
-                        let next_r = state.compute_loupe_layout(mon_r, dpi, badge_rect).card;
+                        let next_r = state.compute_loupe_layout(mon_r, dpi, badge_rect).paint_bounds;
                         let dirty_next = Some(inflate(next_r, state.width, state.height));
                         (false, (dirty_old, dirty_next))
                     } else {
@@ -1571,16 +1676,45 @@ fn blend_u32(dst: u32, src: u32, alpha: u32) -> u32 {
 
 struct LoupeLayout {
     card: RECT,
+    paint_bounds: RECT,
     grid_rect: RECT,
     swatch_rect: RECT,
-    primary_text_rect: RECT,
+    code_text_rect: RECT,
+    coords_text_rect: RECT,
     hint_text_rect: RECT,
     cell: i32,
+    card_radius: f32,
+    grid_radius: f32,
+    swatch_radius: f32,
+    shadow_scale: f32,
+    hint_gap_key: i32,
+    hint_gap_dot: i32,
 }
 
 #[inline]
 fn rects_intersect(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+#[inline]
+fn sd_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = px.abs() - hx + r;
+    let qy = py.abs() - hy + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn blend_u32_f(dst: u32, src: u32, alpha: f32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    if a == 0 {
+        return dst;
+    }
+    if a >= 255 {
+        return src;
+    }
+    blend_u32(dst, src, a)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1596,22 +1730,103 @@ fn draw_loupe_band(
     layout: &LoupeLayout,
     swatch_rgb: (u8, u8, u8),
 ) {
-    draw_pill_box_band(
-        dst,
-        width,
-        band_y0,
-        band_h,
-        layout.card,
-        COL_BADGE_BG,
-        COL_BADGE_BORDER,
-    );
-
     let w_usize = width as usize;
     let band_y1 = band_y0 + band_h;
+
+    // 1. Rounded card with neutral dark surface, hairline border, and soft outer shadow.
+    let card = layout.card;
+    let card_hx = (card.right - card.left).max(1) as f32 * 0.5;
+    let card_hy = (card.bottom - card.top).max(1) as f32 * 0.5;
+    let card_cx = (card.left + card.right) as f32 * 0.5;
+    let card_cy = (card.top + card.bottom) as f32 * 0.5;
+    let card_r = layout.card_radius.min(card_hx).min(card_hy).max(1.0);
+    let sc = layout.shadow_scale.max(1.0);
+    let inv_key = 1.0 / (5.2 * sc * std::f32::consts::SQRT_2).max(1.0);
+    let inv_amb = 1.0 / (3.4 * sc * std::f32::consts::SQRT_2).max(1.0);
+    let fade_w = (3.5 * sc).max(2.0);
+    let key_off_y = 3.0 * sc;
+    let amb_off_y = 0.6 * sc;
+
+    let pb = layout.paint_bounds;
+    let py0 = pb.top.max(band_y0);
+    let py1 = pb.bottom.min(band_y1);
+    let px0 = pb.left.clamp(0, width);
+    let px1 = pb.right.clamp(0, width);
+
+    for y in py0..py1 {
+        let py = y as f32 + 0.5;
+        let row = ((y - band_y0) as usize) * w_usize;
+        let ey = (y - pb.top).min(pb.bottom - 1 - y).max(0) as f32;
+        for x in px0..px1 {
+            let px = x as f32 + 0.5;
+            let idx = row + x as usize;
+            let d = sd_rounded_box(px - card_cx, py - card_cy, card_hx, card_hy, card_r);
+
+            if d <= -1.5 {
+                dst[idx] = blend_u32(dst[idx], COL_BADGE_BG, LOUPE_CARD_ALPHA);
+                continue;
+            }
+
+            let base_dst = dst[idx];
+            let shadowed_dst = if d > -0.5 {
+                let ex = (x - pb.left).min(pb.right - 1 - x).max(0) as f32;
+                let edge_dist = ex.min(ey);
+                let ef = (edge_dist / fade_w).clamp(0.0, 1.0);
+                let edge_fade = ef * ef * (3.0 - 2.0 * ef);
+                if edge_fade > 0.0 {
+                    let dk = sd_rounded_box(
+                        px - card_cx,
+                        py - (card_cy + key_off_y),
+                        card_hx,
+                        card_hy,
+                        card_r,
+                    )
+                    .max(0.0);
+                    let tk = dk * inv_key;
+                    let a_key = 0.34 * (-tk * tk).exp();
+
+                    let da = sd_rounded_box(
+                        px - card_cx,
+                        py - (card_cy + amb_off_y),
+                        card_hx,
+                        card_hy,
+                        card_r,
+                    )
+                    .max(0.0);
+                    let ta = da * inv_amb;
+                    let a_amb = 0.18 * (-ta * ta).exp();
+
+                    let a_sh = (1.0 - (1.0 - a_key) * (1.0 - a_amb)) * edge_fade;
+                    blend_u32_f(base_dst, 0xFF00_0000, a_sh)
+                } else {
+                    base_dst
+                }
+            } else {
+                base_dst
+            };
+
+            let card_alpha = (0.5 - d).clamp(0.0, 1.0);
+            if card_alpha > 0.0 {
+                let inner_alpha = (-0.5 - d).clamp(0.0, 1.0);
+                let fill_col = blend_u32(base_dst, COL_BADGE_BG, LOUPE_CARD_ALPHA);
+                let surface_col = blend_u32_f(COL_BADGE_BORDER, fill_col, inner_alpha);
+                dst[idx] = blend_u32_f(shadowed_dst, surface_col, card_alpha);
+            } else {
+                dst[idx] = shadowed_dst;
+            }
+        }
+    }
+
+    // 2. Full-width magnified pixel grid with rounded corners and calm 1px neutral border.
     let gr = layout.grid_rect;
     let cell = layout.cell.max(1);
+    let gr_hx = (gr.right - gr.left).max(1) as f32 * 0.5;
+    let gr_hy = (gr.bottom - gr.top).max(1) as f32 * 0.5;
+    let gr_cx = (gr.left + gr.right) as f32 * 0.5;
+    let gr_cy = (gr.top + gr.bottom) as f32 * 0.5;
+    let gr_r = layout.grid_radius.min(gr_hx).min(gr_hy).max(1.0);
+    let corner_margin = gr_r as i32 + 2;
 
-    // Draw magnified pixel grid clipped to the active band.
     let gy0 = gr.top.max(band_y0);
     let gy1 = gr.bottom.min(band_y1);
     let gx0 = gr.left.clamp(0, width);
@@ -1621,43 +1836,58 @@ fn draw_loupe_band(
     for y in gy0..gy1 {
         let local_y = y - gr.top;
         let cy = local_y / cell;
-        let sy = mouse_y + cy - LOUPE_HALF_CELLS;
-        let in_y_gridline = show_gridlines && (local_y % cell == 0);
+        let sy = mouse_y + cy - LOUPE_HALF_ROWS;
+        let in_y_gridline = show_gridlines && (local_y % cell == 0) && local_y > 0;
+        let near_y_edge = local_y < corner_margin || local_y >= (gr.bottom - gr.top - corner_margin);
+        let py = y as f32 + 0.5;
         let dst_row = ((y - band_y0) as usize) * w_usize;
 
         for x in gx0..gx1 {
             let local_x = x - gr.left;
             let cx = local_x / cell;
-            let sx = mouse_x + cx - LOUPE_HALF_CELLS;
-            let in_x_gridline = show_gridlines && (local_x % cell == 0);
+            let sx = mouse_x + cx - LOUPE_HALF_COLS;
+            let in_x_gridline = show_gridlines && (local_x % cell == 0) && local_x > 0;
 
             let mut px_col = if sx >= 0 && sx < width && sy >= 0 && sy < height {
                 let off = ((sy as usize) * w_usize + (sx as usize)) * 4;
                 if off + 4 <= orig_bgra.len() {
                     u32::from_le_bytes([orig_bgra[off], orig_bgra[off + 1], orig_bgra[off + 2], 0xFF])
                 } else {
-                    0xFF10_1216
+                    COL_LOUPE_GRID_BG
                 }
             } else {
-                0xFF10_1216
+                COL_LOUPE_GRID_BG
             };
 
             if in_x_gridline || in_y_gridline {
-                px_col = blend_u32(px_col, 0xFF00_0000, 64);
+                px_col = blend_u32(px_col, 0xFF00_0000, 56);
             }
-            dst[dst_row + x as usize] = px_col;
+
+            let near_x_edge =
+                local_x < corner_margin || local_x >= (gr.right - gr.left - corner_margin);
+            let idx = dst_row + x as usize;
+            if near_y_edge || near_x_edge {
+                let px = x as f32 + 0.5;
+                let d = sd_rounded_box(px - gr_cx, py - gr_cy, gr_hx, gr_hy, gr_r);
+                if d >= 0.5 {
+                    continue;
+                }
+                let outer_a = (0.5 - d).clamp(0.0, 1.0);
+                let inner_a = (-0.5 - d).clamp(0.0, 1.0);
+                let bordered = blend_u32_f(COL_LOUPE_GRID_BORDER, px_col, inner_a);
+                dst[idx] = blend_u32_f(dst[idx], bordered, outer_a);
+            } else {
+                dst[idx] = px_col;
+            }
         }
     }
 
-    // Crisp 1px border around the magnified grid.
-    draw_rect_outline_band(dst, width, band_y0, band_h, gr, COL_BADGE_BORDER);
-
-    // Center pixel target reticle (accent outer + white inner outline).
+    // 3. Dual-contrast center pixel reticle (1px dark outer + 1px white inner outline).
     let center_rect = RECT {
-        left: gr.left + LOUPE_HALF_CELLS * cell,
-        top: gr.top + LOUPE_HALF_CELLS * cell,
-        right: gr.left + (LOUPE_HALF_CELLS + 1) * cell,
-        bottom: gr.top + (LOUPE_HALF_CELLS + 1) * cell,
+        left: gr.left + LOUPE_HALF_COLS * cell,
+        top: gr.top + LOUPE_HALF_ROWS * cell,
+        right: gr.left + (LOUPE_HALF_COLS + 1) * cell,
+        bottom: gr.top + (LOUPE_HALF_ROWS + 1) * cell,
     };
     let outer_reticle = RECT {
         left: center_rect.left - 1,
@@ -1665,26 +1895,90 @@ fn draw_loupe_band(
         right: center_rect.right + 1,
         bottom: center_rect.bottom + 1,
     };
-    draw_rect_outline_band(dst, width, band_y0, band_h, outer_reticle, COL_BORDER_OUTLINE);
-    draw_rect_outline_band(dst, width, band_y0, band_h, center_rect, 0xFFFF_FFFF);
+    draw_rect_outline_band(dst, width, band_y0, band_h, outer_reticle, COL_RETICLE_OUTER);
+    draw_rect_outline_band(dst, width, band_y0, band_h, center_rect, COL_RETICLE_INNER);
 
-    // Color swatch box below the grid.
+    // 4. Slightly rounded color swatch with crisp neutral hairline border.
     let sw = layout.swatch_rect;
     let swatch_u32 = 0xFF00_0000
         | ((swatch_rgb.0 as u32) << 16)
         | ((swatch_rgb.1 as u32) << 8)
         | (swatch_rgb.2 as u32);
+    let sw_hx = (sw.right - sw.left).max(1) as f32 * 0.5;
+    let sw_hy = (sw.bottom - sw.top).max(1) as f32 * 0.5;
+    let sw_cx = (sw.left + sw.right) as f32 * 0.5;
+    let sw_cy = (sw.top + sw.bottom) as f32 * 0.5;
+    let sw_r = layout.swatch_radius.min(sw_hx).min(sw_hy).max(1.0);
+
     let sy0 = sw.top.max(band_y0);
     let sy1 = sw.bottom.min(band_y1);
     let sx0 = sw.left.clamp(0, width);
     let sx1 = sw.right.clamp(0, width);
     for y in sy0..sy1 {
+        let py = y as f32 + 0.5;
         let row = ((y - band_y0) as usize) * w_usize;
         for x in sx0..sx1 {
-            dst[row + x as usize] = swatch_u32;
+            let px = x as f32 + 0.5;
+            let d = sd_rounded_box(px - sw_cx, py - sw_cy, sw_hx, sw_hy, sw_r);
+            if d >= 0.5 {
+                continue;
+            }
+            let outer_a = (0.5 - d).clamp(0.0, 1.0);
+            let inner_a = (-0.5 - d).clamp(0.0, 1.0);
+            let bordered = blend_u32_f(COL_LOUPE_SWATCH_BORDER, swatch_u32, inner_a);
+            let idx = row + x as usize;
+            dst[idx] = blend_u32_f(dst[idx], bordered, outer_a);
         }
     }
-    draw_rect_outline_band(dst, width, band_y0, band_h, sw, 0xFFD0_D8E4);
+}
+
+unsafe fn draw_loupe_hint_segments(
+    hdc: HDC,
+    font_key: HFONT,
+    font_desc: HFONT,
+    rect: RECT,
+    gap_key: i32,
+    gap_dot: i32,
+    segments: &[(&str, bool)],
+) {
+    let mut x = rect.left;
+    let mut prev_was_dot = false;
+    for (idx, &(text, is_key)) in segments.iter().enumerate() {
+        let is_dot = text == "·";
+        if idx > 0 {
+            x += if is_dot || prev_was_dot {
+                gap_dot
+            } else {
+                gap_key
+            };
+        }
+        if x >= rect.right {
+            break;
+        }
+        let font = if is_key { font_key } else { font_desc };
+        let col = if is_key {
+            COL_TEXT_SECONDARY
+        } else {
+            COL_HINT_DESC
+        };
+        let seg_w = measure_text_width(hdc, font, text);
+        let seg_r = (x + seg_w + 2).min(rect.right);
+        draw_text_line(
+            hdc,
+            font,
+            col,
+            RECT {
+                left: x,
+                top: rect.top,
+                right: seg_r,
+                bottom: rect.bottom,
+            },
+            text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        x += seg_w;
+        prev_was_dot = is_dot;
+    }
 }
 
 fn draw_rect_outline_band(

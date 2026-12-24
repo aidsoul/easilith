@@ -26,6 +26,8 @@ pub(super) const MODULE_DOT_CX: i32 = 261;
 pub(super) const MODULE_TEXT_LEFT: i32 = 274;
 pub(super) const MODULE_TOGGLE_RIGHT: i32 = 760;
 pub(super) const MODULE_CHEVRON_CX: i32 = 776;
+pub(super) const CATEGORY_TOP_PAD: i32 = 14;
+pub(super) const CATEGORY_BOTTOM_PAD: i32 = 14;
 pub(super) const BOTTOM_SCROLL_PAD: i32 = 24;
 
 pub(super) const CURSOR_INTERVAL_PRESETS: [u64; 4] = [8, 16, 32, 64];
@@ -173,6 +175,7 @@ pub(super) struct ShellLayout {
     pub(super) header_rect: RECT,
     pub(super) header_divider_y: i32,
     pub(super) viewport_rect: RECT,
+    pub(super) category_viewport_bottom: i32,
     // Sidebar controls
     pub(super) search_box: RECT,
     pub(super) btn_search_clear: RECT,
@@ -224,6 +227,7 @@ impl ShellLayout {
                 WINDOW_LOGICAL_W - SIDEBAR_LOGICAL_W - 1,
                 WINDOW_LOGICAL_H - HEADER_LOGICAL_H - 1,
             ),
+            category_viewport_bottom: s(WINDOW_LOGICAL_H - CATEGORY_BOTTOM_PAD),
             search_box: rect(12, 56, 192, 30),
             btn_search_clear: rect(180, 60, 22, 22),
             nav_categories,
@@ -279,16 +283,17 @@ impl ShellLayout {
     }
 
     pub(super) fn category_content_height(&self, row_count: usize) -> i32 {
-        if row_count == 0 {
-            self.scale(16 + 88 + BOTTOM_SCROLL_PAD)
+        let card_h = if row_count == 0 {
+            88
         } else {
-            let card_h = 6 + (row_count as i32) * MODULE_ROW_H + 6;
-            self.scale(16 + card_h + BOTTOM_SCROLL_PAD)
-        }
+            6 + (row_count as i32) * MODULE_ROW_H + 6
+        };
+        // Leave 16px blank space below the rounded card bottom (inside the 14px viewport mask clearance).
+        self.scale(CATEGORY_TOP_PAD + card_h + 16)
     }
 
     pub(super) fn category_card_rect(&self, row_count: usize, scroll_y: i32) -> RECT {
-        let top = self.scale(HEADER_LOGICAL_H + 16) - scroll_y;
+        let top = self.scale(HEADER_LOGICAL_H + CATEGORY_TOP_PAD) - scroll_y;
         let h = if row_count == 0 {
             self.scale(88)
         } else {
@@ -303,7 +308,8 @@ impl ShellLayout {
     }
 
     pub(super) fn category_row_rect(&self, idx: usize, scroll_y: i32) -> RECT {
-        let top = self.scale(HEADER_LOGICAL_H + 16 + 6 + (idx as i32) * MODULE_ROW_H) - scroll_y;
+        let top = self.scale(HEADER_LOGICAL_H + CATEGORY_TOP_PAD + 6 + (idx as i32) * MODULE_ROW_H)
+            - scroll_y;
         RECT {
             left: self.scale(MODULE_ROW_LEFT),
             top,
@@ -700,7 +706,7 @@ impl ModuleWindowLayout {
             ModuleId::AppProfiles => 634,
             ModuleId::ClipboardHistory => 390,
             ModuleId::ProcessKiller => 787,
-        };
+        } + 12;
         let total_content_h = s(footer_y + 30 + BOTTOM_SCROLL_PAD - HEADER_LOGICAL_H);
 
         // Unified right control edge: CARD_INNER_RIGHT = 780
@@ -886,8 +892,8 @@ impl ModuleWindowLayout {
             dpi,
             total_content_h,
             btn_breadcrumb_parent,
-            card_enable: rect(CONTENT_LEFT, 80, CONTENT_W, 46),
-            row_enable: rect(MODULE_ROW_LEFT, 84, 544, 38),
+            card_enable: rect(CONTENT_LEFT, 80, CONTENT_W, 48),
+            row_enable: rect(MODULE_ROW_LEFT, 84, 544, 40),
             // TitlebarGestures
             card_titlebar: rect(CONTENT_LEFT, 164, CONTENT_W, 92),
             row_middle_click: rect(MODULE_ROW_LEFT, 168, 544, 38),
@@ -938,7 +944,7 @@ impl ModuleWindowLayout {
                 524,
                 (MODULE_EXCLUSIONS_VISIBLE_ROWS as i32) * LIST_ROW_STRIDE,
             ),
-            btn_refresh_exes: rect(698, 465, 82, 22), // ends 780
+            btn_refresh_exes: rect(756, 464, 24, 24), // square icon button, ends 780
             // Screenshots
             card_shots_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 226),
             row_shots_clipboard: rect(MODULE_ROW_LEFT, 168, 544, 34),
@@ -1086,7 +1092,7 @@ impl ModuleWindowLayout {
                 (APP_PROFILES_VISIBLE_ROWS as i32) * PROFILE_ROW_STRIDE,
             ),
             card_profiles_add: rect(CONTENT_LEFT, 400, CONTENT_W, 218),
-            btn_profiles_refresh: rect(698, 408, 82, 22),
+            btn_profiles_refresh: rect(756, 407, 24, 24), // square icon button, ends 780
             // ClipboardHistory
             card_clip_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 78),
             row_clip_max_items: rect(MODULE_ROW_LEFT, 168, 544, 34),
@@ -1119,7 +1125,7 @@ impl ModuleWindowLayout {
                 524,
                 (MODULE_EXCLUSIONS_VISIBLE_ROWS as i32) * LIST_ROW_STRIDE,
             ),
-            btn_pk_refresh_exes: rect(698, 493, 82, 22), // ends 780
+            btn_pk_refresh_exes: rect(756, 492, 24, 24), // square icon button, ends 780
             card_pk_info: rect(CONTENT_LEFT, 709, CONTENT_W, 62),
             btn_pk_launch_picker: rect(378, footer_y, 156, 30),
             // Running windows picker
@@ -1285,12 +1291,12 @@ impl HistoryWindowLayout {
             client_h: s(580),
             dpi,
             btn_bulk_delete: rect(422, 16, 118, 24),
-            search_box: rect(20, 64, 322, 26),
-            btn_search_clear: rect(320, 67, 20, 20),
-            btn_refresh: rect(350, 64, 84, 26),
+            search_box: rect(20, 64, 380, 26),
+            btn_search_clear: rect(378, 67, 20, 20),
+            btn_refresh: rect(408, 64, 26, 26),
             btn_open_dir: rect(440, 64, 100, 26),
-            viewport: rect(20, 100, 520, 444),
-            status_rect: rect(20, 552, 520, 18),
+            viewport: rect(20, 100, 534, 440),
+            status_rect: rect(20, 553, 520, 18),
         }
     }
 

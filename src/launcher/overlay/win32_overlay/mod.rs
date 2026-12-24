@@ -19,10 +19,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
     EndPaint, FillRect, GdiFlush, GetMonitorInfoW, IntersectClipRect, MonitorFromPoint, RestoreDC,
-    SaveDC, ScreenToClient, SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    SaveDC, ScreenToClient, SelectObject, SetBkMode, SetViewportOrgEx, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
 use windows::Win32::System::DataExchange::{
@@ -89,6 +89,7 @@ struct OverlayFonts {
     item_name_bold: HFONT,
     item_sub: HFONT,
     footer: HFONT,
+    footer_key: HFONT,
 }
 
 impl OverlayFonts {
@@ -102,6 +103,7 @@ impl OverlayFonts {
             item_name_bold: create_ui_font(dpi, 10, 700, body),
             item_sub: create_ui_font(dpi, 8, 400, body),
             footer: create_ui_font(dpi, 8, 400, body),
+            footer_key: create_ui_font(dpi, 8, 600, body),
         }
     }
 
@@ -113,6 +115,7 @@ impl OverlayFonts {
             &mut self.item_name_bold,
             &mut self.item_sub,
             &mut self.footer,
+            &mut self.footer_key,
         ] {
             if !f.0.is_null() {
                 let _ = DeleteObject(*f);
@@ -174,7 +177,7 @@ impl OverlayLayeredSurface {
             self.caret_brush = CreateSolidBrush(COL_ACCENT);
         }
         if self.sel_brush.0.is_null() {
-            self.sel_brush = CreateSolidBrush(COLORREF(crate::ui_common::rgb(36, 78, 112)));
+            self.sel_brush = CreateSolidBrush(COL_CAPTURE_BG);
         }
         if self.w == w && self.h == h && !self.dib_bmp.0.is_null() && !self.bits_ptr.is_null() {
             return true;
@@ -292,6 +295,9 @@ struct OverlayState {
     open_windows: Vec<OpenWindowEntry>,
     bookmark_cache: BookmarkSessionCache,
     running_procs: Option<Vec<RunningProcessEntry>>,
+    app_exe_cache: HashMap<String, Option<String>>,
+    /// Per-visible-row `(is_running, can_kill)` snapshot computed in `refresh_results()`.
+    row_run_states: Vec<(bool, bool)>,
     query_history: VecDeque<String>,
     history_cursor: Option<usize>,
     history_draft: String,
@@ -351,6 +357,8 @@ impl OverlayState {
             open_windows: Vec::new(),
             bookmark_cache: BookmarkSessionCache::new(),
             running_procs: None,
+            app_exe_cache: HashMap::new(),
+            row_run_states: Vec::new(),
             query_history: VecDeque::with_capacity(16),
             history_cursor: None,
             history_draft: String::new(),
@@ -369,6 +377,63 @@ impl OverlayState {
             cur_w: scale(OVERLAY_WIDTH_DIP, dpi),
             cur_h: scale(SEARCH_BAR_H_DIP + FOOTER_H_DIP, dpi),
         }
+    }
+
+    #[inline]
+    fn shadow_margins(&self) -> (i32, i32, i32) {
+        let dpi = self.dpi;
+        (
+            scale(SHADOW_PAD_X_DIP, dpi),
+            scale(SHADOW_PAD_TOP_DIP, dpi),
+            scale(SHADOW_PAD_BOTTOM_DIP, dpi),
+        )
+    }
+
+    #[inline]
+    fn pt_in_card(&self, mx: i32, my: i32) -> bool {
+        mx >= 0 && my >= 0 && mx < self.cur_w && my < self.cur_h
+    }
+
+    fn resolve_desktop_app_exe_fold(&mut self, path_orig: &str) -> Option<String> {
+        if let Some(cached) = self.app_exe_cache.get(path_orig) {
+            return cached.clone();
+        }
+        const MAX_APP_EXE_CACHE: usize = 32;
+        if self.app_exe_cache.len() >= MAX_APP_EXE_CACHE {
+            self.app_exe_cache.clear();
+        }
+        let p = Path::new(path_orig);
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let resolved = if ext.eq_ignore_ascii_case("exe") {
+            p.file_name().map(|n| fold_lower(&n.to_string_lossy()))
+        } else if ext.eq_ignore_ascii_case("lnk") {
+            crate::launcher::crawler::read_lnk_target_no_resolve(p).and_then(|t| {
+                let tp = Path::new(&t);
+                if tp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                {
+                    tp.file_name().map(|n| fold_lower(&n.to_string_lossy()))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        self.app_exe_cache
+            .insert(path_orig.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn can_kill_selected(&self) -> bool {
+        if self.action_target.is_some() {
+            return false;
+        }
+        self.row_run_states
+            .get(self.selected_idx)
+            .is_some_and(|&(_, can_kill)| can_kill)
     }
 
     unsafe fn update_dpi(&mut self, new_dpi: i32) {
@@ -668,8 +733,20 @@ impl OverlayState {
         let now = now_unix_secs();
         let trimmed = self.query.trim();
 
-        if let Some(ref target) = self.action_target {
-            self.results = build_action_menu_results(target);
+        let action_target_opt = self.action_target.clone();
+        if let Some(ref target) = action_target_opt {
+            let killable = match target.kind {
+                ItemKind::OpenWindow => target.window_hwnd != 0,
+                ItemKind::DesktopApp => self
+                    .resolve_desktop_app_exe_fold(&target.path_orig)
+                    .is_some_and(|exe_fold| {
+                        self.running_procs
+                            .as_deref()
+                            .is_some_and(|procs| procs.iter().any(|p| p.exe_fold == exe_fold))
+                    }),
+                _ => false,
+            };
+            self.results = build_action_menu_results(target, killable);
         } else if self.is_help_active() {
             self.results = build_help_prefix_results();
         } else if trimmed.is_empty() {
@@ -777,6 +854,31 @@ impl OverlayState {
         } else if self.selected_idx >= self.results.len() {
             self.selected_idx = self.results.len() - 1;
         }
+        self.row_run_states.clear();
+        let n = self.results.len();
+        self.row_run_states.reserve(n);
+        for i in 0..n {
+            let st = match self.results[i].kind {
+                ItemKind::OpenWindow => (true, self.results[i].window_hwnd != 0),
+                ItemKind::DesktopApp => {
+                    let path = self.results[i].path_orig.clone();
+                    match self.resolve_desktop_app_exe_fold(&path) {
+                        Some(exe_fold) => {
+                            let in_procs = self
+                                .running_procs
+                                .as_deref()
+                                .is_some_and(|procs| procs.iter().any(|p| p.exe_fold == exe_fold));
+                            let in_wins =
+                                self.open_windows.iter().any(|w| w.exe_fold == exe_fold);
+                            (in_procs || in_wins, in_procs)
+                        }
+                        None => (false, false),
+                    }
+                }
+                _ => (false, false),
+            };
+            self.row_run_states.push(st);
+        }
         self.hovered_idx = None;
     }
 
@@ -850,8 +952,8 @@ pub fn run_overlay_thread(
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
-            OVERLAY_WIDTH_DIP,
-            SEARCH_BAR_H_DIP + FOOTER_H_DIP,
+            OVERLAY_WIDTH_DIP + SHADOW_PAD_X_DIP * 2,
+            SEARCH_BAR_H_DIP + FOOTER_H_DIP + SHADOW_PAD_TOP_DIP + SHADOW_PAD_BOTTOM_DIP,
             HWND::default(),
             None,
             hinst,
@@ -933,10 +1035,11 @@ unsafe fn show_overlay(hwnd: HWND, cell: &RefCell<OverlayState>) {
         (GetDpiForWindow(hwnd) as i32).max(96)
     };
 
-    // Collect open top-level windows strictly on demand while overlay is shown (zero background RAM).
+    // Collect open windows & running processes strictly on demand (zero background RAM).
     let open_windows = collect_open_windows(hwnd.0 as isize);
+    let running_procs = commands::collect_running_processes();
 
-    let (x, y, w, h) = {
+    let (win_x, win_y, win_w, win_h) = {
         let mut state = cell.borrow_mut();
         state.query.clear();
         state.caret_char = 0;
@@ -951,7 +1054,8 @@ unsafe fn show_overlay(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.help_btn_hovered = false;
         state.help_btn_pressed = false;
         state.action_target = None;
-        state.running_procs = None;
+        state.running_procs = Some(running_procs);
+        state.app_exe_cache.clear();
         state.history_cursor = None;
         state.history_draft.clear();
         state.open_windows = open_windows;
@@ -959,6 +1063,7 @@ unsafe fn show_overlay(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.update_dpi(mon_dpi);
         state.refresh_results();
         let (w, h) = state.compute_height_and_slots();
+        let (pad_x, pad_top, pad_bottom) = state.shadow_margins();
 
         let work_w = (work.right - work.left).max(w);
         let work_h = (work.bottom - work.top).max(h);
@@ -977,19 +1082,19 @@ unsafe fn show_overlay(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.dragging = false;
         state.drag_moved = false;
         state.visible = true;
-        (x, y, w, h)
+        (x - pad_x, y - pad_top, w + pad_x * 2, h + pad_top + pad_bottom)
     };
 
-    // Render first anti-aliased rounded frame via UpdateLayeredWindow BEFORE revealing
+    // Render first anti-aliased rounded frame + soft shadow via UpdateLayeredWindow BEFORE revealing
     // so there is zero blank flash, with RefCell borrow dropped across all Win32 calls.
     present_layered(hwnd, cell);
     let _ = SetWindowPos(
         hwnd,
         HWND_TOPMOST,
-        x,
-        y,
-        w,
-        h,
+        win_x,
+        win_y,
+        win_w,
+        win_h,
         SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
     );
     force_foreground_focus(hwnd);
@@ -1056,6 +1161,10 @@ unsafe fn hide_and_drop(hwnd: HWND, cell: &RefCell<OverlayState>) {
         state.open_windows.shrink_to_fit();
         state.bookmark_cache.clear_and_shrink();
         state.running_procs = None;
+        state.app_exe_cache.clear();
+        state.app_exe_cache.shrink_to_fit();
+        state.row_run_states.clear();
+        state.row_run_states.shrink_to_fit();
         state.action_target = None;
         state.history_cursor = None;
         state.history_draft.clear();
@@ -1174,8 +1283,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 };
                 if let Some(sr) = suggested {
                     if !state.dragging {
-                        state.anchor_x = sr.left;
-                        state.anchor_y = sr.top;
+                        let dpi_for_pad = new_dpi.clamp(96, 384);
+                        state.anchor_x = sr.left + scale(SHADOW_PAD_X_DIP, dpi_for_pad);
+                        state.anchor_y = sr.top + scale(SHADOW_PAD_TOP_DIP, dpi_for_pad);
                     }
                 }
                 state.update_dpi(new_dpi);
@@ -1201,16 +1311,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
                     let (over_help, over_input) =
                         cell.try_borrow().map_or((false, false), |st| {
+                            let (pad_x, pad_top, _) = st.shadow_margins();
+                            let mx = pt.x - pad_x;
+                            let my = pt.y - pad_top;
+                            if !st.pt_in_card(mx, my) {
+                                return (false, false);
+                            }
                             let hb = st.help_button_rect();
-                            let in_help = pt.x >= hb.left
-                                && pt.x < hb.right
-                                && pt.y >= hb.top
-                                && pt.y < hb.bottom;
+                            let in_help = mx >= hb.left
+                                && mx < hb.right
+                                && my >= hb.top
+                                && my < hb.bottom;
                             let qr = st.query_rect();
-                            let in_input = pt.x >= qr.left
-                                && pt.x < qr.right
-                                && pt.y >= qr.top
-                                && pt.y < qr.bottom;
+                            let in_input = mx >= qr.left
+                                && mx < qr.right
+                                && my >= qr.top
+                                && my < qr.bottom;
                             (in_help, in_input)
                         });
                     let cur_id = if over_help {
@@ -1340,13 +1456,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if ctrl_only && vk == VK_K.0 {
-                let can_kill = {
-                    let state = cell.borrow();
-                    state
-                        .results
-                        .get(state.selected_idx)
-                        .is_some_and(|r| matches!(r.kind, ItemKind::OpenWindow | ItemKind::DesktopApp))
-                };
+                let can_kill = cell.borrow().can_kill_selected();
                 if can_kill {
                     execute_selected(hwnd, cell, LaunchMode::KillProcess);
                     return LRESULT(0);
@@ -1734,13 +1844,19 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (on_help, query_hit) = {
+            let raw_mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let raw_my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (mx, on_help, query_hit) = {
                 let state = cell.borrow();
+                let (pad_x, pad_top, _) = state.shadow_margins();
+                let mx = raw_mx - pad_x;
+                let my = raw_my - pad_top;
+                if !state.pt_in_card(mx, my) {
+                    return LRESULT(0);
+                }
                 let hb = state.help_button_rect();
                 if mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom {
-                    (true, None)
+                    (mx, true, None)
                 } else {
                     let qr = state.query_rect();
                     let qh = if !state.query.is_empty()
@@ -1758,7 +1874,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     } else {
                         None
                     };
-                    (false, qh)
+                    (mx, false, qh)
                 }
             };
             if on_help {
@@ -1788,17 +1904,23 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let raw_mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let raw_my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let shift = key_down(VK_SHIFT.0);
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
 
-            let (on_help, query_hit) = {
+            let (mx, my, on_help, query_hit) = {
                 let state = cell.borrow();
+                let (pad_x, pad_top, _) = state.shadow_margins();
+                let mx = raw_mx - pad_x;
+                let my = raw_my - pad_top;
+                if !state.pt_in_card(mx, my) {
+                    return LRESULT(0);
+                }
                 let hb = state.help_button_rect();
                 if mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom {
-                    (true, None)
+                    (mx, my, true, None)
                 } else {
                     let qr = state.query_rect();
                     let qh = if !state.query.is_empty()
@@ -1816,7 +1938,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     } else {
                         None
                     };
-                    (false, qh)
+                    (mx, my, false, qh)
                 }
             };
 
@@ -1873,8 +1995,15 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let raw_mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let raw_my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (pad_x, pad_top) = {
+                let state = cell.borrow();
+                let (px, pt, _) = state.shadow_margins();
+                (px, pt)
+            };
+            let mx = raw_mx - pad_x;
+            let my = raw_my - pad_top;
 
             let (help_pressed, help_hover_changed) = {
                 let mut state = cell.borrow_mut();
@@ -1955,8 +2084,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let _ = SetWindowPos(
                         hwnd,
                         HWND::default(),
-                        drag_pos.0,
-                        drag_pos.1,
+                        drag_pos.0 - pad_x,
+                        drag_pos.1 - pad_top,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1970,10 +2099,11 @@ unsafe extern "system" fn overlay_wnd_proc(
 
             let changed = {
                 let mut state = cell.borrow_mut();
+                let in_card = state.pt_in_card(mx, my);
                 let hb = state.help_button_rect();
                 let over_help =
-                    mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom;
-                let hit = if over_help {
+                    in_card && mx >= hb.left && mx < hb.right && my >= hb.top && my < hb.bottom;
+                let hit = if !in_card || over_help {
                     None
                 } else {
                     state
@@ -2001,10 +2131,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let raw_mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let raw_my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (toggled_help, clicked_row) = {
                 let mut state = cell.borrow_mut();
+                let (pad_x, pad_top, _) = state.shadow_margins();
+                let mx = raw_mx - pad_x;
+                let my = raw_my - pad_top;
                 let was_help_pressed = state.help_btn_pressed;
                 let was_selecting = state.text_selecting;
                 let moved = state.drag_moved;
@@ -2061,11 +2194,16 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
-            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let raw_mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let raw_my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = {
                 let mut state = cell.borrow_mut();
-                if state.action_target.is_some() {
+                let (pad_x, pad_top, _) = state.shadow_margins();
+                let mx = raw_mx - pad_x;
+                let my = raw_my - pad_top;
+                if !state.pt_in_card(mx, my) {
+                    false
+                } else if state.action_target.is_some() {
                     state.close_action_menu()
                 } else if let Some(slot) = state.row_slots.iter().find(|slot| {
                     mx >= slot.rect.left

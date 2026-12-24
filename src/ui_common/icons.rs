@@ -281,9 +281,23 @@ pub fn draw_icon_error(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: C
     canvas.draw_segment(cx + d, cy - d, cx - d, cy + d, stroke, col);
 }
 
+pub fn draw_icon_success(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let r = 8.5 * scale;
+    let stroke = (1.45 * scale).max(1.2);
+    canvas.draw_circle_ring(cx, cy, r, stroke, col);
+    let x0 = cx - 3.6 * scale;
+    let y0 = cy + 0.1 * scale;
+    let x1 = cx - 1.0 * scale;
+    let y1 = cy + 2.8 * scale;
+    let x2 = cx + 4.0 * scale;
+    let y2 = cy - 2.6 * scale;
+    canvas.draw_segment(x0, y0, x1, y1, stroke, col);
+    canvas.draw_segment(x1, y1, x2, y2, stroke, col);
+}
+
 /// Compact pushpin glyph used for Pin to Screen actions.
 pub fn draw_icon_pin(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let stroke = (1.25 * scale).max(1.1);
+    let stroke = (1.15 * scale).max(1.05);
     // Top cap
     canvas.draw_segment(
         cx - 3.0 * scale,
@@ -325,7 +339,7 @@ pub fn draw_icon_pin(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COL
 
 /// Compact text-scan frame glyph used for OCR actions.
 pub fn draw_icon_ocr(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let stroke = (1.2 * scale).max(1.05);
+    let stroke = (1.15 * scale).max(1.05);
     let r = 4.8 * scale;
     let arm = 2.4 * scale;
     // Four scan corner brackets
@@ -368,4 +382,21 @@ pub fn draw_icon_update(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: 
     canvas.draw_segment(cx - half_w, tick_y, cx - half_w, base_y, stroke, col);
     canvas.draw_segment(cx - half_w, base_y, cx + half_w, base_y, stroke, col);
     canvas.draw_segment(cx + half_w, base_y, cx + half_w, tick_y, stroke, col);
+}
+
+/// Compact circular refresh arrow glyph for reload buttons.
+pub fn draw_icon_refresh(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let stroke = (1.25 * scale).max(1.1);
+    let r = 4.2 * scale;
+    // Circular arc from +35° (bottom-right) sweeping 290° clockwise to 325° (top-right).
+    let start_rad = 35.0_f32.to_radians();
+    let sweep_rad = 290.0_f32.to_radians();
+    canvas.draw_arc(cx, cy, r, start_rad, sweep_rad, stroke, col);
+
+    let end_rad = start_rad + sweep_rad;
+    let ax = cx + end_rad.cos() * r;
+    let ay = cy + end_rad.sin() * r;
+    let barb = 2.6 * scale;
+    canvas.draw_segment(ax, ay, ax - barb, ay, stroke, col);
+    canvas.draw_segment(ax, ay, ax, ay - barb, stroke, col);
 }

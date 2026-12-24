@@ -1,21 +1,22 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    HOTKEYS_GROUP_PROCESS_KILLER,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, HOTKEYS_GROUP_PROCESS_KILLER,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{CaptureTarget, SharedSettingsCore, StatusKind, UiFonts};
 use super::super::virtual_list::{row_delete_btn_rect, InnerListId};
-use super::running_picker;
+use super::{
+    draw_clean_list_row_shapes, draw_info_note_icon, draw_info_note_text,
+    draw_refresh_icon_button, draw_row_delete_button, draw_section_header, running_picker,
+};
 use crate::ui_common::{
-    draw_bind_button_shape, draw_close_x, draw_subtle_button_shape, draw_text_line,
-    draw_toggle_row_shapes, pt_in_rect, Canvas, COL_ACCENT, COL_CARD, COL_CARD_BORDER,
-    COL_CARD_ROW_HOVER, COL_DANGER_BG, COL_DIVIDER, COL_SEGMENT_WELL, COL_TEXT_DIM,
-    COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_bind_button_shape_ex, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
+    COL_ACCENT, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_TEXT_DIM, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use crate::window_memory::list_running_window_exes;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
 pub(in crate::settings_ui) fn hit_test(
@@ -87,6 +88,9 @@ pub(in crate::settings_ui) fn tooltip_at(
             "Показывать короткое уведомление после завершения процесса или при отказе в доступе.",
             lay.row_pk_show_toast,
         );
+    }
+    if pt_in_rect(lay.btn_pk_refresh_exes, x, y) {
+        return out("Обновить", lay.btn_pk_refresh_exes);
     }
     if pt_in_rect(lay.btn_pk_launch_picker, x, y) {
         return out(
@@ -196,15 +200,17 @@ pub(in crate::settings_ui) fn draw_shapes(
         let row = sr(lay.pk_hotkey_rows[pos]);
         let btn = sr(lay.btn_pk_hotkeys[pos]);
         let idx = action.index();
+        let assigned = core.draft_cfg.hotkey_for_action(action).is_some();
         if pos > 0 {
             canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), row.top, COL_DIVIDER);
         }
-        draw_bind_button_shape(
+        draw_bind_button_shape_ex(
             canvas,
             btn,
             sf(4.0),
             border_w,
             mod_on,
+            assigned,
             core.capturing == Some(CaptureTarget::Hotkey(idx)),
             view.hovered == Some(ModuleHitTarget::BindHotkey(idx)),
             view.pressed == Some(ModuleHitTarget::BindHotkey(idx)),
@@ -230,36 +236,16 @@ pub(in crate::settings_ui) fn draw_shapes(
         Some((COL_CARD_BORDER, border_w)),
     );
 
+    let first_vis = view.list_pk_protected.first_visible();
     for abs_idx in view.list_pk_protected.visible_range() {
         let row = sr(view.list_pk_protected.row_rect(abs_idx));
         let rm_rect = row_delete_btn_rect(row, dpi);
         let rm_hov = view.hovered == Some(ModuleHitTarget::RemovePkProtected(abs_idx));
         let row_hov =
             rm_hov || view.hovered == Some(ModuleHitTarget::HoverPkProtectedRow(abs_idx));
-        canvas.draw_rounded_box(
-            row,
-            sf(4.0),
-            if row_hov {
-                COL_CARD_ROW_HOVER
-            } else {
-                COL_SEGMENT_WELL
-            },
-            Some((COL_CARD_BORDER, border_w)),
-        );
-        if rm_hov {
-            canvas.draw_rounded_box(rm_rect, sf(4.0), COL_DANGER_BG, None);
-        }
-        draw_close_x(
-            canvas,
-            (rm_rect.left + rm_rect.right) as f32 * 0.5,
-            (rm_rect.top + rm_rect.bottom) as f32 * 0.5,
-            sf(0.85),
-            if rm_hov {
-                COL_TEXT_PRIMARY
-            } else {
-                COL_TEXT_MUTED
-            },
-        );
+        let div_y = (abs_idx > first_vis).then_some(row.top - s(1));
+        draw_clean_list_row_shapes(canvas, row, div_y, sf(4.0), row_hov, false);
+        draw_row_delete_button(canvas, rm_rect, sf(4.0), sf(0.85), rm_hov);
     }
     view.list_pk_protected.draw_scrollbar(
         canvas,
@@ -274,10 +260,11 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(481), COL_DIVIDER);
 
-    draw_subtle_button_shape(
+    draw_refresh_icon_button(
         canvas,
         sr(lay.btn_pk_refresh_exes),
         sf(4.0),
+        sf(0.95),
         border_w,
         view.hovered == Some(ModuleHitTarget::RefreshPkRunningExes),
         view.pressed == Some(ModuleHitTarget::RefreshPkRunningExes),
@@ -290,13 +277,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         ModuleHitTarget::AddPkRunningProtected,
     );
 
-    // Card 3: Built-in safety note
-    canvas.draw_rounded_box(
-        sr(lay.card_pk_info),
-        sf(8.0),
-        COL_CARD,
-        Some((COL_CARD_BORDER, border_w)),
-    );
+    draw_info_note_icon(canvas, lay, dy, lay.card_pk_info);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -313,35 +294,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let mod_on = core.draft_cfg.enable_process_killer_module;
 
     // Section 1 header
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(510),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Горячие клавиши и уведомления",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(510),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
-        if mod_on {
-            "Нажмите на комбинацию для смены"
-        } else {
-            "Отключается вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Нажмите для смены"),
     );
 
     // Hotkey rows
@@ -371,10 +332,18 @@ pub(in crate::settings_ui) unsafe fn draw_text(
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        let (text_col, label) = if is_capturing {
-            (COL_ACCENT, "Нажмите клавиши…".to_string())
+        let assigned = core.draft_cfg.hotkey_for_action(action).is_some();
+        let (btn_font, text_col, label) = if is_capturing {
+            (fonts.small, COL_ACCENT, "Нажмите клавиши…".to_string())
+        } else if !assigned {
+            (
+                fonts.small,
+                COL_TEXT_MUTED,
+                core.draft_cfg.hotkey_label_for_action(action),
+            )
         } else {
             (
+                fonts.keycap,
                 if mod_on {
                     COL_TEXT_PRIMARY
                 } else {
@@ -385,11 +354,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         };
         draw_text_line(
             mem_dc,
-            if is_capturing {
-                fonts.small
-            } else {
-                fonts.keycap
-            },
+            btn_font,
             text_col,
             btn,
             &label,
@@ -419,32 +384,16 @@ pub(in crate::settings_ui) unsafe fn draw_text(
 
     // Section 2 header: Protected processes
     let total = core.draft_cfg.process_killer_protected_exes.len();
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(292),
-            right: s(560),
-            bottom: sy(310),
-        },
-        "Защищённые процессы",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let count_label = format!("{}", total);
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(560),
-            top: sy(292),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(310),
-        },
-        &count_label,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        lay,
+        fonts,
+        dy,
+        292,
+        310,
+        "Защищённые процессы",
+        Some(&count_label),
     );
 
     if total == 0 {
@@ -497,18 +446,6 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         "Добавить из открытых окон",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        if view.hovered == Some(ModuleHitTarget::RefreshPkRunningExes) {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_SECONDARY
-        },
-        btn_ref,
-        "Обновить",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 
     let count_rect = RECT {
         left: s(560),
@@ -525,26 +462,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         Some(count_rect),
     );
 
-    // Card 3: Built-in safety note
-    let card_info = sr(lay.card_pk_info);
-    let info_lines = [
-        "Системные процессы (explorer.exe, dwm.exe, easilith.exe и др.) защищены автоматически.",
-        "Зависшие окна (DWM Ghost) и UWP-приложения распознаются без сканирования системы.",
-    ];
-    for (idx, line) in info_lines.iter().enumerate() {
-        let top = card_info.top + s(10 + (idx as i32) * 22);
-        draw_text_line(
-            mem_dc,
-            fonts.small,
-            COL_TEXT_MUTED,
-            RECT {
-                left: s(CARD_INNER_LEFT),
-                top,
-                right: s(CARD_INNER_RIGHT),
-                bottom: top + s(20),
-            },
-            line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    }
+    let info_text = "Системные процессы (explorer.exe, dwm.exe, easilith.exe и др.) защищены автоматически.\n\
+        Зависшие окна (DWM Ghost) и UWP-приложения распознаются без сканирования системы.";
+    draw_info_note_text(mem_dc, lay, fonts, dy, lay.card_pk_info, info_text);
 }

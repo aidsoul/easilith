@@ -8,10 +8,12 @@ use super::state::{
 use crate::ipc;
 use crate::screenshots::io;
 use crate::ui_common::{
-    color, draw_icon_folder, draw_text_line, pt_in_rect, Canvas, COL_ACCENT, COL_BG, COL_BTN_BG,
-    COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
-    COL_PRIMARY_BG, COL_PRIMARY_HOVER, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED,
-    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    color, draw_icon_folder, draw_text_line, measure_text_width, pt_in_rect, Canvas, COL_ACCENT,
+    COL_ACCENT_HOVER, COL_BG, COL_BTN_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER,
+    COL_CANVAS_BG, COL_CAPTURE_BG, COL_CARD, COL_CARD_BORDER, COL_CHECKER_A, COL_CHECKER_B,
+    COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT, COL_HOVER_ALPHA, COL_IMAGE_BORDER, COL_MENU_BG,
+    COL_MENU_BORDER, COL_OVERLAY_LIGHT, COL_PRIMARY_BG, COL_PRIMARY_HOVER, COL_SEGMENT_WELL,
+    COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -308,27 +310,34 @@ impl EditorState {
             }
         }
 
-        self.ui_canvas.reset(w, h, color(20, 20, 24));
+        self.ui_canvas.reset(w, h, COL_CANVAS_BG);
 
         let header_h = self.toolbar.header_rect.bottom;
         let row1_h = self.s(HEADER_ROW1_DP);
         let scale_f = self.dpi as f32 / 96.0;
 
         // 1. Viewport pass FIRST so zoomed canvas & gizmos are cleanly occluded by header/status chrome.
-        let frame_rect = RECT {
-            left: (self.fit_rect.left - 1).max(self.viewport_rect.left),
-            top: (self.fit_rect.top - 1).max(self.viewport_rect.top),
-            right: (self.fit_rect.right + 1).min(self.viewport_rect.right),
-            bottom: (self.fit_rect.bottom + 1).min(self.viewport_rect.bottom),
+        let inner_rect = RECT {
+            left: self.fit_rect.left.max(self.viewport_rect.left),
+            top: self.fit_rect.top.max(self.viewport_rect.top),
+            right: self.fit_rect.right.min(self.viewport_rect.right),
+            bottom: self.fit_rect.bottom.min(self.viewport_rect.bottom),
         };
-        if frame_rect.right > frame_rect.left && frame_rect.bottom > frame_rect.top {
-            self.ui_canvas.draw_rounded_box(
-                frame_rect,
-                0.0,
-                color(14, 14, 18),
-                Some((COL_CARD_BORDER, 1.0)),
-            );
+        if inner_rect.right > inner_rect.left && inner_rect.bottom > inner_rect.top {
+            self.ui_canvas.fill_rect(inner_rect, COL_CANVAS_BG);
         }
+        let frame_rect = RECT {
+            left: self.fit_rect.left - 1,
+            top: self.fit_rect.top - 1,
+            right: self.fit_rect.right + 1,
+            bottom: self.fit_rect.bottom + 1,
+        };
+        draw_clipped_frame(
+            &mut self.ui_canvas,
+            frame_rect,
+            self.viewport_rect,
+            COL_IMAGE_BORDER,
+        );
 
         let display_pixels: &[u32] =
             if self.needs_composite(true) && !self.comp_canvas.pixels.is_empty() {
@@ -391,8 +400,8 @@ impl EditorState {
             self.ui_canvas.draw_rounded_box(
                 badge_r,
                 self.sf(5.0),
-                color(22, 22, 28),
-                Some((color(92, 92, 108), self.sf(1.0).max(1.0))),
+                COL_MENU_BG,
+                Some((COL_MENU_BORDER, self.sf(1.0).max(1.0))),
             );
             self.toolbar.crop_badge_rect = Some(badge_r);
             self.toolbar.crop_badge_text = badge_txt;
@@ -423,7 +432,7 @@ impl EditorState {
             self.ui_canvas.draw_rounded_box(
                 card,
                 self.sf(10.0),
-                color(26, 26, 32),
+                COL_CARD,
                 Some((COL_CARD_BORDER, self.sf(1.0).max(1.0))),
             );
             if !self.welcome_icon_rgba.is_empty() && self.welcome_icon_size > 0 {
@@ -442,7 +451,7 @@ impl EditorState {
         // 2. Chrome pass (Header + Status bar backgrounds & dividers cover anything outside viewport)
         self.ui_canvas
             .draw_rounded_box(self.toolbar.header_rect, 0.0, COL_BG, None);
-        self.ui_canvas.draw_hline(0, w, row1_h, color(42, 42, 48));
+        self.ui_canvas.draw_hline(0, w, row1_h, COL_DIVIDER);
         self.ui_canvas.draw_hline(0, w, header_h - 1, COL_DIVIDER);
 
         self.ui_canvas
@@ -450,7 +459,13 @@ impl EditorState {
         self.ui_canvas
             .draw_hline(0, w, self.toolbar.status_rect.top, COL_DIVIDER);
 
-        for sep_x in [self.toolbar.crop_sep_x, self.toolbar.file_sep_x] {
+        for sep_x in [
+            self.toolbar.tool_sep1_x,
+            self.toolbar.tool_sep2_x,
+            self.toolbar.crop_sep_x,
+            self.toolbar.file_sep_x,
+            self.toolbar.del_sep_x,
+        ] {
             if sep_x > 0 {
                 let sep_r = RECT {
                     left: sep_x,
@@ -459,7 +474,7 @@ impl EditorState {
                     bottom: row1_h - self.s(8),
                 };
                 self.ui_canvas
-                    .draw_rounded_box(sep_r, 0.0, color(54, 54, 62), None);
+                    .draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
             }
         }
         for sep_x in [self.toolbar.cut_sep_x, self.toolbar.resize_sep_x] {
@@ -471,7 +486,7 @@ impl EditorState {
                     bottom: header_h - self.s(6),
                 };
                 self.ui_canvas
-                    .draw_rounded_box(sep_r, 0.0, color(54, 54, 62), None);
+                    .draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
             }
         }
 
@@ -492,22 +507,21 @@ impl EditorState {
             match hit {
                 ToolbarHit::Tool(tool) => {
                     let active = !crop_active && self.tool == tool;
-                    let fill = if active {
-                        COL_PRIMARY_BG
+                    if active {
+                        self.ui_canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
                     } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     let icon_col = if active {
                         color(255, 255, 255)
                     } else if crop_active {
@@ -518,22 +532,21 @@ impl EditorState {
                     draw_tool_glyph(&mut self.ui_canvas, rect, tool, scale_f, icon_col);
                 }
                 ToolbarHit::CropToggle => {
-                    let fill = if crop_active {
-                        COL_PRIMARY_BG
+                    if crop_active {
+                        self.ui_canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
                     } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if crop_active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     let icon_cx = (rect.left + rect.right) as f32 * 0.5;
                     let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
                     let icon_col = if crop_active || hovered {
@@ -544,22 +557,21 @@ impl EditorState {
                     draw_crop_glyph(&mut self.ui_canvas, icon_cx, icon_cy, scale_f, icon_col);
                 }
                 ToolbarHit::TransformToggle => {
-                    let fill = if resize_active {
-                        COL_PRIMARY_BG
+                    if resize_active {
+                        self.ui_canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
                     } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if resize_active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     let icon_cx = (rect.left + rect.right) as f32 * 0.5;
                     let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
                     let icon_col = if resize_active || hovered {
@@ -590,7 +602,7 @@ impl EditorState {
                                 && rs.active_field == ResizeField::Height)
                     });
                     let fill = if is_active {
-                        color(22, 24, 32)
+                        COL_SEGMENT_WELL
                     } else {
                         COL_CARD
                     };
@@ -670,7 +682,6 @@ impl EditorState {
                 | ToolbarHit::FlipV
                 | ToolbarHit::ResizeScale(_)
                 | ToolbarHit::ResizeCancel
-                | ToolbarHit::Copy
                 | ToolbarHit::WelcomeOpen
                 | ToolbarHit::WelcomeBlank => {
                     let fill = if hovered { COL_BTN_HOVER } else { COL_BTN_BG };
@@ -682,28 +693,38 @@ impl EditorState {
                     self.ui_canvas
                         .draw_rounded_box(rect, radius, fill, Some((border, bw)));
                 }
+                ToolbarHit::Copy => {
+                    if hovered {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                }
                 ToolbarHit::OpenFile => {
-                    let fill = if hovered { COL_BTN_HOVER } else { COL_CARD };
-                    let border = if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                    if hovered {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     let cx = (rect.left + rect.right) as f32 * 0.5;
                     let cy = (rect.top + rect.bottom) as f32 * 0.5;
                     draw_icon_folder(&mut self.ui_canvas, cx, cy, scale_f * 0.9, COL_TEXT_PRIMARY);
                 }
                 ToolbarHit::PasteClipboard => {
-                    let fill = if hovered { COL_BTN_HOVER } else { COL_CARD };
-                    let border = if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                    if hovered {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     draw_paste_glyph(&mut self.ui_canvas, rect, scale_f, COL_TEXT_PRIMARY);
                 }
                 ToolbarHit::Color(idx) => {
@@ -721,41 +742,51 @@ impl EditorState {
                         self.ui_canvas
                             .draw_circle(cx, cy, r_outer, COL_BTN_BORDER_HOVER);
                     }
-                    self.ui_canvas
-                        .draw_circle(cx, cy, r_inner + 0.6, color(72, 72, 80));
+                    let ring_col = if is_dark_colorref(col) {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_BTN_BORDER_HOVER
+                    };
+                    let ring_r = if is_dark_colorref(col) {
+                        r_inner + self.sf(1.0).max(0.9)
+                    } else {
+                        r_inner + 0.6
+                    };
+                    self.ui_canvas.draw_circle(cx, cy, ring_r, ring_col);
                     self.ui_canvas.draw_circle(cx, cy, r_inner, col);
                 }
                 ToolbarHit::Eyedropper => {
-                    let active = self.tool == Tool::Eyedropper || self.custom_color.is_some();
-                    let fill = if self.tool == Tool::Eyedropper {
-                        COL_PRIMARY_BG
+                    if self.tool == Tool::Eyedropper {
+                        self.ui_canvas.draw_rounded_box(
+                            rect,
+                            self.sf(4.0),
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
                     } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if self.tool == Tool::Eyedropper {
-                        COL_ACCENT
-                    } else if active {
-                        color(220, 224, 232)
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            self.sf(4.0),
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     if let Some(cc) = self.custom_color {
                         let cx = (rect.left + rect.right) as f32 * 0.5;
                         let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                        self.ui_canvas.draw_circle(cx, cy, self.sf(6.2), color(80, 80, 88));
+                        let ring_col = if is_dark_colorref(cc) {
+                            COL_TEXT_MUTED
+                        } else {
+                            COL_BTN_BORDER_HOVER
+                        };
+                        self.ui_canvas.draw_circle(cx, cy, self.sf(6.3), ring_col);
                         self.ui_canvas.draw_circle(cx, cy, self.sf(5.2), cc);
                     } else {
                         draw_tool_glyph(
                             &mut self.ui_canvas,
                             rect,
                             Tool::Eyedropper,
-                            scale_f * 0.85,
+                            scale_f * 0.88,
                             if self.tool == Tool::Eyedropper {
                                 color(255, 255, 255)
                             } else {
@@ -771,7 +802,7 @@ impl EditorState {
                         _ => false,
                     };
                     let fill = if active {
-                        color(36, 62, 86)
+                        COL_CAPTURE_BG
                     } else if hovered {
                         COL_BTN_HOVER
                     } else {
@@ -824,13 +855,14 @@ impl EditorState {
                     );
                 }
                 ToolbarHit::Undo => {
-                    let fill = if hovered && can_undo {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((COL_CARD_BORDER, bw)));
+                    if hovered && can_undo {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     draw_history_glyph(
                         &mut self.ui_canvas,
                         rect,
@@ -844,13 +876,14 @@ impl EditorState {
                     );
                 }
                 ToolbarHit::Redo => {
-                    let fill = if hovered && can_redo {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((COL_CARD_BORDER, bw)));
+                    if hovered && can_redo {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
                     draw_history_glyph(
                         &mut self.ui_canvas,
                         rect,
@@ -864,24 +897,24 @@ impl EditorState {
                     );
                 }
                 ToolbarHit::Delete => {
-                    let fill = if hovered && can_del {
-                        color(140, 42, 46)
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if hovered && can_del {
-                        color(220, 82, 86)
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                    if hovered && can_del {
+                        self.ui_canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_DANGER_TINT,
+                            0.24,
+                        );
+                    }
                     draw_delete_glyph(
                         &mut self.ui_canvas,
                         rect,
                         scale_f,
                         if can_del {
-                            color(248, 120, 120)
+                            if hovered {
+                                COL_TEXT_PRIMARY
+                            } else {
+                                COL_ERROR_TEXT
+                            }
                         } else {
                             COL_TEXT_DIM
                         },
@@ -945,7 +978,7 @@ impl EditorState {
                         rect.left,
                         rect.top + sep_pad,
                         rect.bottom - sep_pad,
-                        color(115, 185, 248),
+                        COL_ACCENT_HOVER,
                     );
                     let cx = (rect.left + rect.right) as f32 * 0.5;
                     let cy = (rect.top + rect.bottom) as f32 * 0.5;
@@ -1169,11 +1202,6 @@ impl EditorState {
                         } else {
                             format!("Выбран: {} · тяните за маркеры · Del — удалить", kind)
                         }
-                    } else if avail_hint_w >= self.s(280) {
-                        format!(
-                            "{} · C — обрезка · Пробел+ЛКМ — рука",
-                            self.tool.display_name()
-                        )
                     } else {
                         self.tool.display_name().to_string()
                     };
@@ -1564,7 +1592,6 @@ impl EditorState {
 
             // Status bar text
             let st_rect = self.toolbar.status_rect;
-            let dirty_dot = if self.dirty_since_save { " •" } else { "" };
             let left_info = if self.tool == Tool::Eyedropper
                 && pt_in_rect(self.fit_rect, self.mouse_x, self.mouse_y)
             {
@@ -1582,16 +1609,10 @@ impl EditorState {
                     let b = (c.0 >> 16) & 0xFF;
                     format!("Пипетка · #{r:02X}{g:02X}{b:02X}  ({px}, {py})")
                 } else {
-                    format!(
-                        "{}{}  ·  {} × {} px",
-                        self.file_name, dirty_dot, self.img_w, self.img_h,
-                    )
+                    format!("{} × {} px", self.img_w, self.img_h)
                 }
             } else {
-                format!(
-                    "{}{}  ·  {} × {} px",
-                    self.file_name, dirty_dot, self.img_w, self.img_h,
-                )
+                format!("{} × {} px", self.img_w, self.img_h)
             };
             draw_text_line(
                 mem_dc,
@@ -1616,7 +1637,7 @@ impl EditorState {
                         if is_ok {
                             COL_SUCCESS_TEXT
                         } else {
-                            color(244, 118, 118)
+                            COL_ERROR_TEXT
                         },
                         RECT {
                             left: right_msg_left,
@@ -1628,19 +1649,39 @@ impl EditorState {
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 } else {
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        COL_TEXT_DIM,
-                        RECT {
-                            left: right_msg_left,
-                            top: st_rect.top,
-                            right: w - pad_x,
-                            bottom: st_rect.bottom,
-                        },
-                        "Колесо — зум · Пробел+ЛКМ — рука · Ctrl+V/X/C/S",
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
+                    const HINT_FULL: &str = "Колесо — масштаб · Пробел — рука · C — обрезка";
+                    const HINT_MED: &str = "Колесо — масштаб · Пробел — рука";
+                    const HINT_SHORT: &str = "Колесо — масштаб";
+                    let avail_right = (w - pad_x) - right_msg_left;
+                    let hint_text =
+                        if measure_text_width(mem_dc, self.fonts.small, HINT_FULL) <= avail_right {
+                            HINT_FULL
+                        } else if measure_text_width(mem_dc, self.fonts.small, HINT_MED)
+                            <= avail_right
+                        {
+                            HINT_MED
+                        } else if measure_text_width(mem_dc, self.fonts.small, HINT_SHORT)
+                            <= avail_right
+                        {
+                            HINT_SHORT
+                        } else {
+                            ""
+                        };
+                    if !hint_text.is_empty() {
+                        draw_text_line(
+                            mem_dc,
+                            self.fonts.small,
+                            COL_TEXT_DIM,
+                            RECT {
+                                left: right_msg_left,
+                                top: st_rect.top,
+                                right: w - pad_x,
+                                bottom: st_rect.bottom,
+                            },
+                            hint_text,
+                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
                 }
             }
 
@@ -1955,12 +1996,15 @@ fn blend_over_backdrop(
     }
     let (bg_r, bg_g, bg_b) = if show_checkerboard {
         if ((dx / 10) & 1) == tile_y {
-            (36u32, 36u32, 42u32)
+            let v = COL_CHECKER_A.0;
+            (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
         } else {
-            (50u32, 50u32, 58u32)
+            let v = COL_CHECKER_B.0;
+            (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
         }
     } else {
-        (18u32, 18u32, 22u32)
+        let v = COL_CANVAS_BG.0;
+        (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
     };
     if alpha == 0 {
         return 0xFF00_0000 | (bg_r << 16) | (bg_g << 8) | bg_b;
@@ -2604,22 +2648,49 @@ fn draw_tool_glyph(canvas: &mut Canvas, rect: RECT, tool: Tool, scale: f32, col:
             draw_stroke_ellipse(canvas, r, st * 0.9, col);
         }
         Tool::Eyedropper => {
-            // Pipette diagonal icon
-            let dx = 4.6 * scale;
-            let dy = 4.6 * scale;
-            canvas.draw_segment(cx - dx, cy + dy, cx + dx * 0.45, cy - dy * 0.45, st * 1.15, col);
-            canvas.draw_segment(
-                cx + dx * 0.05,
-                cy - dy * 0.85,
-                cx + dx * 0.85,
-                cy - dy * 0.05,
-                st * 1.1,
-                col,
-            );
-            canvas.draw_circle(cx + dx * 0.65, cy - dy * 0.65, (2.2 * scale).max(1.5), col);
+            // Unmistakable hollow glass pipette/eyedropper rotated 45 deg:
+            // narrow tapered nozzle (bottom-left), double-walled barrel, wide collar, bold bulb (top-right).
+            let k = std::f32::consts::FRAC_1_SQRT_2 * scale;
+            let pt = |along: f32, across: f32| -> (f32, f32) {
+                (cx + (along - across) * k, cy + (-along - across) * k)
+            };
+            let wall_st = (1.25 * scale).max(1.0);
+            // Hollow glass barrel parallel walls
+            let (l0x, l0y) = pt(-3.0, -2.0);
+            let (l1x, l1y) = pt(1.5, -2.0);
+            let (r0x, r0y) = pt(-3.0, 2.0);
+            let (r1x, r1y) = pt(1.5, 2.0);
+            canvas.draw_segment(l0x, l0y, l1x, l1y, wall_st, col);
+            canvas.draw_segment(r0x, r0y, r1x, r1y, wall_st, col);
+            // Tapered glass nozzle down to dropper tip
+            let (tlx, tly) = pt(-5.6, -0.55);
+            let (trx, try_) = pt(-5.6, 0.55);
+            canvas.draw_segment(l0x, l0y, tlx, tly, wall_st, col);
+            canvas.draw_segment(r0x, r0y, trx, try_, wall_st, col);
+            canvas.draw_segment(tlx, tly, trx, try_, wall_st, col);
+            // Fine nozzle tip
+            let (n0x, n0y) = pt(-5.5, 0.0);
+            let (n1x, n1y) = pt(-6.5, 0.0);
+            canvas.draw_segment(n0x, n0y, n1x, n1y, (1.15 * scale).max(0.95), col);
+            // Wide perpendicular flange/collar
+            let (c0x, c0y) = pt(1.5, -3.6);
+            let (c1x, c1y) = pt(1.5, 3.6);
+            canvas.draw_segment(c0x, c0y, c1x, c1y, (1.55 * scale).max(1.2), col);
+            // Solid rounded rubber bulb at top-right
+            let (b0x, b0y) = pt(3.2, 0.0);
+            let (b1x, b1y) = pt(4.6, 0.0);
+            canvas.draw_segment(b0x, b0y, b1x, b1y, (4.2 * scale).max(3.2), col);
         }
         Tool::Text => {}
     }
+}
+
+#[inline]
+fn is_dark_colorref(col: COLORREF) -> bool {
+    let r = (col.0 & 0xFF) as f32;
+    let g = ((col.0 >> 8) & 0xFF) as f32;
+    let b = ((col.0 >> 16) & 0xFF) as f32;
+    0.299 * r + 0.587 * g + 0.114 * b < 60.0
 }
 
 fn draw_history_glyph(canvas: &mut Canvas, rect: RECT, is_undo: bool, scale: f32, col: COLORREF) {
@@ -2763,8 +2834,8 @@ fn draw_crop_overlay(canvas: &mut Canvas, fit_rect: RECT, crop_vr: RECT, dpi: i3
     }
 
     let scale_f = dpi as f32 / 96.0;
-    let border_col = color(255, 255, 255);
-    let accent_col = color(184, 169, 255);
+    let border_col = COL_OVERLAY_LIGHT;
+    let accent_col = COL_ACCENT;
     let flf = cl as f32;
     let ftf = ct as f32;
     let frf = cr as f32;
@@ -2850,7 +2921,7 @@ fn draw_selection_marquee(canvas: &mut Canvas, vr: RECT, clip_rect: RECT, dpi: i
     let t = vr.top.clamp(clip_rect.top, clip_rect.bottom) as f32;
     let r = vr.right.clamp(clip_rect.left, clip_rect.right) as f32;
     let b = vr.bottom.clamp(clip_rect.top, clip_rect.bottom) as f32;
-    let bg_col = color(18, 22, 30);
+    let bg_col = COL_CANVAS_BG;
     let bw = (1.1 * scale_f).max(1.0);
     if vr.top >= clip_rect.top && vr.top <= clip_rect.bottom {
         canvas.draw_segment(l, t, r, t, bw, bg_col);
@@ -2986,4 +3057,49 @@ fn draw_paste_glyph(canvas: &mut Canvas, rect: RECT, scale: f32, col: COLORREF) 
     canvas.draw_segment(cx, ay0, cx, ay1, st, col);
     canvas.draw_segment(cx - aw, ay1 - aw, cx, ay1, st, col);
     canvas.draw_segment(cx + aw, ay1 - aw, cx, ay1, st, col);
+}
+
+fn draw_clipped_frame(canvas: &mut Canvas, frame_rect: RECT, clip: RECT, col: COLORREF) {
+    let l = frame_rect.left.max(clip.left).max(0);
+    let r = frame_rect.right.min(clip.right).min(canvas.width);
+    let t = frame_rect.top.max(clip.top).max(0);
+    let b = frame_rect.bottom.min(clip.bottom).min(canvas.height);
+    if l >= r || t >= b {
+        return;
+    }
+    let packed =
+        0xFF00_0000 | ((col.0 & 0xFF) << 16) | (col.0 & 0xFF00) | ((col.0 >> 16) & 0xFF);
+    let stride = canvas.width as usize;
+    let lu = l as usize;
+    let ru = r as usize;
+    if frame_rect.top >= clip.top
+        && frame_rect.top < clip.bottom
+        && frame_rect.top >= 0
+        && frame_rect.top < canvas.height
+    {
+        let row = (frame_rect.top as usize) * stride;
+        canvas.pixels[row + lu..row + ru].fill(packed);
+    }
+    let bot_y = frame_rect.bottom - 1;
+    if bot_y >= clip.top && bot_y < clip.bottom && bot_y >= 0 && bot_y < canvas.height {
+        let row = (bot_y as usize) * stride;
+        canvas.pixels[row + lu..row + ru].fill(packed);
+    }
+    if frame_rect.left >= clip.left
+        && frame_rect.left < clip.right
+        && frame_rect.left >= 0
+        && frame_rect.left < canvas.width
+    {
+        let lx = frame_rect.left as usize;
+        for py in t..b {
+            canvas.pixels[(py as usize) * stride + lx] = packed;
+        }
+    }
+    let right_x = frame_rect.right - 1;
+    if right_x >= clip.left && right_x < clip.right && right_x >= 0 && right_x < canvas.width {
+        let rx = right_x as usize;
+        for py in t..b {
+            canvas.pixels[(py as usize) * stride + rx] = packed;
+        }
+    }
 }

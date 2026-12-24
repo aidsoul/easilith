@@ -28,13 +28,14 @@ use crate::storage::now_unix_secs;
 use crate::ui_common::{
     create_ui_font, draw_icon_folder, draw_icon_search, draw_icon_windows, draw_text_line,
     measure_text_width, rgb, to_wide, ui_display_font_face, ui_font_face, Canvas, COL_ACCENT,
-    COL_BG, COL_CARD_ROW_HOVER, COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
+    COL_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_CAPTURE_BG, COL_CARD, COL_CARD_ROW_HOVER,
+    COL_DIVIDER, COL_MENU_BORDER, COL_ROW_HOVER, COL_SIDEBAR_BG, COL_SUCCESS_TEXT, COL_TEXT_DIM,
+    COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_WARNING_TEXT,
 };
 #[cfg(windows)]
 use std::cell::RefCell;
 #[cfg(windows)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(windows)]
 use std::path::Path;
 use std::sync::{
@@ -69,6 +70,13 @@ const FOOTER_H_DIP: i32 = 30;
 const LIST_PAD_Y_DIP: i32 = 6;
 #[cfg(windows)]
 const EMPTY_HINT_H_DIP: i32 = 58;
+/// Transparent layered-window margins around the card so the soft drop shadow never clips.
+#[cfg(windows)]
+const SHADOW_PAD_X_DIP: i32 = 28;
+#[cfg(windows)]
+const SHADOW_PAD_TOP_DIP: i32 = 18;
+#[cfg(windows)]
+const SHADOW_PAD_BOTTOM_DIP: i32 = 38;
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,7 +455,7 @@ fn make_action_row(action_id: &str, title: &str, subtitle: String, shortcut: &st
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn build_action_menu_results(target: &SearchResult) -> Vec<SearchResult> {
+fn build_action_menu_results(target: &SearchResult, target_killable: bool) -> Vec<SearchResult> {
     let mut actions = Vec::with_capacity(8);
     match target.kind {
         ItemKind::File => {
@@ -551,12 +559,14 @@ fn build_action_menu_results(target: &SearchResult) -> Vec<SearchResult> {
                 target.path_orig.clone(),
                 "Ctrl+C",
             ));
-            actions.push(make_action_row(
-                "act::kill",
-                "Завершить процесс",
-                "Принудительно остановить исполняемый файл".into(),
-                "Ctrl+K",
-            ));
+            if target_killable {
+                actions.push(make_action_row(
+                    "act::kill",
+                    "Завершить процесс",
+                    "Принудительно остановить исполняемый файл".into(),
+                    "Ctrl+K",
+                ));
+            }
             actions.push(make_action_row(
                 "act::forget",
                 "Сбросить рейтинг выдачи",
@@ -762,7 +772,7 @@ mod tests {
             window_hwnd: 0,
         };
         assert!(can_open_action_menu(&folder));
-        let actions = build_action_menu_results(&folder);
+        let actions = build_action_menu_results(&folder, false);
         let ids: Vec<&str> = actions.iter().map(|a| a.path_orig.as_str()).collect();
         assert!(ids.contains(&"act::open"));
         assert!(ids.contains(&"act::browse"));

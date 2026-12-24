@@ -57,14 +57,13 @@ impl IconCache {
 fn extract_icon_rgba(path_orig: &str, kind: ItemKind, target_px: i32) -> Option<CachedIcon> {
     match kind {
         ItemKind::UwpApp => extract_uwp_icon(path_orig, target_px),
-        ItemKind::File | ItemKind::Folder | ItemKind::DesktopApp => {
-            extract_shell_file_icon(path_orig, target_px)
-        }
+        ItemKind::DesktopApp => extract_desktop_app_icon(path_orig, target_px),
+        ItemKind::File | ItemKind::Folder => extract_shell_file_icon(path_orig, target_px),
         ItemKind::OpenWindow => {
             if path_orig.is_empty() {
                 None
             } else {
-                extract_shell_file_icon(path_orig, target_px)
+                extract_desktop_app_icon(path_orig, target_px)
             }
         }
         ItemKind::Calculator
@@ -82,6 +81,179 @@ fn extract_icon_rgba(path_orig: &str, kind: ItemKind, target_px: i32) -> Option<
 #[cfg(not(windows))]
 fn extract_icon_rgba(_path_orig: &str, _kind: ItemKind, _target_px: i32) -> Option<CachedIcon> {
     None
+}
+
+#[cfg(windows)]
+fn has_ext_ignore_case(path: &str, ext: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+#[cfg(windows)]
+fn expand_env_path(raw: &str) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: PCWSTR, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
+
+    let cleaned = raw.trim().trim_matches('"').trim();
+    if cleaned.is_empty() || !cleaned.contains('%') {
+        return cleaned.to_string();
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(cleaned)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u16; 1024];
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), buf.as_mut_ptr(), buf.len() as u32) };
+    if written > 1 && (written as usize) <= buf.len() {
+        let len = (written as usize - 1).min(buf.len());
+        let trimmed = String::from_utf16_lossy(&buf[..len]);
+        trimmed.trim().trim_matches('"').trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Extracts a clean icon directly from a `.exe`, `.dll`, or `.ico` file via `PrivateExtractIconsW`.
+/// Never composites the Shell shortcut arrow overlay and scales cleanly at high DPI.
+#[cfg(windows)]
+fn extract_icon_from_module(path: &str, icon_idx: i32, target_px: i32) -> Option<CachedIcon> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrivateExtractIconsW(
+            sz_file_name: PCWSTR,
+            n_icon_index: i32,
+            cx_icon: i32,
+            cy_icon: i32,
+            phicon: *mut HICON,
+            piconid: *mut u32,
+            n_icons: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    let expanded = expand_env_path(path);
+    if expanded.is_empty() || expanded.starts_with(r"\\") {
+        return None;
+    }
+    let is_icon_container = has_ext_ignore_case(&expanded, "exe")
+        || has_ext_ignore_case(&expanded, "dll")
+        || has_ext_ignore_case(&expanded, "ico");
+    if !is_icon_container || !std::path::Path::new(&expanded).is_file() {
+        return None;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(&expanded)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let req_px = target_px.clamp(16, 64).max(32);
+
+    unsafe {
+        let mut hicon = HICON::default();
+        let mut icon_id = 0u32;
+        let count = PrivateExtractIconsW(
+            PCWSTR(wide.as_ptr()),
+            icon_idx,
+            req_px,
+            req_px,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0, // LR_DEFAULTCOLOR
+        );
+        if count == 0 || count == u32::MAX || hicon.0.is_null() {
+            return None;
+        }
+        hicon_to_rgba(hicon, target_px)
+    }
+}
+
+/// Reads a `.lnk` file's persisted icon location and target path WITHOUT calling `Resolve`,
+/// avoiding hangs on offline/UNC shortcuts and bypassing the Shell link-arrow overlay.
+#[cfg(windows)]
+fn extract_lnk_icon_no_overlay(lnk_path: &str, target_px: i32) -> Option<CachedIcon> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SLGP_RAWPATH};
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(lnk_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let (icon_path, icon_idx, target_path) = unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = link.cast().ok()?;
+        pf.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+
+        let mut icon_buf = [0u16; 1024];
+        let mut icon_idx = 0i32;
+        let icon_path = if link.GetIconLocation(&mut icon_buf, &mut icon_idx).is_ok() {
+            let len = icon_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(icon_buf.len());
+            String::from_utf16_lossy(&icon_buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut path_buf = [0u16; 1024];
+        let target_path = if link
+            .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .is_ok()
+        {
+            let len = path_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(path_buf.len());
+            String::from_utf16_lossy(&path_buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        };
+
+        (icon_path, icon_idx, target_path)
+    };
+
+    if !icon_path.is_empty() {
+        if let Some(icon) = extract_icon_from_module(&icon_path, icon_idx, target_px) {
+            return Some(icon);
+        }
+    }
+    if !target_path.is_empty() {
+        if let Some(icon) = extract_icon_from_module(&target_path, 0, target_px) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn extract_desktop_app_icon(path_orig: &str, target_px: i32) -> Option<CachedIcon> {
+    if has_ext_ignore_case(path_orig, "lnk") {
+        if let Some(icon) = extract_lnk_icon_no_overlay(path_orig, target_px) {
+            return Some(icon);
+        }
+    } else if has_ext_ignore_case(path_orig, "exe") {
+        if let Some(icon) = extract_icon_from_module(path_orig, 0, target_px) {
+            return Some(icon);
+        }
+    }
+    extract_shell_file_icon(path_orig, target_px)
 }
 
 #[cfg(windows)]
@@ -120,15 +292,64 @@ fn extract_uwp_icon(aumid: &str, target_px: i32) -> Option<CachedIcon> {
     }
 }
 
+/// Converts an owned `HICON` into straight RGBA pixels and destroys the `HICON`
+/// plus temporary `ICONINFO` bitmaps immediately.
+#[cfg(windows)]
+unsafe fn hicon_to_rgba(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    target_px: i32,
+) -> Option<CachedIcon> {
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    let mut info = ICONINFO::default();
+    let got_info = GetIconInfo(hicon, &mut info).is_ok();
+    let _ = DestroyIcon(hicon);
+
+    if !got_info {
+        return None;
+    }
+
+    let mask_opt = if !info.hbmMask.0.is_null() {
+        Some(info.hbmMask)
+    } else {
+        None
+    };
+    let extracted = if !info.hbmColor.0.is_null() {
+        hbitmap_to_rgba(info.hbmColor, mask_opt, false)
+    } else {
+        None
+    };
+
+    if !info.hbmColor.0.is_null() {
+        let _ = DeleteObject(info.hbmColor);
+    }
+    if !info.hbmMask.0.is_null() {
+        let _ = DeleteObject(info.hbmMask);
+    }
+
+    extracted.map(|icon| resize_rgba(icon, target_px))
+}
+
+/// Extracts the clean base Shell icon via `SHGFI_SYSICONINDEX` + `ImageList_GetIcon(ILD_TRANSPARENT)`,
+/// which omits the shortcut-arrow overlay (unlike `SHGFI_ICON` on `.lnk` files).
 #[cfg(windows)]
 fn extract_shell_file_icon(path_orig: &str, target_px: i32) -> Option<CachedIcon> {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::DeleteObject;
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
-    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+    use windows::Win32::UI::Shell::{
+        SHGetFileInfoW, SHFILEINFOW, SHGFI_LARGEICON, SHGFI_SYSICONINDEX,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+    const ILD_TRANSPARENT: u32 = 0x0000_0001;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn ImageList_GetIcon(himl: *mut std::ffi::c_void, i: i32, flags: u32) -> HICON;
+    }
 
     let wide: Vec<u16> = std::ffi::OsStr::new(path_orig)
         .encode_wide()
@@ -137,45 +358,22 @@ fn extract_shell_file_icon(path_orig: &str, target_px: i32) -> Option<CachedIcon
 
     unsafe {
         let mut sfi = SHFILEINFOW::default();
-        let ok = SHGetFileInfoW(
+        let himl_raw = SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut sfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+            SHGFI_SYSICONINDEX | SHGFI_LARGEICON,
         );
-        if ok == 0 || sfi.hIcon.0.is_null() {
+        if himl_raw == 0 {
             return None;
         }
-
-        let mut info = ICONINFO::default();
-        let got_info = GetIconInfo(sfi.hIcon, &mut info).is_ok();
-        // Destroy HICON immediately once ICONINFO bitmaps are cloned.
-        let _ = DestroyIcon(sfi.hIcon);
-
-        if !got_info {
+        // `himl_raw` is the shared system image list — do NOT destroy it.
+        let hicon = ImageList_GetIcon(himl_raw as *mut std::ffi::c_void, sfi.iIcon, ILD_TRANSPARENT);
+        if hicon.0.is_null() {
             return None;
         }
-
-        let mask_opt = if !info.hbmMask.0.is_null() {
-            Some(info.hbmMask)
-        } else {
-            None
-        };
-        let extracted = if !info.hbmColor.0.is_null() {
-            hbitmap_to_rgba(info.hbmColor, mask_opt, false)
-        } else {
-            None
-        };
-
-        if !info.hbmColor.0.is_null() {
-            let _ = DeleteObject(info.hbmColor);
-        }
-        if !info.hbmMask.0.is_null() {
-            let _ = DeleteObject(info.hbmMask);
-        }
-
-        extracted.map(|icon| resize_rgba(icon, target_px))
+        hicon_to_rgba(hicon, target_px)
     }
 }
 

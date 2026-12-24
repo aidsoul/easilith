@@ -3,11 +3,12 @@ use super::s;
 use super::state::{format_file_size, ViewerHit, ViewerMips, ViewerState};
 use crate::screenshots::io::{PixelBuffer, PixelSurface};
 use crate::ui_common::{
-    color, draw_icon_copy, draw_icon_folder, draw_icon_info, draw_icon_pencil, draw_text_line,
-    measure_text_width, Canvas, COL_ACCENT, COL_BTN_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER,
-    COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_PRIMARY_BG, COL_PRIMARY_HOVER,
-    COL_PRIMARY_PRESS, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    draw_icon_copy, draw_icon_folder, draw_icon_pencil, draw_text_line, measure_text_width,
+    Canvas, COL_ACCENT, COL_ACCENT_HOVER, COL_BG, COL_CANVAS_BG, COL_CARD, COL_CARD_BORDER,
+    COL_CHECKER_A, COL_CHECKER_B, COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT, COL_HOVER_ALPHA,
+    COL_IMAGE_BORDER, COL_MENU_BG, COL_MENU_BORDER, COL_OVERLAY_LIGHT, COL_PRESS_ALPHA,
+    COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_WARNING_TEXT,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -154,13 +155,38 @@ impl ViewerState {
             .max(1)
             .min(h);
         let mut topbar = std::mem::replace(&mut self.topbar_canvas, Canvas::empty());
-        topbar.reset(w, top_h, COL_CARD);
+        topbar.reset(w, top_h, COL_BG);
         topbar.draw_hline(0, w, top_h - 1, COL_DIVIDER);
 
-        let sep_y0 = self.scale_px(10);
-        let sep_y1 = top_h - self.scale_px(10);
-        topbar.draw_vline(self.toolbar.sep1_x, sep_y0, sep_y1, COL_DIVIDER);
-        topbar.draw_vline(self.toolbar.sep2_x, sep_y0, sep_y1, COL_DIVIDER);
+        let sep_col = COL_DIVIDER;
+        let sep_y0 = self.scale_px(12);
+        let sep_y1 = top_h - self.scale_px(12);
+        topbar.draw_vline(self.toolbar.sep1_x, sep_y0, sep_y1, sep_col);
+        topbar.draw_vline(self.toolbar.sep2_x, sep_y0, sep_y1, sep_col);
+        if let Some(sx) = self.toolbar.sep_r1_x {
+            topbar.draw_vline(sx, sep_y0, sep_y1, sep_col);
+        }
+        if let Some(sx) = self.toolbar.sep_r2_x {
+            topbar.draw_vline(sx, sep_y0, sep_y1, sep_col);
+        }
+
+        // Unified subtle backing for the compact zoom control [−  100%  +]
+        let zg = self.toolbar.zoom_group_rect;
+        if zg.right > zg.left && zg.bottom > zg.top {
+            topbar.draw_rounded_box(
+                zg,
+                self.scale_px(6) as f32,
+                COL_CARD,
+                Some((COL_CARD_BORDER, border_w)),
+            );
+        }
+
+        let btn_radius = self.scale_px(5) as f32;
+        let zoom_inner_radius = self.scale_px(4) as f32;
+        let zoom_inset = self.scale_px(2);
+        let hover_tint = COL_OVERLAY_LIGHT;
+        let danger_tint = COL_DANGER_TINT;
+        let icon_stroke = (1.3 * scale).max(1.05);
 
         let nav_enabled = self.can_navigate();
         let edit_enabled = self.current_is_editable();
@@ -172,187 +198,195 @@ impl ViewerState {
 
             match hit {
                 ViewerHit::Prev | ViewerHit::Next => {
-                    let (bg, bcol, icol) = if !nav_enabled {
-                        (COL_CARD, COL_CARD_BORDER, COL_TEXT_DIM)
+                    let icol = if !nav_enabled {
+                        COL_TEXT_DIM
                     } else if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
+                        topbar.draw_rounded_box_alpha(r, btn_radius, hover_tint, COL_PRESS_ALPHA);
+                        COL_TEXT_PRIMARY
                     } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
+                        topbar.draw_rounded_box_alpha(r, btn_radius, hover_tint, COL_HOVER_ALPHA);
+                        COL_TEXT_PRIMARY
                     } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
+                        COL_TEXT_SECONDARY
                     };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
                     let dir = if hit == ViewerHit::Prev { -1.0 } else { 1.0 };
-                    let a = 3.5 * scale;
+                    let dy = 3.9 * scale;
+                    let dx = 2.1 * scale;
                     topbar.draw_segment(
-                        cx - dir * a * 0.4,
-                        cy - a,
-                        cx + dir * a * 0.55,
+                        cx - dir * dx * 0.65,
+                        cy - dy,
+                        cx + dir * dx * 1.15,
                         cy,
-                        1.5 * scale,
+                        icon_stroke,
                         icol,
                     );
                     topbar.draw_segment(
-                        cx + dir * a * 0.55,
+                        cx + dir * dx * 1.15,
                         cy,
-                        cx - dir * a * 0.4,
-                        cy + a,
-                        1.5 * scale,
+                        cx - dir * dx * 0.65,
+                        cy + dy,
+                        icon_stroke,
                         icol,
                     );
                 }
                 ViewerHit::ZoomOut | ViewerHit::ZoomIn => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
+                    let ir = RECT {
+                        left: r.left + zoom_inset,
+                        top: r.top + zoom_inset,
+                        right: r.right - zoom_inset,
+                        bottom: r.bottom - zoom_inset,
                     };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    let a = 4.2 * scale;
-                    topbar.draw_segment(cx - a, cy, cx + a, cy, 1.5 * scale, icol);
+                    let icol = if is_prs {
+                        topbar.draw_rounded_box_alpha(ir, zoom_inner_radius, hover_tint, COL_PRESS_ALPHA);
+                        COL_TEXT_PRIMARY
+                    } else if is_hov {
+                        topbar.draw_rounded_box_alpha(ir, zoom_inner_radius, hover_tint, COL_HOVER_ALPHA);
+                        COL_TEXT_PRIMARY
+                    } else {
+                        COL_TEXT_SECONDARY
+                    };
+                    let a = 3.9 * scale;
+                    topbar.draw_segment(cx - a, cy, cx + a, cy, icon_stroke, icol);
                     if hit == ViewerHit::ZoomIn {
-                        topbar.draw_segment(cx, cy - a, cx, cy + a, 1.5 * scale, icol);
+                        topbar.draw_segment(cx, cy - a, cx, cy + a, icon_stroke, icol);
                     }
                 }
                 ViewerHit::ZoomFit => {
-                    let (bg, bcol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER)
+                    let ir = RECT {
+                        left: r.left + zoom_inset,
+                        top: r.top + zoom_inset,
+                        right: r.right - zoom_inset,
+                        bottom: r.bottom - zoom_inset,
                     };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
+                    if is_prs {
+                        topbar.draw_rounded_box_alpha(ir, zoom_inner_radius, hover_tint, COL_PRESS_ALPHA);
+                    } else if is_hov {
+                        topbar.draw_rounded_box_alpha(ir, zoom_inner_radius, hover_tint, COL_HOVER_ALPHA);
+                    }
                 }
                 ViewerHit::RotateCw => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        false,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
                     draw_viewer_rotate_icon(&mut topbar, cx, cy, scale, icol);
                 }
                 ViewerHit::Fullscreen => {
-                    let (bg, bcol, icol) = if self.is_fullscreen {
-                        (color(36, 62, 86), COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        self.is_fullscreen,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
                     draw_viewer_fullscreen_icon(&mut topbar, cx, cy, scale, self.is_fullscreen, icol);
                 }
                 ViewerHit::AnimToggle => {
-                    let (bg, bcol, icol) = if self.anim_playing {
-                        (color(36, 62, 86), COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        self.anim_playing,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
                     draw_viewer_anim_icon(&mut topbar, cx, cy, scale, self.anim_playing, icol);
-                }
-                ViewerHit::Info => {
-                    let (bg, bcol, icol) = if self.show_metadata {
-                        (color(36, 62, 86), COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_icon_info(&mut topbar, cx, cy, scale * 0.9, icol);
-                }
-                ViewerHit::Compare => {
-                    let (bg, bcol, icol) = if self.compare.is_some() {
-                        (color(36, 62, 86), COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_viewer_compare_icon(&mut topbar, cx, cy, scale, icol);
-                }
-                ViewerHit::Convert => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_viewer_convert_icon(&mut topbar, cx, cy, scale, icol);
                 }
                 ViewerHit::Edit => {
                     if edit_enabled {
-                        let bg = if is_prs {
-                            COL_PRIMARY_PRESS
+                        let icol = if is_prs {
+                            topbar.draw_rounded_box_alpha(r, btn_radius, hover_tint, COL_PRESS_ALPHA);
+                            COL_ACCENT_HOVER
                         } else if is_hov {
-                            COL_PRIMARY_HOVER
+                            topbar.draw_rounded_box_alpha(r, btn_radius, hover_tint, COL_HOVER_ALPHA);
+                            COL_ACCENT_HOVER
                         } else {
-                            COL_PRIMARY_BG
+                            COL_ACCENT
                         };
-                        topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, None);
-                        draw_icon_pencil(&mut topbar, cx, cy, scale, COL_TEXT_PRIMARY);
+                        draw_icon_pencil(&mut topbar, cx, cy, scale * 1.12, icol);
                     } else {
-                        topbar.draw_rounded_box(
-                            r,
-                            self.scale_px(5) as f32,
-                            COL_CARD,
-                            Some((COL_CARD_BORDER, border_w)),
-                        );
-                        draw_icon_pencil(&mut topbar, cx, cy, scale, COL_TEXT_DIM);
+                        draw_icon_pencil(&mut topbar, cx, cy, scale * 1.12, COL_TEXT_DIM);
                     }
                 }
+                ViewerHit::Info => {
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        self.show_metadata,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
+                    draw_viewer_info_icon(&mut topbar, cx, cy, scale, icol);
+                }
+                ViewerHit::Compare => {
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        self.compare.is_some(),
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
+                    draw_viewer_compare_icon(&mut topbar, cx, cy, scale, icol);
+                }
+                ViewerHit::Convert => {
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        false,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
+                    draw_viewer_convert_icon(&mut topbar, cx, cy, scale, icol);
+                }
                 ViewerHit::Copy => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_icon_copy(&mut topbar, cx, cy, scale, icol);
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        false,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
+                    draw_icon_copy(&mut topbar, cx, cy, scale * 1.12, icol);
                 }
                 ViewerHit::Reveal => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (COL_BTN_BORDER, COL_ACCENT, COL_TEXT_PRIMARY)
-                    } else if is_hov {
-                        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, COL_TEXT_PRIMARY)
-                    } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
-                    };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_icon_folder(&mut topbar, cx, cy, scale, icol);
+                    let icol = draw_ghost_bg(
+                        &mut topbar,
+                        r,
+                        btn_radius,
+                        false,
+                        is_hov,
+                        is_prs,
+                        hover_tint,
+                    );
+                    draw_icon_folder(&mut topbar, cx, cy, scale * 1.08, icol);
                 }
                 ViewerHit::Delete => {
-                    let (bg, bcol, icol) = if is_prs {
-                        (color(92, 34, 38), color(220, 86, 86), color(255, 224, 224))
+                    let icol = if is_prs {
+                        topbar.draw_rounded_box_alpha(r, btn_radius, danger_tint, 0.26);
+                        COL_TEXT_PRIMARY
                     } else if is_hov {
-                        (color(74, 34, 38), color(200, 82, 82), color(255, 196, 196))
+                        topbar.draw_rounded_box_alpha(r, btn_radius, danger_tint, 0.16);
+                        COL_ERROR_TEXT
                     } else {
-                        (COL_BTN_BG, COL_BTN_BORDER, COL_TEXT_SECONDARY)
+                        COL_TEXT_SECONDARY
                     };
-                    topbar.draw_rounded_box(r, self.scale_px(5) as f32, bg, Some((bcol, border_w)));
-                    draw_viewer_trash_icon(&mut topbar, cx, cy, scale * 0.95, icol);
+                    draw_viewer_trash_icon(&mut topbar, cx, cy, scale * 0.94, icol);
                 }
             }
         }
@@ -366,7 +400,7 @@ impl ViewerState {
         let clip_rect = self.viewport_rect;
         let vp_y0 = clip_rect.top.max(top_h).min(h) as usize;
         let vp_y1 = clip_rect.bottom.max(vp_y0 as i32).min(h) as usize;
-        let vp_bg = pack_colorref(color(20, 23, 29));
+        let vp_bg = pack_colorref(COL_CANVAS_BG);
         let stride = w as usize;
         for py in vp_y0..vp_y1 {
             let row = py * stride;
@@ -392,7 +426,7 @@ impl ViewerState {
             let badge_b = format_badge_label("B", Some(&cmp.path), cmp.file_bytes, delta.as_deref());
             let b_delta_col = match delta.as_deref() {
                 Some(d) if d.starts_with('−') => COL_SUCCESS_TEXT,
-                Some(d) if d.starts_with('+') => color(251, 191, 36),
+                Some(d) if d.starts_with('+') => COL_WARNING_TEXT,
                 _ => COL_TEXT_PRIMARY,
             };
 
@@ -433,7 +467,7 @@ impl ViewerState {
                         right: b_rect.right + 1,
                         bottom: b_rect.bottom + 1,
                     };
-                    draw_clipped_frame_buf(backbuf, w, h, frame_a, left_clip, color(48, 54, 66));
+                    draw_clipped_frame_buf(backbuf, w, h, frame_a, left_clip, COL_IMAGE_BORDER);
                     blit_scaled_viewport(
                         backbuf,
                         w,
@@ -460,7 +494,7 @@ impl ViewerState {
                         self.cfg.image_viewer_checkerboard,
                         dpi,
                     );
-                    draw_clipped_frame_buf(backbuf, w, h, frame_b, right_clip, color(48, 54, 66));
+                    draw_clipped_frame_buf(backbuf, w, h, frame_b, right_clip, COL_IMAGE_BORDER);
                     blit_scaled_viewport(
                         backbuf,
                         w,
@@ -508,7 +542,7 @@ impl ViewerState {
                             right: visible_right - bpad,
                             bottom: clip_rect.top + bpad + bh,
                         };
-                        fill_translucent_badge(backbuf, w, h, ra, color(56, 189, 248));
+                        fill_translucent_badge(backbuf, w, h, ra, COL_ACCENT);
                         fill_translucent_badge(backbuf, w, h, rb, COL_ACCENT);
                         compare_badges.push((ra, badge_a, COL_TEXT_PRIMARY));
                         compare_badges.push((rb, badge_b, b_delta_col));
@@ -536,7 +570,7 @@ impl ViewerState {
                         right: b_rect.right + 1,
                         bottom: b_rect.bottom + 1,
                     };
-                    draw_clipped_frame_buf(backbuf, w, h, frame_a, left_vp, color(48, 54, 66));
+                    draw_clipped_frame_buf(backbuf, w, h, frame_a, left_vp, COL_IMAGE_BORDER);
                     blit_scaled_viewport(
                         backbuf,
                         w,
@@ -563,7 +597,7 @@ impl ViewerState {
                         self.cfg.image_viewer_checkerboard,
                         dpi,
                     );
-                    draw_clipped_frame_buf(backbuf, w, h, frame_b, right_vp, color(48, 54, 66));
+                    draw_clipped_frame_buf(backbuf, w, h, frame_b, right_vp, COL_IMAGE_BORDER);
                     blit_scaled_viewport(
                         backbuf,
                         w,
@@ -602,7 +636,7 @@ impl ViewerState {
                         right: (left_vp.left + bpad + aw).min(left_vp.right - bpad),
                         bottom: left_vp.top + bpad + bh,
                     };
-                    fill_translucent_badge(backbuf, w, h, ra, color(56, 189, 248));
+                    fill_translucent_badge(backbuf, w, h, ra, COL_ACCENT);
                     compare_badges.push((ra, badge_a, COL_TEXT_PRIMARY));
                     if right_visible - right_vp.left >= bpad * 2 + 48 {
                         let rb = RECT {
@@ -623,7 +657,7 @@ impl ViewerState {
                 right: img_rect.right + 1,
                 bottom: img_rect.bottom + 1,
             };
-            draw_clipped_frame_buf(backbuf, w, h, frame_rect, clip_rect, color(48, 54, 66));
+            draw_clipped_frame_buf(backbuf, w, h, frame_rect, clip_rect, COL_IMAGE_BORDER);
 
             blit_scaled_viewport(
                 backbuf,
@@ -662,10 +696,8 @@ impl ViewerState {
                 right: clip_rect.right,
                 bottom: clip_rect.bottom,
             };
-            let bg_r = 22u32;
-            let bg_g = 26u32;
-            let bg_b = 33u32;
-            let alpha = 228u32;
+            let (bg_r, bg_g, bg_b) = colorref_rgb_u32(COL_BG);
+            let alpha = 232u32;
             let inv_a = 255u32 - alpha;
             for py in pr.top.max(0)..pr.bottom.min(h) {
                 let row = (py as usize) * stride;
@@ -692,10 +724,10 @@ impl ViewerState {
         let sr = self.toolbar.status_rect;
         let st_y0 = sr.top.max(top_h).min(h);
         let st_y1 = sr.bottom.max(st_y0).min(h);
-        let card_bg = pack_colorref(COL_CARD);
+        let bar_bg = pack_colorref(COL_BG);
         for py in st_y0..st_y1 {
             let row = (py as usize) * stride;
-            backbuf[row..row + stride].fill(card_bg);
+            backbuf[row..row + stride].fill(bar_bg);
         }
         if sr.top >= 0 && sr.top < h {
             let row = (sr.top as usize) * stride;
@@ -724,7 +756,7 @@ impl ViewerState {
 
         for &(r, hit) in &self.toolbar.buttons {
             if hit == ViewerHit::ZoomFit {
-                let is_hov = self.hovered_btn == Some(hit);
+                let is_hov = self.hovered_btn == Some(hit) || self.pressed_btn == Some(hit);
                 draw_text_line(
                     self.backbuf_dc,
                     self.fonts.small,
@@ -740,13 +772,9 @@ impl ViewerState {
             }
         }
 
-        // Status bar text: left = image dimensions + size + format + filename; right = status toast or shortcuts
+        // Status bar text: left = dimensions · file size · format (no filename duplication);
+        // right = status toast, hover hint, or adaptive shortcut hints that never collide with left.
         let pad = self.scale_px(12);
-        let file_name = self
-            .current_path()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Изображение");
         let ext_upper = self
             .current_path()
             .and_then(|p| p.extension())
@@ -755,114 +783,101 @@ impl ViewerState {
             .unwrap_or_default();
         let size_str = format_file_size(self.current_file_bytes);
         let left_info = if ext_upper.is_empty() {
-            format!(
-                "{} × {}  •  {}  •  {}  •  {}%",
-                self.orig_width, self.orig_height, size_str, file_name, zoom_pct
-            )
+            format!("{} × {} · {}", self.orig_width, self.orig_height, size_str)
         } else {
             format!(
-                "{} × {}  •  {}  •  {}  •  {}",
-                self.orig_width, self.orig_height, size_str, ext_upper, file_name
+                "{} × {} · {} · {}",
+                self.orig_width, self.orig_height, size_str, ext_upper
             )
         };
-        let split_x = (w * 54) / 100;
+        let status_max_right = sr.right - pad;
+        let left_x = sr.left + pad;
+        let left_w = measure_text_width(self.backbuf_dc, self.fonts.small, &left_info);
+        let left_right = (left_x + left_w + self.scale_px(4)).min(status_max_right);
         draw_text_line(
             self.backbuf_dc,
             self.fonts.small,
             COL_TEXT_MUTED,
             RECT {
-                left: sr.left + pad,
+                left: left_x,
                 top: sr.top,
-                right: split_x,
+                right: left_right,
                 bottom: sr.bottom,
             },
             &left_info,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        let (right_text, right_col) = if let Some((msg, is_err)) = &self.status_msg {
-            (
-                msg.as_str(),
-                if *is_err {
-                    color(248, 113, 113)
+        let right_left = left_right + self.scale_px(18);
+        let avail_right = status_max_right - right_left;
+        if avail_right >= self.scale_px(48) {
+            let mut right_owned = String::new();
+            let (right_text, right_col): (&str, COLORREF) =
+                if let Some((msg, is_err)) = &self.status_msg {
+                    (
+                        msg.as_str(),
+                        if *is_err {
+                            COL_ERROR_TEXT
+                        } else {
+                            COL_SUCCESS_TEXT
+                        },
+                    )
+                } else if let Some(hov) = self.hovered_btn {
+                    (self.tooltip_text_for(hov), COL_TEXT_SECONDARY)
                 } else {
-                    COL_SUCCESS_TEXT
-                },
-            )
-        } else if let Some(hov) = self.hovered_btn {
-            let hint = match hov {
-                ViewerHit::Prev => "Предыдущее изображение (←)",
-                ViewerHit::Next => "Следующее изображение (→)",
-                ViewerHit::ZoomOut => "Уменьшить (-)",
-                ViewerHit::ZoomFit => "Вписать в окно / 100% (0)",
-                ViewerHit::ZoomIn => "Увеличить (+)",
-                ViewerHit::RotateCw => "Повернуть на 90° по часовой (R)",
-                ViewerHit::Fullscreen => {
-                    if self.is_fullscreen {
-                        "Выйти из полноэкранного режима (F11)"
+                    let parts: &[&str] = if self.compare.is_some() {
+                        &["C шторка/рядом", "X обмен A↔B", "Ctrl+S экспорт", "Esc выход"]
+                    } else if self.anim.is_some() {
+                        &[
+                            "←/→ листать",
+                            "P пауза",
+                            ",/. кадр",
+                            "I инфо",
+                            "F11 на весь экран",
+                        ]
                     } else {
-                        "Во весь экран (F11)"
+                        &[
+                            "←/→ листать",
+                            "C сравнить",
+                            "Ctrl+S экспорт",
+                            "I инфо",
+                            "F11 на весь экран",
+                        ]
+                    };
+                    for count in (1..=parts.len()).rev() {
+                        right_owned.clear();
+                        for (i, part) in parts[..count].iter().enumerate() {
+                            if i > 0 {
+                                right_owned.push_str(" · ");
+                            }
+                            right_owned.push_str(part);
+                        }
+                        if measure_text_width(self.backbuf_dc, self.fonts.small, &right_owned)
+                            <= avail_right
+                        {
+                            break;
+                        }
+                        right_owned.clear();
                     }
-                }
-                ViewerHit::AnimToggle => {
-                    if self.anim_playing {
-                        "Пауза анимации (P)"
-                    } else {
-                        "Воспроизвести анимацию (P)"
-                    }
-                }
-                ViewerHit::Info => "Сведения о файле и EXIF (I)",
-                ViewerHit::Compare => {
-                    if self.compare.is_some() {
-                        "Меню сравнения A/B (C — режим, X — обмен)"
-                    } else {
-                        "Сравнить с другим изображением (C)"
-                    }
-                }
-                ViewerHit::Convert => "Быстрая конвертация PNG / WebP / JPEG (Ctrl+S)",
-                ViewerHit::Edit => {
-                    if !self.cfg.enable_image_editor_module {
-                        "Модуль «Редактор изображений» отключён в настройках"
-                    } else if edit_enabled {
-                        "Открыть в редакторе изображений (E)"
-                    } else {
-                        "Неподдерживаемый формат файла для редактора"
-                    }
-                }
-                ViewerHit::Copy => "Копировать в буфер обмена (Ctrl+C)",
-                ViewerHit::Reveal => "Показать файл в Проводнике",
-                ViewerHit::Delete => "Удалить в Корзину (Delete)",
-            };
-            (hint, COL_TEXT_SECONDARY)
-        } else if self.compare.is_some() {
-            (
-                "C шторка/рядом  •  X обмен A↔B  •  Ctrl+S конверт  •  Esc выход",
-                COL_TEXT_DIM,
-            )
-        } else if self.anim.is_some() {
-            (
-                "←/→ листать  •  P пауза  •  ,/. кадр  •  I инфо  •  F11 экран",
-                COL_TEXT_DIM,
-            )
-        } else {
-            (
-                "←/→ листать  •  C сравнить  •  Ctrl+S конверт  •  I инфо  •  F11",
-                COL_TEXT_DIM,
-            )
-        };
-        draw_text_line(
-            self.backbuf_dc,
-            self.fonts.small,
-            right_col,
-            RECT {
-                left: split_x + self.scale_px(8),
-                top: sr.top,
-                right: sr.right - pad,
-                bottom: sr.bottom,
-            },
-            right_text,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+                    (right_owned.as_str(), COL_TEXT_DIM)
+                };
+
+            if !right_text.is_empty() {
+                draw_text_line(
+                    self.backbuf_dc,
+                    self.fonts.small,
+                    right_col,
+                    RECT {
+                        left: right_left,
+                        top: sr.top,
+                        right: status_max_right,
+                        bottom: sr.bottom,
+                    },
+                    right_text,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
 
         for (badge_rect, badge_text, badge_col) in compare_badges {
             draw_text_line(
@@ -879,31 +894,216 @@ impl ViewerState {
             draw_metadata_drawer_text(self, pr);
         }
 
+        // 4. Floating dark rounded tooltip flyout for hovered toolbar button
+        if let Some(tip_hit) = self.tooltip_hit {
+            let tip_text = self.tooltip_text_for(tip_hit);
+            let pad_x = self.scale_px(9);
+            let margin = self.scale_px(8);
+            let tw = measure_text_width(self.backbuf_dc, self.fonts.small, tip_text);
+            let box_w = (tw + pad_x * 2).min((w - margin * 2).max(pad_x * 2));
+            let box_h = self.scale_px(24);
+            let anchor_cx = (self.tooltip_anchor.left + self.tooltip_anchor.right) / 2;
+            let max_left = (w - margin - box_w).max(margin);
+            let box_left = (anchor_cx - box_w / 2).clamp(margin, max_left);
+            let box_top = (self.tooltip_anchor.bottom + self.scale_px(6))
+                .min((sr.top - box_h - self.scale_px(4)).max(margin));
+            let box_rect = RECT {
+                left: box_left,
+                top: box_top,
+                right: box_left + box_w,
+                bottom: box_top + box_h,
+            };
+            let _ = GdiFlush();
+            let tip_buf = std::slice::from_raw_parts_mut(self.backbuf_ptr, total_px);
+            draw_tooltip_box_buf(
+                tip_buf,
+                w,
+                h,
+                box_rect,
+                self.scale_px(6) as f32,
+                COL_MENU_BG,
+                COL_MENU_BORDER,
+                border_w,
+            );
+            draw_text_line(
+                self.backbuf_dc,
+                self.fonts.small,
+                COL_TEXT_PRIMARY,
+                RECT {
+                    left: box_rect.left + pad_x,
+                    top: box_rect.top,
+                    right: box_rect.right - pad_x,
+                    bottom: box_rect.bottom,
+                },
+                tip_text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
         let _ = BitBlt(hdc, 0, 0, w, h, self.backbuf_dc, 0, 0, SRCCOPY);
         self.topbar_canvas = topbar;
         let _ = EndPaint(hwnd, &ps);
     }
 }
 
+fn draw_ghost_bg(
+    canvas: &mut Canvas,
+    rect: RECT,
+    radius: f32,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    hover_tint: COLORREF,
+) -> COLORREF {
+    if active {
+        let alpha = if pressed {
+            0.28
+        } else if hovered {
+            0.22
+        } else {
+            0.16
+        };
+        canvas.draw_rounded_box_alpha(rect, radius, COL_ACCENT, alpha);
+        COL_ACCENT_HOVER
+    } else if pressed {
+        canvas.draw_rounded_box_alpha(rect, radius, hover_tint, COL_PRESS_ALPHA);
+        COL_TEXT_PRIMARY
+    } else if hovered {
+        canvas.draw_rounded_box_alpha(rect, radius, hover_tint, COL_HOVER_ALPHA);
+        COL_TEXT_PRIMARY
+    } else {
+        COL_TEXT_SECONDARY
+    }
+}
+
+fn draw_viewer_info_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let t = (1.3 * scale).max(1.05);
+    let r = 5.0 * scale;
+    canvas.draw_circle_ring(cx, cy, r, t, col);
+    canvas.draw_circle(cx, cy - 2.1 * scale, (0.85 * scale).max(0.75), col);
+    canvas.draw_segment(cx, cy - 0.35 * scale, cx, cy + 2.6 * scale, t, col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tooltip_box_buf(
+    buf: &mut [u32],
+    buf_w: i32,
+    buf_h: i32,
+    rect: RECT,
+    radius: f32,
+    fill: COLORREF,
+    border: COLORREF,
+    border_w: f32,
+) {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 || buf_w <= 0 || buf_h <= 0 {
+        return;
+    }
+    let cx = (rect.left + rect.right) as f32 * 0.5;
+    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+    let hx = w as f32 * 0.5;
+    let hy = h as f32 * 0.5;
+    let r = radius.min(hx).min(hy).max(0.0);
+    let bw = border_w.max(0.5);
+    let ihx = (hx - bw).max(0.0);
+    let ihy = (hy - bw).max(0.0);
+    let ir = (r - bw).max(0.0);
+    let stride = buf_w as usize;
+
+    let fill_rgb = (
+        (fill.0 & 0xFF) as f32,
+        ((fill.0 >> 8) & 0xFF) as f32,
+        ((fill.0 >> 16) & 0xFF) as f32,
+    );
+    let brd_rgb = (
+        (border.0 & 0xFF) as f32,
+        ((border.0 >> 8) & 0xFF) as f32,
+        ((border.0 >> 16) & 0xFF) as f32,
+    );
+
+    let sd_rbox = |px: f32, py: f32, b_hx: f32, b_hy: f32, b_r: f32| -> f32 {
+        let qx = px.abs() - b_hx + b_r;
+        let qy = py.abs() - b_hy + b_r;
+        let ox = qx.max(0.0);
+        let oy = qy.max(0.0);
+        (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - b_r
+    };
+    let blend = |dst: u32, sr: f32, sg: f32, sb: f32, a: f32| -> u32 {
+        let inv = 1.0 - a;
+        let dr = ((dst >> 16) & 0xFF) as f32;
+        let dg = ((dst >> 8) & 0xFF) as f32;
+        let db = (dst & 0xFF) as f32;
+        let rr = (dr * inv + sr * a).round().clamp(0.0, 255.0) as u32;
+        let gg = (dg * inv + sg * a).round().clamp(0.0, 255.0) as u32;
+        let bb = (db * inv + sb * a).round().clamp(0.0, 255.0) as u32;
+        0xFF00_0000 | (rr << 16) | (gg << 8) | bb
+    };
+
+    let sh_spread = 3.0_f32;
+    let sh_off_y = 2.0_f32;
+    let sx0 = (rect.left - 4).max(0);
+    let sy0 = (rect.top - 2).max(0);
+    let sx1 = (rect.right + 4).min(buf_w);
+    let sy1 = (rect.bottom + 6).min(buf_h);
+    for y in sy0..sy1 {
+        let py = (y as f32 + 0.5) - (cy + sh_off_y);
+        let row = (y as usize) * stride;
+        for x in sx0..sx1 {
+            let px = (x as f32 + 0.5) - cx;
+            let d = sd_rbox(px, py, hx, hy, r);
+            if d < sh_spread {
+                let sa = ((1.0 - (d / sh_spread).max(0.0)) * 0.28).clamp(0.0, 0.28);
+                if sa > 0.005 {
+                    buf[row + x as usize] = blend(buf[row + x as usize], 0.0, 0.0, 0.0, sa);
+                }
+            }
+        }
+    }
+
+    let x0 = (rect.left - 1).max(0);
+    let y0 = (rect.top - 1).max(0);
+    let x1 = (rect.right + 1).min(buf_w);
+    let y1 = (rect.bottom + 1).min(buf_h);
+    for y in y0..y1 {
+        let py = (y as f32 + 0.5) - cy;
+        let row = (y as usize) * stride;
+        for x in x0..x1 {
+            let px = (x as f32 + 0.5) - cx;
+            let outer_cov = (0.5 - sd_rbox(px, py, hx, hy, r)).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+            let inner_cov = (0.5 - sd_rbox(px, py, ihx, ihy, ir)).clamp(0.0, 1.0);
+            let idx = row + x as usize;
+            let mut dst = blend(buf[idx], brd_rgb.0, brd_rgb.1, brd_rgb.2, outer_cov);
+            if inner_cov > 0.0 {
+                dst = blend(dst, fill_rgb.0, fill_rgb.1, fill_rgb.2, inner_cov);
+            }
+            buf[idx] = dst;
+        }
+    }
+}
+
 fn draw_viewer_compare_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let t = (1.35 * scale).max(1.0);
-    let hw = 5.4 * scale;
-    let hh = 4.6 * scale;
+    let t = (1.3 * scale).max(1.05);
+    let hw = 5.0 * scale;
+    let hh = 4.2 * scale;
     // Outer frame
     canvas.draw_segment(cx - hw, cy - hh, cx + hw, cy - hh, t, col);
     canvas.draw_segment(cx - hw, cy + hh, cx + hw, cy + hh, t, col);
     canvas.draw_segment(cx - hw, cy - hh, cx - hw, cy + hh, t, col);
     canvas.draw_segment(cx + hw, cy - hh, cx + hw, cy + hh, t, col);
     // Vertical split curtain bar extending slightly above/below
-    canvas.draw_segment(cx, cy - hh - 1.4 * scale, cx, cy + hh + 1.4 * scale, t, col);
+    canvas.draw_segment(cx, cy - hh - 1.3 * scale, cx, cy + hh + 1.3 * scale, t, col);
 }
 
 fn draw_viewer_convert_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let t = (1.35 * scale).max(1.0);
-    let hw = 4.8 * scale;
+    let t = (1.3 * scale).max(1.05);
+    let hw = 4.7 * scale;
     let top_y = cy - 2.3 * scale;
     let bot_y = cy + 2.3 * scale;
-    let barb = 2.4 * scale;
+    let barb = 2.2 * scale;
     // Top right arrow (→)
     canvas.draw_segment(cx - hw, top_y, cx + hw, top_y, t, col);
     canvas.draw_segment(cx + hw, top_y, cx + hw - barb, top_y - barb, t, col);
@@ -923,10 +1123,8 @@ fn fill_translucent_badge(buf: &mut [u32], buf_w: i32, buf_h: i32, rect: RECT, a
         return;
     }
     let stride = buf_w as usize;
-    let bg_r = 18u32;
-    let bg_g = 22u32;
-    let bg_b = 29u32;
-    let alpha = 216u32;
+    let (bg_r, bg_g, bg_b) = colorref_rgb_u32(COL_BG);
+    let alpha = 220u32;
     let inv = 255u32 - alpha;
     for py in t..b {
         let row = (py as usize) * stride;
@@ -939,7 +1137,7 @@ fn fill_translucent_badge(buf: &mut [u32], buf_w: i32, buf_h: i32, rect: RECT, a
             buf[off] = 0xFF00_0000 | (cr << 16) | (cg << 8) | cb;
         }
     }
-    let border_col = pack_colorref(color(66, 74, 88));
+    let border_col = pack_colorref(COL_MENU_BORDER);
     let lu = l as usize;
     let ru = r as usize;
     buf[(t as usize) * stride + lu..(t as usize) * stride + ru].fill(border_col);
@@ -966,11 +1164,11 @@ fn draw_split_divider_buf(
 ) {
     let stride = buf_w as usize;
     let line_col = pack_colorref(if dragging {
-        color(125, 211, 252)
+        COL_ACCENT_HOVER
     } else {
-        color(235, 240, 248)
+        COL_TEXT_PRIMARY
     });
-    let shadow_col = pack_colorref(color(15, 18, 24));
+    let shadow_col = pack_colorref(COL_CANVAS_BG);
     for py in clip.top.max(0)..clip.bottom.min(buf_h) {
         let row = (py as usize) * stride;
         if split_x - 1 >= 0 && split_x - 1 < buf_w {
@@ -988,8 +1186,12 @@ fn draw_split_divider_buf(
     let cy = (clip.top + clip.bottom) / 2;
     let r_out = s(13, dpi).max(10);
     let r_in = r_out - s(2, dpi).max(2);
-    let fill = pack_colorref(color(24, 29, 38));
-    let ring = pack_colorref(if dragging { COL_ACCENT } else { color(210, 218, 232) });
+    let fill = pack_colorref(COL_BG);
+    let ring = pack_colorref(if dragging {
+        COL_ACCENT
+    } else {
+        COL_TEXT_SECONDARY
+    });
     for py in (cy - r_out).max(clip.top).max(0)..=(cy + r_out).min(clip.bottom - 1).min(buf_h - 1) {
         let dy = py - cy;
         let row = (py as usize) * stride;
@@ -1004,7 +1206,7 @@ fn draw_split_divider_buf(
         }
     }
     // Small left/right arrows inside handle
-    let arrow_col = pack_colorref(color(230, 236, 244));
+    let arrow_col = pack_colorref(COL_TEXT_PRIMARY);
     let off = s(5, dpi).max(4);
     let hs = s(3, dpi).max(2);
     for d in 0..=hs {
@@ -1033,22 +1235,20 @@ fn draw_viewer_anim_icon(
 ) {
     if playing {
         // Pause bars
-        let off = 2.6 * scale;
-        let hh = 4.6 * scale;
-        let t = (2.1 * scale).max(1.5);
+        let off = 2.4 * scale;
+        let hh = 4.2 * scale;
+        let t = (1.6 * scale).max(1.2);
         canvas.draw_segment(cx - off, cy - hh, cx - off, cy + hh, t, col);
         canvas.draw_segment(cx + off, cy - hh, cx + off, cy + hh, t, col);
     } else {
-        // Play triangle outline filled with 3 strokes
-        let x0 = cx - 3.2 * scale;
-        let x1 = cx + 4.2 * scale;
-        let hh = 4.6 * scale;
-        let t = (1.5 * scale).max(1.1);
+        // Crisp play triangle outline
+        let x0 = cx - 2.9 * scale;
+        let x1 = cx + 3.9 * scale;
+        let hh = 4.3 * scale;
+        let t = (1.3 * scale).max(1.05);
         canvas.draw_segment(x0, cy - hh, x0, cy + hh, t, col);
         canvas.draw_segment(x0, cy - hh, x1, cy, t, col);
         canvas.draw_segment(x0, cy + hh, x1, cy, t, col);
-        canvas.draw_segment(x0 + 1.4 * scale, cy - hh * 0.55, x1 - 1.2 * scale, cy, t, col);
-        canvas.draw_segment(x0 + 1.4 * scale, cy + hh * 0.55, x1 - 1.2 * scale, cy, t, col);
     }
 }
 
@@ -1216,13 +1416,13 @@ unsafe fn draw_metadata_drawer_text(st: &ViewerState, pr: RECT) {
 }
 
 fn draw_viewer_trash_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let t = (1.35 * scale).max(1.0);
-    let w = 4.6 * scale;
-    let h = 5.2 * scale;
+    let t = (1.3 * scale).max(1.05);
+    let w = 4.5 * scale;
+    let h = 5.0 * scale;
     canvas.draw_segment(
-        cx - w - 1.2 * scale,
+        cx - w - 1.1 * scale,
         cy - h * 0.65,
-        cx + w + 1.2 * scale,
+        cx + w + 1.1 * scale,
         cy - h * 0.65,
         t,
         col,
@@ -1257,7 +1457,7 @@ fn draw_viewer_trash_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col
         cy - h * 0.2,
         cx - w * 0.2,
         cy + h * 0.72,
-        (1.1 * scale).max(1.0),
+        (1.05 * scale).max(0.95),
         col,
     );
     canvas.draw_segment(
@@ -1265,13 +1465,13 @@ fn draw_viewer_trash_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col
         cy - h * 0.2,
         cx + w * 0.2,
         cy + h * 0.72,
-        (1.1 * scale).max(1.0),
+        (1.05 * scale).max(0.95),
         col,
     );
 }
 
 fn draw_viewer_rotate_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
-    let t = (1.35 * scale).max(1.15);
+    let t = (1.3 * scale).max(1.05);
     let r = 4.6 * scale;
     let arc_cy = cy + 0.3 * scale;
     // Exact SDF circular arc from +38° (bottom-right) sweeping 292° clockwise to 330° (top-right).
@@ -1283,7 +1483,7 @@ fn draw_viewer_rotate_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, co
     let end_rad = start_rad + sweep_rad;
     let ax = cx + end_rad.cos() * r;
     let ay = arc_cy + end_rad.sin() * r;
-    let barb = 2.85 * scale;
+    let barb = 2.75 * scale;
     canvas.draw_segment(ax, ay, ax - barb, ay, t, col);
     canvas.draw_segment(ax, ay, ax, ay - barb, t, col);
 }
@@ -1296,9 +1496,9 @@ fn draw_viewer_fullscreen_icon(
     active: bool,
     col: COLORREF,
 ) {
-    let t = (1.4 * scale).max(1.0);
-    let r = 4.6 * scale;
-    let arm = 2.6 * scale;
+    let t = (1.3 * scale).max(1.05);
+    let r = 4.5 * scale;
+    let arm = 2.5 * scale;
     if !active {
         // Outward corner brackets
         for &(sx, sy) in &[(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -1323,6 +1523,12 @@ fn draw_viewer_fullscreen_icon(
 const fn pack_colorref(c: COLORREF) -> u32 {
     let v = c.0;
     0xFF00_0000 | ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF)
+}
+
+#[inline(always)]
+const fn colorref_rgb_u32(c: COLORREF) -> (u32, u32, u32) {
+    let v = c.0;
+    (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
 }
 
 fn draw_clipped_frame_buf(
@@ -1371,11 +1577,11 @@ fn draw_clipped_frame_buf(
 #[inline]
 fn bg_pixel_rgb(checkerboard: bool, rel_x: i32, rel_y: i32, tile: i32) -> (u32, u32, u32) {
     if !checkerboard {
-        (20, 23, 29)
+        colorref_rgb_u32(COL_CANVAS_BG)
     } else if (((rel_x / tile) + (rel_y / tile)) & 1) == 0 {
-        (32, 37, 45)
+        colorref_rgb_u32(COL_CHECKER_A)
     } else {
-        (44, 51, 62)
+        colorref_rgb_u32(COL_CHECKER_B)
     }
 }
 

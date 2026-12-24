@@ -194,6 +194,53 @@ impl Canvas {
         }
     }
 
+    pub fn draw_rounded_box_alpha(
+        &mut self,
+        rect: RECT,
+        radius: f32,
+        fill: COLORREF,
+        alpha: f32,
+    ) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let cx = (rect.left + rect.right) as f32 * 0.5;
+        let cy = (rect.top + rect.bottom) as f32 * 0.5;
+        let hx = w as f32 * 0.5;
+        let hy = h as f32 * 0.5;
+        let r = radius.min(hx).min(hy).max(0.0);
+
+        let x0 = (rect.left - 1).max(0);
+        let y0 = (rect.top - 1).max(0);
+        let x1 = (rect.right + 1).min(self.width);
+        let y1 = (rect.bottom + 1).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let fill_rgb = colorref_to_rgb(fill);
+        let stride = self.width as usize;
+        for y in y0..y1 {
+            let py = (y as f32 + 0.5) - cy;
+            let row_off = (y as usize) * stride;
+            for x in x0..x1 {
+                let px = (x as f32 + 0.5) - cx;
+                let cov = (0.5 - sd_rounded_box(px, py, hx, hy, r)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let idx = row_off + x as usize;
+                self.pixels[idx] = blend_bgra(self.pixels[idx], fill_rgb, cov * alpha);
+            }
+        }
+    }
+
     pub fn draw_circle(&mut self, cx: f32, cy: f32, radius: f32, fill: COLORREF) {
         if radius <= 0.0 {
             return;
@@ -493,6 +540,89 @@ impl Canvas {
                     let alpha = (a as f32 / 255.0) * opacity;
                     self.pixels[di] = blend_bgra(self.pixels[di], rgb, alpha);
                 }
+            }
+        }
+    }
+
+    /// Soft diffused outer drop shadow around a rounded rectangle for floating dropdown flyouts.
+    pub fn draw_rounded_shadow(
+        &mut self,
+        rect: RECT,
+        radius: f32,
+        blur: f32,
+        offset_y: f32,
+        max_alpha: f32,
+    ) {
+        let blur = blur.max(1.0);
+        let max_alpha = max_alpha.clamp(0.0, 1.0);
+        if max_alpha <= 0.0 {
+            return;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let cx = (rect.left + rect.right) as f32 * 0.5;
+        let cy = (rect.top + rect.bottom) as f32 * 0.5 + offset_y;
+        let hx = w as f32 * 0.5;
+        let hy = h as f32 * 0.5;
+        let r = radius.min(hx).min(hy).max(0.0);
+
+        let x0 = ((rect.left as f32 - blur).floor() as i32).max(0);
+        let y0 = ((rect.top as f32 + offset_y - blur).floor() as i32).max(0);
+        let x1 = ((rect.right as f32 + blur).ceil() as i32).min(self.width);
+        let y1 = ((rect.bottom as f32 + offset_y + blur).ceil() as i32).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let inv_blur = 1.0 / blur;
+        let black = (0u8, 0u8, 0u8);
+        let stride = self.width as usize;
+        for y in y0..y1 {
+            let py = (y as f32 + 0.5) - cy;
+            let row_off = (y as usize) * stride;
+            for x in x0..x1 {
+                let px = (x as f32 + 0.5) - cx;
+                let d = sd_rounded_box(px, py, hx, hy, r);
+                if d >= blur {
+                    continue;
+                }
+                let a = if d <= 0.0 {
+                    max_alpha
+                } else {
+                    let t = (1.0 - d * inv_blur).clamp(0.0, 1.0);
+                    t * t * max_alpha
+                };
+                if a > 0.002 {
+                    let idx = row_off + x as usize;
+                    self.pixels[idx] = blend_bgra(self.pixels[idx], black, a);
+                }
+            }
+        }
+    }
+
+    /// Blends a clipped rectangular region toward `bg` by `alpha` (e.g. dimming disabled module sections).
+    pub fn dim_rect(&mut self, rect: RECT, bg: COLORREF, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            return;
+        }
+        let x0 = rect.left.max(0);
+        let y0 = rect.top.max(0);
+        let x1 = rect.right.min(self.width);
+        let y1 = rect.bottom.min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let bg_rgb = colorref_to_rgb(bg);
+        let stride = self.width as usize;
+        for y in y0..y1 {
+            let row_off = (y as usize) * stride;
+            for x in x0..x1 {
+                let idx = row_off + x as usize;
+                self.pixels[idx] = blend_bgra(self.pixels[idx], bg_rgb, alpha);
             }
         }
     }

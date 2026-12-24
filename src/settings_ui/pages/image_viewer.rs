@@ -1,16 +1,15 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    IMAGE_VIEWER_WHEEL_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, IMAGE_VIEWER_WHEEL_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
+use super::draw_section_header;
 use crate::image_viewer::AssociationStatus;
 use crate::shortcuts::{ShortcutLocation, ShortcutStatus};
 use crate::ui_common::{
     draw_action_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
     COL_ACCENT, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE,
     COL_SEGMENT_WELL, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -326,18 +325,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let assoc_status = core.image_viewer_assoc();
 
     // Section 1: Viewer parameters
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Параметры просмотра",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let row_single = sr(lay.row_viewer_single_instance);
@@ -418,18 +414,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 2: Windows Integration
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(298),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(316),
-        },
+        lay,
+        fonts,
+        dy,
+        298,
+        316,
         "Интеграция с Windows",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     draw_text_line(
@@ -502,19 +495,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
 
     // Section 3: Launch Shortcuts
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(442),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(460),
-        },
-        "Ярлыки запуска",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_section_header(mem_dc, lay, fonts, dy, 442, 460, "Ярлыки запуска", None);
 
     draw_text_line(
         mem_dc,

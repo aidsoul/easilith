@@ -1371,9 +1371,9 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
                     .is_ok_and(|s| s.success());
                 if ok {
                     crate::ui_common::toast::notify_background_toast(
-                        &crate::ui_common::toast::toast_info(
+                        &crate::ui_common::toast::toast_success(
                             "DNS-кэш очищен",
-                            "Команда ipconfig /flushdns выполнена успешно.",
+                            "ipconfig /flushdns",
                         ),
                     );
                 } else {
@@ -1391,10 +1391,7 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
             let ip = resolve_local_ipv4().ok_or("Не удалось определить локальный IPv4")?;
             if crate::screenshots::io::copy_text_to_clipboard(&ip) {
                 crate::ui_common::toast::notify_background_toast(
-                    &crate::ui_common::toast::toast_info(
-                        "Локальный IP скопирован",
-                        format!("{} помещён в буфер обмена.", ip),
-                    ),
+                    &crate::ui_common::toast::toast_success("Локальный IP скопирован", ip),
                 );
                 Ok(())
             } else {
@@ -1416,16 +1413,16 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
                     .is_ok_and(|s| s.success());
                 if ok {
                     crate::ui_common::toast::notify_background_toast(
-                        &crate::ui_common::toast::toast_info(
-                            "Процесс завершён",
-                            format!("{} остановлен.", exe_name),
+                        &crate::ui_common::toast::toast_success(
+                            "Процесс завершён принудительно",
+                            exe_name,
                         ),
                     );
                 } else {
                     crate::ui_common::toast::notify_background_toast(
                         &crate::ui_common::toast::toast_warning(
                             "Процесс не завершён",
-                            format!("Не удалось завершить {} (не найден или нет прав).", exe_name),
+                            format!("{} · не найден или нет прав", exe_name),
                         ),
                     );
                 }
@@ -1518,16 +1515,16 @@ pub(crate) fn execute_kill_window_process(hwnd_raw: isize) -> Result<String, &'s
             .is_ok_and(|s| s.success());
         if ok {
             crate::ui_common::toast::notify_background_toast(
-                &crate::ui_common::toast::toast_info(
-                    "Процесс завершён",
-                    format!("{} (PID {}) остановлен.", label, pid_str),
+                &crate::ui_common::toast::toast_success(
+                    "Процесс завершён принудительно",
+                    format!("{} · PID {}", label, pid_str),
                 ),
             );
         } else {
             crate::ui_common::toast::notify_background_toast(
                 &crate::ui_common::toast::toast_warning(
                     "Процесс не завершён",
-                    format!("Не удалось завершить {} (нет прав или уже закрыт).", label),
+                    format!("{} · PID {}", label, pid_str),
                 ),
             );
         }

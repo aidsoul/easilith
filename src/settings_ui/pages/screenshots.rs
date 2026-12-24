@@ -1,11 +1,11 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    HOTKEYS_GROUP_SCREENSHOTS, SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS,
-    SCREENSHOT_FORMAT_PRESETS, SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, HOTKEYS_GROUP_SCREENSHOTS,
+    SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS, SCREENSHOT_FORMAT_PRESETS,
+    SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
-use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text};
+use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text, draw_section_header};
 use crate::ui_common::{
     draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
     COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL,
@@ -13,8 +13,8 @@ use crate::ui_common::{
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
+    HDC,
 };
 
 pub(in crate::settings_ui) fn hit_test(
@@ -400,21 +400,17 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let dy = -view.scroll_y;
     let sr = |r: RECT| shift_rect_y(r, dy);
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let shots_on = core.draft_cfg.enable_screenshots_module;
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Формат и сохранение",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let row_clip = sr(lay.row_shots_clipboard);
@@ -694,35 +690,19 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(406),
-            right: s(480),
-            bottom: sy(424),
-        },
+        lay,
+        fonts,
+        dy,
+        406,
+        424,
         "Горячие клавиши",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(406),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(424),
-        },
-        if shots_on {
+        Some(if shots_on {
             "Нажмите на комбинацию для смены"
         } else {
             "Отключаются вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        }),
     );
 
     draw_hotkey_rows_text(

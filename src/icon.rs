@@ -292,204 +292,108 @@ fn sample_main_icon_pixel(u: f32, v: f32) -> [f32; 4] {
     [color[0], color[1], color[2], 1.0]
 }
 
-/// Image Editor icon: photo frame with twin rounded mountains, accent sun, adjustment slider,
-/// and diagonal stylus with cutout halo on the shared Easilith dark squircle badge.
+/// Image Editor icon: bold diagonal pencil/stylus silhouette on the shared Easilith dark squircle
+/// badge, unmistakably distinct from Main and Viewer even at 16x16 and 32x32.
 fn sample_editor_icon_pixel(u: f32, v: f32) -> [f32; 4] {
-    let Some(badge) = sample_badge_base(u, v, 0.50, 0.44) else {
+    let Some(mut color) = sample_badge_base(u, v, 0.46, 0.54) else {
         return [0.0, 0.0, 0.0, 0.0];
     };
-    let mut color = badge;
 
-    const FRAME_CX: f32 = 0.490;
-    const FRAME_CY: f32 = 0.500;
-    const FRAME_HX: f32 = 0.295;
-    const FRAME_HY: f32 = 0.290;
-    const FRAME_R: f32 = 0.082;
-    const BORDER_W: f32 = 0.046;
+    // Rotated pencil coordinates centered on badge:
+    // `along` points bottom-left (tip) -> top-right (cap), `across` is perpendicular.
+    let du = u - 0.50;
+    let dv = v - 0.50;
+    let along = (du - dv) * std::f32::consts::FRAC_1_SQRT_2;
+    let across = (du + dv) * std::f32::consts::FRAC_1_SQRT_2;
 
-    const INNER_HX: f32 = FRAME_HX - BORDER_W;
-    const INNER_HY: f32 = FRAME_HY - BORDER_W;
-    const INNER_R: f32 = 0.040;
+    const HW: f32 = 0.112;
+    const TIP_X: f32 = -0.350;
+    const NECK_X: f32 = -0.120;
+    const TIP_R: f32 = 0.016;
+    const SHAFT_END: f32 = 0.145;
+    const CAP_START: f32 = 0.195;
+    const CAP_END: f32 = 0.330;
+    const CAP_R: f32 = 0.052;
+    const LEAD_CUT: f32 = -0.268;
 
-    const DIV_TOP: f32 = 0.606;
-    const DIV_BOT: f32 = 0.648;
+    let tri_hw = HW - TIP_R;
+    let pencil_sdf = |a: f32, c: f32| -> (f32, f32, f32) {
+        let tip = sd_triangle(a, c, TIP_X + TIP_R, 0.0, NECK_X, -tri_hw, NECK_X, tri_hw) - TIP_R;
+        let shaft_cx = (NECK_X + SHAFT_END) * 0.5;
+        let shaft_hx = (SHAFT_END - NECK_X) * 0.5;
+        let shaft = sd_rounded_box(a - shaft_cx, c, shaft_hx, HW, 0.0);
+        // Flat front edge facing the shaft, rounded eraser cap at top-right.
+        let cap_flat = sd_rounded_box(a - (CAP_START + 0.042), c, 0.042, HW, 0.0);
+        let cap_round = sd_rounded_box(a - (CAP_START + CAP_END) * 0.5, c, (CAP_END - CAP_START) * 0.5, HW, CAP_R);
+        let cap = cap_flat.min(cap_round);
+        (tip, shaft, cap)
+    };
 
-    // Stylus geometry in local tip-origin coordinates rotated -45 deg.
-    const TIP_X: f32 = 0.604;
-    const TIP_Y: f32 = 0.695;
-    const PEN_HW: f32 = 0.034;
-    const TIP_LEN: f32 = 0.086;
-    const TIP_R: f32 = 0.005;
-    const BAND_START: f32 = 0.268;
-    const BAND_END: f32 = 0.294;
-    const CAP_CENTER: f32 = 0.332;
-    const CUTOUT_W: f32 = 0.024;
-
-    let dxp = u - TIP_X;
-    let dyp = v - TIP_Y;
-    let along = (dxp - dyp) * std::f32::consts::FRAC_1_SQRT_2;
-    let across = (dxp + dyp) * std::f32::consts::FRAC_1_SQRT_2;
-
-    // Keep cone shoulders flush with PEN_HW for a seamless join to the shaft.
-    let tri_hw = PEN_HW - TIP_R;
-    let tip_d = sd_triangle(along, across, 0.008, 0.0, TIP_LEN, -tri_hw, TIP_LEN, tri_hw) - TIP_R;
-    let body_center = (TIP_LEN + CAP_CENTER) * 0.5;
-    let body_half_len = (CAP_CENTER - TIP_LEN) * 0.5;
-    let body_d = sd_rounded_box(along - body_center, across, body_half_len, PEN_HW, 0.0);
-    let cap_dx = along - CAP_CENTER;
-    let cap_d = (cap_dx * cap_dx + across * across).sqrt() - PEN_HW;
-    let pen_d = tip_d.min(body_d).min(cap_d);
-
-    // Soft contact shadow underneath the photo frame.
-    let sh_d = sd_rounded_box(u - FRAME_CX, (v - 0.018) - FRAME_CY, FRAME_HX, FRAME_HY, FRAME_R);
-    if sh_d < 0.030 {
-        let sh_alpha = (1.0 - smoothstep(-0.005, 0.030, sh_d)) * 0.34;
+    // Soft downward contact shadow for subtle depth against the dark graphite badge.
+    let s_du = u - 0.50;
+    let s_dv = (v - 0.022) - 0.50;
+    let s_along = (s_du - s_dv) * std::f32::consts::FRAC_1_SQRT_2;
+    let s_across = (s_du + s_dv) * std::f32::consts::FRAC_1_SQRT_2;
+    let (sh_tip, sh_shaft, sh_cap) = pencil_sdf(s_along, s_across);
+    let sh_d = sh_tip.min(sh_shaft).min(sh_cap);
+    if sh_d < 0.036 {
+        let sh_alpha = (1.0 - smoothstep(-0.005, 0.036, sh_d)) * 0.34;
         color = blend_rgb(color, [0.02, 0.02, 0.03], sh_alpha);
     }
 
-    let outer_d = sd_rounded_box(u - FRAME_CX, v - FRAME_CY, FRAME_HX, FRAME_HY, FRAME_R);
-    if outer_d <= 0.0 {
-        let inner_d = sd_rounded_box(u - FRAME_CX, v - FRAME_CY, INNER_HX, INNER_HY, INNER_R);
-        if inner_d > 0.0 || (DIV_TOP..=DIV_BOT).contains(&v) {
-            let vt = ((v - (FRAME_CY - FRAME_HY)) / (2.0 * FRAME_HY)).clamp(0.0, 1.0);
+    let (tip_d, shaft_d, cap_d) = pencil_sdf(along, across);
+    // Normalized shading across pencil width: 0 = top-left lit edge, 1 = bottom-right shaded edge.
+    let shade_t = ((across / HW).clamp(-1.0, 1.0) + 1.0) * 0.5;
+
+    // 1. Blue accent shaft (#4CC2FF -> #0078D4) — instant visual tie to Easilith family.
+    if shaft_d <= 0.0 {
+        let along_t = ((along - NECK_X) / (SHAFT_END - NECK_X)).clamp(0.0, 1.0);
+        let grad = (shade_t * 0.72 + (1.0 - along_t) * 0.28).clamp(0.0, 1.0);
+        let mut c = [
+            lerp(0.320, 0.000, grad),
+            lerp(0.780, 0.471, grad),
+            lerp(1.000, 0.831, grad),
+        ];
+        if across < -HW + 0.026 {
+            c = blend_rgb(c, [0.80, 0.95, 1.00], 0.28);
+        }
+        return [c[0], c[1], c[2], 1.0];
+    }
+
+    // 2. Tip cone — crisp cool silver-white with cyan-blue graphite nib.
+    if tip_d <= 0.0 {
+        if along <= LEAD_CUT {
             let mut c = [
-                lerp(0.965, 0.835, vt),
-                lerp(0.969, 0.855, vt),
-                lerp(0.976, 0.885, vt),
+                lerp(0.450, 0.040, shade_t),
+                lerp(0.840, 0.520, shade_t),
+                lerp(1.000, 0.890, shade_t),
             ];
-            if outer_d > -0.013 {
-                let rim_fade = 1.0 - smoothstep(FRAME_CY - 0.14, FRAME_CY + 0.12, v);
-                c = blend_rgb(c, [1.0, 1.0, 1.0], 0.32 * rim_fade);
+            if across < 0.0 {
+                c = blend_rgb(c, [0.85, 0.96, 1.00], 0.22);
             }
-            color = c;
-        } else if v < DIV_TOP {
-            let top_y = FRAME_CY - INNER_HY;
-            let ivt = ((v - top_y) / (DIV_TOP - top_y)).clamp(0.0, 1.0);
-            let mut ic = [
-                lerp(0.088, 0.060, ivt),
-                lerp(0.098, 0.068, ivt),
-                lerp(0.120, 0.086, ivt),
-            ];
-
-            let sun_dx = u - 0.542;
-            let sun_dy = v - 0.365;
-            let sun_r = (sun_dx * sun_dx + sun_dy * sun_dy).sqrt();
-            let sky_glow = (1.0 - sun_r * 4.0).clamp(0.0, 1.0);
-            ic = blend_rgb(ic, [0.16, 0.62, 0.96], sky_glow * sky_glow * 0.16);
-
-            let white_peak_d =
-                sd_triangle(u, v, 0.210, DIV_TOP + 0.025, 0.382, 0.422, 0.578, DIV_TOP + 0.025)
-                    - 0.020;
-            let blue_peak_d =
-                sd_triangle(u, v, 0.465, DIV_TOP + 0.025, 0.625, 0.462, 0.775, DIV_TOP + 0.025)
-                    - 0.022;
-            let sun_d = sun_r - 0.050;
-
-            if white_peak_d <= 0.0 {
-                let mt = ((v - 0.405) / (DIV_TOP - 0.405)).clamp(0.0, 1.0);
-                ic = [
-                    lerp(0.955, 0.790, mt),
-                    lerp(0.962, 0.818, mt),
-                    lerp(0.976, 0.858, mt),
-                ];
-            } else if blue_peak_d <= 0.0 {
-                let mt = ((v - 0.440) / (DIV_TOP - 0.440)).clamp(0.0, 1.0);
-                ic = [
-                    lerp(0.298, 0.000, mt),
-                    lerp(0.761, 0.471, mt),
-                    lerp(1.000, 0.831, mt),
-                ];
-            } else if sun_d <= 0.0 {
-                let st = ((sun_dx + sun_dy) / 0.100 + 0.5).clamp(0.0, 1.0);
-                ic = [
-                    lerp(0.490, 0.020, st),
-                    lerp(0.855, 0.500, st),
-                    lerp(1.000, 0.890, st),
-                ];
-            }
-            color = ic;
-        } else {
-            let bot_y = FRAME_CY + INNER_HY;
-            let svt = ((v - DIV_BOT) / (bot_y - DIV_BOT)).clamp(0.0, 1.0);
-            let mut ic = [
-                lerp(0.075, 0.058, svt),
-                lerp(0.082, 0.064, svt),
-                lerp(0.098, 0.078, svt),
-            ];
-
-            let slider_cy = (DIV_BOT + bot_y) * 0.5;
-            const TRACK_HX: f32 = 0.198;
-            const TRACK_HY: f32 = 0.018;
-            const KNOB_CX: f32 = 0.505;
-            const KNOB_HX: f32 = 0.020;
-            const KNOB_HY: f32 = 0.034;
-
-            let track_d = sd_rounded_box(u - FRAME_CX, v - slider_cy, TRACK_HX, TRACK_HY, TRACK_HY);
-            if track_d <= 0.0 {
-                if u <= KNOB_CX {
-                    let ut = ((u - (FRAME_CX - TRACK_HX)) / (KNOB_CX - (FRAME_CX - TRACK_HX)))
-                        .clamp(0.0, 1.0);
-                    ic = [
-                        lerp(0.000, 0.300, ut),
-                        lerp(0.470, 0.760, ut),
-                        lerp(0.850, 1.000, ut),
-                    ];
-                } else {
-                    ic = [0.31, 0.34, 0.39];
-                }
-            }
-
-            let knob_sh =
-                sd_rounded_box(u - KNOB_CX, (v - 0.008) - slider_cy, KNOB_HX, KNOB_HY, KNOB_HX);
-            if knob_sh < 0.016 {
-                let sa = (1.0 - smoothstep(-0.003, 0.016, knob_sh)) * 0.38;
-                ic = blend_rgb(ic, [0.02, 0.02, 0.03], sa);
-            }
-
-            let knob_d = sd_rounded_box(u - KNOB_CX, v - slider_cy, KNOB_HX, KNOB_HY, KNOB_HX);
-            if knob_d <= 0.0 {
-                let vt = ((v - (slider_cy - KNOB_HY)) / (2.0 * KNOB_HY)).clamp(0.0, 1.0);
-                ic = [
-                    lerp(0.970, 0.840, vt),
-                    lerp(0.975, 0.860, vt),
-                    lerp(0.985, 0.890, vt),
-                ];
-            }
-            color = ic;
+            return [c[0], c[1], c[2], 1.0];
         }
+        let mut c = [
+            lerp(0.970, 0.775, shade_t),
+            lerp(0.975, 0.802, shade_t),
+            lerp(0.985, 0.845, shade_t),
+        ];
+        if tip_d > -0.016 && across < 0.0 {
+            c = blend_rgb(c, [1.0, 1.0, 1.0], 0.30);
+        }
+        return [c[0], c[1], c[2], 1.0];
     }
 
-    // Stylus cutout halo and soft shadow cleanly separate the pencil from the frame.
-    if pen_d < CUTOUT_W {
-        let mut cut_col = badge;
-        if pen_d < 0.016 {
-            let sa = (1.0 - smoothstep(0.0, 0.016, pen_d)) * 0.28;
-            cut_col = blend_rgb(cut_col, [0.01, 0.01, 0.02], sa);
+    // 3. Rear eraser/cap — crisp cool white separated from the blue shaft by a clean dark groove.
+    if cap_d <= 0.0 {
+        let mut c = [
+            lerp(0.955, 0.785, shade_t),
+            lerp(0.962, 0.810, shade_t),
+            lerp(0.975, 0.850, shade_t),
+        ];
+        if cap_d > -0.016 && across < 0.0 {
+            c = blend_rgb(c, [1.0, 1.0, 1.0], 0.32);
         }
-        color = cut_col;
-    }
-
-    if pen_d <= 0.0 {
-        let shade_t = ((across / PEN_HW).clamp(-1.0, 1.0) + 1.0) * 0.5;
-        let c = if (BAND_START..=BAND_END).contains(&along) {
-            [
-                lerp(0.320, 0.000, shade_t),
-                lerp(0.780, 0.470, shade_t),
-                lerp(1.000, 0.840, shade_t),
-            ]
-        } else if along > BAND_END {
-            [
-                lerp(0.960, 0.820, shade_t),
-                lerp(0.970, 0.840, shade_t),
-                lerp(0.980, 0.880, shade_t),
-            ]
-        } else {
-            [
-                lerp(0.980, 0.820, shade_t),
-                lerp(0.985, 0.845, shade_t),
-                lerp(0.992, 0.880, shade_t),
-            ]
-        };
         return [c[0], c[1], c[2], 1.0];
     }
 

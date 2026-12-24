@@ -16,9 +16,9 @@ use crate::ipc::InputCaptureKind;
 use crate::shortcuts::ShortcutLocation;
 use crate::ui_common::{
     draw_action_button_shape, draw_chevron_left, draw_icon_folder, draw_icon_history,
-    draw_text_line, draw_toggle_row_shapes, measure_text_width, pt_in_rect, Canvas, COL_ACCENT,
-    COL_CARD, COL_CARD_BORDER, COL_ERROR_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes, measure_text_width,
+    pt_in_rect, Canvas, COL_ACCENT, COL_CARD, COL_CARD_BORDER, COL_ERROR_TEXT, COL_TEXT_DIM,
+    COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1157,13 +1157,12 @@ pub(super) fn draw_inline_module_content_shapes(
         }
     }
 
-    // Footer reset button (inside scroll flow with BOTTOM_SCROLL_PAD below)
-    draw_action_button_shape(
+    // Footer reset button (quiet secondary style inside scroll flow with increased top spacing)
+    draw_subtle_button_shape(
         canvas,
         sr(lay.btn_reset),
         sf(4.0),
         border_w,
-        false,
         view.hovered == Some(ModuleHitTarget::ResetModule),
         view.pressed == Some(ModuleHitTarget::ResetModule),
     );
@@ -1349,7 +1348,11 @@ pub(super) unsafe fn draw_inline_module_content_text(
     draw_text_line(
         mem_dc,
         fonts.body,
-        COL_TEXT_PRIMARY,
+        if view.hovered == Some(ModuleHitTarget::ResetModule) {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_SECONDARY
+        },
         sr(lay.btn_reset),
         "По умолчанию",
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,

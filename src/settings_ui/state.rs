@@ -117,7 +117,6 @@ pub(super) struct ModuleMeta {
     pub(super) subtitle: &'static str,
     pub(super) keywords: &'static str,
     pub(super) actions: &'static [CommandAction],
-    pub(super) on_demand: bool,
 }
 
 /// Ordered static registry grouped cleanly by category for predictable, scalable presentation
@@ -131,7 +130,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Перенос окон и прозрачность действиями по заголовку",
         keywords: "жесты заголовок окна перенос монитор прозрачность колесо пкм скм titlebar gestures opacity transfer mouse",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::Hotkeys,
@@ -140,7 +138,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Горячие клавиши для перемещения, сетки, закрепления и скрытия окон",
         keywords: "управление окнами горячие клавиши хоткеи аккорд префикс перемещение закрепление поверх всех трей центр без рамок сетка половины четверти трети пресет tiling grid hotkeys chords prefix windows pin tray fullscreen",
         actions: &HOTKEYS_GROUP_WINDOWS,
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::WindowMemory,
@@ -149,7 +146,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Запоминание позиций окон и список исключений",
         keywords: "память позиций окон запоминание восстановление исключения история sqlite window memory positions exclusions",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::AltTab,
@@ -158,7 +154,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Выбор монитора для системного переключателя Alt+Tab",
         keywords: "переключатель alt+tab alttab монитор экран курсор окна switcher monitor",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::SecondaryTaskbar,
@@ -167,7 +162,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Автопрозрачность панелей задач и плавное появление при наведении",
         keywords: "панели задач таскбар автопрозрачность скрытие наведение мониторы taskbar fade transparency",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::WindowSnap,
@@ -176,7 +170,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Магнитное прилипание окон, перетаскивание Alt+мышь, меню и свертывание",
         keywords: "прилипание магнит окна altsnap snap autosnap перетаскивание ресайз заголовок roll меню задний план без рамки",
         actions: &HOTKEYS_GROUP_WINDOW_SNAP,
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::AppProfiles,
@@ -185,7 +178,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Правила для .exe: безрамочный режим, свободный курсор и исключения",
         keywords: "профили приложений правила exe borderless рамка свободный курсор исключения snap память sqlite app_profiles",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::FreeCursor,
@@ -194,7 +186,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Свободный выход курсора за пределы окна в 3D-играх",
         keywords: "свободный курсор игры 3d clipcursor выход монитор free cursor mouse games",
         actions: &HOTKEYS_GROUP_CURSOR,
-        on_demand: false,
     },
     // Category: Графика
     ModuleMeta {
@@ -204,7 +195,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Снимки экрана, окон и области без нагрузки в простое",
         keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка прокрутка scrolling длинный склейка",
         actions: &HOTKEYS_GROUP_SCREENSHOTS,
-        on_demand: true,
     },
     ModuleMeta {
         id: ModuleId::ImageViewer,
@@ -213,7 +203,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Быстрый просмотр фото и замена стандартного средства Windows",
         keywords: "просмотр изображений фото картинки ассоциации windows png jpg webp gif ico viewer photo",
         actions: &[],
-        on_demand: true,
     },
     ModuleMeta {
         id: ModuleId::ImageEditor,
@@ -222,7 +211,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Обрезка, вырезание и перемещение фрагментов, аннотации и зум/пан",
         keywords: "редактор изображений аннотации обрезка вырезание кисть рисование зум ярлык поворот отразить размер editor paint crop draw rotate flip resize",
         actions: &HOTKEYS_GROUP_EDITOR,
-        on_demand: true,
     },
     // Category: Поиск и инструменты
     ModuleMeta {
@@ -232,7 +220,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Мгновенный поиск приложений и файлов по Win+F без нагрузки в простое",
         keywords: "быстрый поиск лаунчер запуск приложения файлы индекс gitignore win+f launcher search files apps алиасы сниппеты конвертер",
         actions: &HOTKEYS_GROUP_LAUNCHER,
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::ClipboardHistory,
@@ -241,7 +228,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Опциональная буферизация текста только в ОЗУ без паролей и записи на диск",
         keywords: "буфер обмена история clipboard history ttl cb: озу ram пароли исключения",
         actions: &[],
-        on_demand: false,
     },
     ModuleMeta {
         id: ModuleId::ProcessKiller,
@@ -250,7 +236,6 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         subtitle: "Принудительное закрытие зависших приложений по хоткею или клику",
         keywords: "завершение процессов убить процесс закрыть зависло зависшее окно прицел kill process terminate hung ghost taskkiller xkill",
         actions: &HOTKEYS_GROUP_PROCESS_KILLER,
-        on_demand: true,
     },
 ];
 
@@ -293,10 +278,6 @@ impl ModuleId {
 
     pub(super) const fn subtitle(self) -> &'static str {
         self.meta().subtitle
-    }
-
-    pub(super) const fn on_demand(self) -> bool {
-        self.meta().on_demand
     }
 
     pub(super) const fn enable_label(self) -> &'static str {
@@ -653,6 +634,13 @@ pub(super) enum StatusKind {
     Capturing,
     Notice,
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModuleDotState {
+    ActiveInMemory(COLORREF),
+    OnDemand(COLORREF),
+    Disabled,
 }
 
 /// Ephemeral state held ONLY while viewing a category list (`ActivePage::Category`).
@@ -1213,16 +1201,16 @@ impl SharedSettingsCore {
         self.release_page_caches();
     }
 
-    /// Allocation-free status dot color for Pass 1 canvas drawing.
-    pub(super) fn module_row_dot_color(&self, module: ModuleId) -> COLORREF {
+    /// Allocation-free 3-state status indicator for Pass 1 canvas drawing.
+    pub(super) fn module_row_dot_state(&self, module: ModuleId) -> ModuleDotState {
         if !self.module_enabled(module) {
-            return COL_TEXT_DIM;
+            return ModuleDotState::Disabled;
         }
         if !self.runtime_synced {
-            return COL_TEXT_MUTED;
+            return ModuleDotState::OnDemand(COL_TEXT_MUTED);
         }
         if self.module_enabled(module) != self.applied_module_enabled(module) {
-            return COL_ACCENT;
+            return ModuleDotState::ActiveInMemory(COL_ACCENT);
         }
         let m = &self.runtime_modules;
         match module {
@@ -1230,44 +1218,44 @@ impl SharedSettingsCore {
                 let active = (self.applied_cfg.titlebar_needs_mouse_hook() && m.mouse_hook_active)
                     || (self.applied_cfg.titlebar_needs_keyboard_hook() && m.keyboard_hook_active);
                 if active {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::Hotkeys => {
                 if self.applied_cfg.has_active_window_hotkeys() && m.keyboard_hook_active {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::FreeCursor => {
                 if m.free_cursor_running {
-                    COL_ACCENT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 }
             }
             ModuleId::AltTab => {
                 if m.alt_tab_running {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::WindowMemory => {
                 if m.window_memory_running {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::Screenshots => {
                 if m.screenshots_busy {
-                    COL_ACCENT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::SecondaryTaskbar => {
@@ -1275,34 +1263,33 @@ impl SharedSettingsCore {
                     && m.secondary_taskbar_count > 0
                     && m.mouse_hook_active
                 {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::ImageViewer => {
+                // On-demand module: holds 0 MB and no background hooks/processes when idle.
                 if m.image_viewer_open {
-                    COL_ACCENT
-                } else if self.image_viewer_assoc_status == Some(AssociationStatus::Registered) {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::Launcher => {
                 if m.launcher_indexing {
-                    COL_ACCENT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else if m.launcher_running && m.keyboard_hook_active {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::ImageEditor => {
                 if m.image_editor_open {
-                    COL_ACCENT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::WindowSnap => {
@@ -1310,30 +1297,30 @@ impl SharedSettingsCore {
                     || (self.applied_cfg.window_snap_needs_mouse_hook() && m.mouse_hook_active)
                     || (self.applied_cfg.has_active_window_snap_hotkeys() && m.keyboard_hook_active);
                 if active {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::AppProfiles => {
                 if m.app_profiles_running || m.app_profiles_count > 0 {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::ClipboardHistory => {
                 if m.clipboard_history_running {
-                    COL_SUCCESS_TEXT
+                    ModuleDotState::ActiveInMemory(COL_SUCCESS_TEXT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
             ModuleId::ProcessKiller => {
                 if m.process_killer_picker_open {
-                    COL_ACCENT
+                    ModuleDotState::ActiveInMemory(COL_ACCENT)
                 } else {
-                    COL_TEXT_MUTED
+                    ModuleDotState::OnDemand(COL_TEXT_MUTED)
                 }
             }
         }
@@ -1523,17 +1510,10 @@ impl SharedSettingsCore {
         if !self.runtime_synced {
             return "Обновление состояния…";
         }
-        let in_memory = self.module_ram_bytes(module) > 0;
-        if module.on_demand() {
-            if in_memory {
-                "Активен в памяти"
-            } else {
-                "По запросу"
-            }
-        } else if in_memory {
-            "Активен в памяти"
-        } else {
-            "По запросу"
+        match self.module_row_dot_state(module) {
+            ModuleDotState::ActiveInMemory(_) => "Активен в памяти",
+            ModuleDotState::OnDemand(_) => "По запросу · 0 МБ в простое",
+            ModuleDotState::Disabled => "Выключен",
         }
     }
 
@@ -1600,10 +1580,18 @@ impl SharedSettingsCore {
     pub(super) fn module_status_badge(&self, module: ModuleId) -> (String, COLORREF) {
         let draft_on = self.module_enabled(module);
         if !self.runtime_synced {
-            return if draft_on {
-                ("Включён".into(), COL_TEXT_MUTED)
-            } else {
+            return if !draft_on {
                 ("Выключен".into(), COL_TEXT_DIM)
+            } else if matches!(
+                module,
+                ModuleId::Screenshots
+                    | ModuleId::ImageViewer
+                    | ModuleId::ImageEditor
+                    | ModuleId::ProcessKiller
+            ) {
+                ("По запросу".into(), COL_TEXT_MUTED)
+            } else {
+                ("Активен".into(), COL_SUCCESS_TEXT)
             };
         }
 
@@ -1626,107 +1614,66 @@ impl SharedSettingsCore {
                 if hook_active {
                     ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::Hotkeys => {
                 if self.applied_cfg.has_active_window_hotkeys() && m.keyboard_hook_active {
                     ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::FreeCursor => {
                 if m.free_cursor_running {
-                    ("Активен".into(), COL_ACCENT)
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_SUCCESS_TEXT)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::AltTab => {
                 if m.alt_tab_running {
                     ("Активен".into(), COL_SUCCESS_TEXT)
-                } else if self.applied_cfg.alt_tab_mode == AltTabPositionMode::System {
-                    ("Системный".into(), COL_TEXT_MUTED)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::WindowMemory => {
                 if m.window_memory_running {
-                    if m.saved_window_entries > 0 {
-                        (
-                            format!("Активен ({})", m.saved_window_entries),
-                            COL_SUCCESS_TEXT,
-                        )
-                    } else {
-                        ("Активен".into(), COL_SUCCESS_TEXT)
-                    }
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
-                }
-            }
-            ModuleId::Screenshots => {
-                if m.screenshots_busy {
-                    ("Захват…".into(), COL_ACCENT)
-                } else if self.applied_cfg.has_active_screenshot_hotkeys() {
                     ("По запросу".into(), COL_TEXT_MUTED)
-                } else {
-                    ("Без клавиш".into(), COL_TEXT_MUTED)
                 }
             }
+            ModuleId::Screenshots => ("По запросу".into(), COL_TEXT_MUTED),
             ModuleId::SecondaryTaskbar => {
-                if m.secondary_taskbar_running {
-                    if m.secondary_taskbar_count > 0 && m.mouse_hook_active {
-                        (
-                            format!("Активен ({})", m.secondary_taskbar_count),
-                            COL_SUCCESS_TEXT,
-                        )
-                    } else if m.secondary_taskbar_count == 0 {
-                        ("Ожидание (нет панелей)".into(), COL_TEXT_MUTED)
-                    } else {
-                        ("Ожидание".into(), COL_TEXT_MUTED)
-                    }
+                if m.secondary_taskbar_running && m.secondary_taskbar_count > 0 && m.mouse_hook_active {
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::ImageViewer => {
                 if m.image_viewer_open {
-                    ("Открыто".into(), COL_ACCENT)
-                } else if self.image_viewer_assoc_status == Some(AssociationStatus::Registered) {
-                    ("Зарегистрирован".into(), COL_SUCCESS_TEXT)
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
                     ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::Launcher => {
                 if m.launcher_indexing {
-                    ("Индексация…".into(), COL_ACCENT)
+                    ("Обновление…".into(), COL_ACCENT)
                 } else if m.launcher_running {
-                    if m.launcher_indexed_count > 0 {
-                        (
-                            format!("Активен ({})", m.launcher_indexed_count),
-                            COL_SUCCESS_TEXT,
-                        )
-                    } else {
-                        ("Активен".into(), COL_SUCCESS_TEXT)
-                    }
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::ImageEditor => {
                 if m.image_editor_open {
-                    ("Открыт".into(), COL_ACCENT)
-                } else if self
-                    .applied_cfg
-                    .hotkey_for_action(CommandAction::OpenImageEditor)
-                    .is_some()
-                {
-                    ("По запросу".into(), COL_TEXT_MUTED)
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Без клавиши".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::WindowSnap => {
@@ -1736,37 +1683,24 @@ impl SharedSettingsCore {
                 if active {
                     ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::AppProfiles => {
                 if m.app_profiles_running {
-                    (format!("Активен · {}", m.app_profiles_count), COL_SUCCESS_TEXT)
-                } else if m.app_profiles_count > 0 {
-                    (format!("Правил: {}", m.app_profiles_count), COL_SUCCESS_TEXT)
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
+                    ("По запросу".into(), COL_TEXT_MUTED)
                 }
             }
             ModuleId::ClipboardHistory => {
                 if m.clipboard_history_running {
-                    (
-                        format!("Активен ({})", m.clipboard_history_count),
-                        COL_SUCCESS_TEXT,
-                    )
+                    ("Активен".into(), COL_SUCCESS_TEXT)
                 } else {
-                    ("Ожидание".into(), COL_TEXT_MUTED)
-                }
-            }
-            ModuleId::ProcessKiller => {
-                if m.process_killer_picker_open {
-                    ("Прицел…".into(), COL_ACCENT)
-                } else if self.applied_cfg.has_active_process_killer_hotkeys() {
                     ("По запросу".into(), COL_TEXT_MUTED)
-                } else {
-                    ("Без клавиш".into(), COL_TEXT_MUTED)
                 }
             }
+            ModuleId::ProcessKiller => ("По запросу".into(), COL_TEXT_MUTED),
         }
     }
 
@@ -2294,7 +2228,7 @@ impl SettingsDialogState {
                     }
                     return None;
                 }
-                if y <= sh.header_divider_y {
+                if y <= sh.header_divider_y || y >= sh.category_viewport_bottom {
                     return None;
                 }
                 let list = list_modules_for_category(core, p.category, p.only_active);
@@ -2315,6 +2249,9 @@ impl SettingsDialogState {
                     if pt_in_rect(sh.btn_header_clear_search, x, y) {
                         return Some(ShellHitTarget::HeaderClearSearch);
                     }
+                    return None;
+                }
+                if y >= sh.category_viewport_bottom {
                     return None;
                 }
                 for (idx, &module) in p.matched.as_slice().iter().enumerate() {
@@ -2427,7 +2364,7 @@ impl SettingsDialogState {
         }
         match &self.active_page {
             ActivePage::Category(p) => {
-                if y <= sh.header_divider_y {
+                if y <= sh.header_divider_y || y >= sh.category_viewport_bottom {
                     return None;
                 }
                 let list = list_modules_for_category(core, p.category, p.only_active);
@@ -2441,7 +2378,7 @@ impl SettingsDialogState {
                 None
             }
             ActivePage::Search(p) => {
-                if y <= sh.header_divider_y {
+                if y <= sh.header_divider_y || y >= sh.category_viewport_bottom {
                     return None;
                 }
                 for (idx, &module) in p.matched.as_slice().iter().enumerate() {

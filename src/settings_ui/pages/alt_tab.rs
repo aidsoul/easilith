@@ -1,10 +1,11 @@
-use super::super::layout::{shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT};
+use super::super::layout::{shift_rect_y, CARD_INNER_LEFT};
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{build_alt_tab_options, SharedSettingsCore, UiFonts};
+use super::{draw_info_note_icon, draw_info_note_text, draw_section_header};
 use crate::ui_common::{
     draw_bind_button_shape, draw_chevron_down, draw_text_line, pt_in_rect, Canvas, COL_ACCENT,
     COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -123,12 +124,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         },
     );
 
-    canvas.draw_rounded_box(
-        sr(lay.card_alt_tab_info),
-        sf(8.0),
-        COL_CARD,
-        Some((COL_CARD_BORDER, border_w)),
-    );
+    draw_info_note_icon(canvas, lay, dy, lay.card_alt_tab_info);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -140,22 +136,18 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let lay = &view.layout;
     let dy = -view.scroll_y;
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let sr = |r: RECT| shift_rect_y(r, dy);
     let alttab_mod = core.draft_cfg.enable_alt_tab_module;
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Позиция окна Alt+Tab",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let row_at = sr(lay.row_alt_tab);
@@ -197,27 +189,10 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    let info_lines = [
-        "Системный — стандартное поведение Windows без расхода памяти.",
-        "На экране с курсором — переносит Alt+Tab на монитор под курсором.",
-        "На всех экранах — дублирует переключение на каждый монитор.",
-    ];
-    for (idx, line) in info_lines.iter().enumerate() {
-        let y = 234 + (idx as i32) * 24;
-        draw_text_line(
-            mem_dc,
-            fonts.small,
-            COL_TEXT_MUTED,
-            RECT {
-                left: s(CARD_INNER_LEFT),
-                top: sy(y),
-                right: s(CARD_INNER_RIGHT),
-                bottom: sy(y + 20),
-            },
-            line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    }
+    let info_text = "Системный — стандартное поведение Windows без расхода памяти.\n\
+        На экране с курсором — переносит Alt+Tab на монитор под курсором.\n\
+        На всех экранах — дублирует переключение на каждый монитор.";
+    draw_info_note_text(mem_dc, lay, fonts, dy, lay.card_alt_tab_info, info_text);
 }
 
 pub(in crate::settings_ui) fn draw_dropdown_shapes(
@@ -233,6 +208,7 @@ pub(in crate::settings_ui) fn draw_dropdown_shapes(
 
     let (popup_rect, item_rects) =
         lay.alt_tab_popup_geometry(core.alt_tab_options.len(), view.scroll_y);
+    overlay_canvas.draw_rounded_shadow(popup_rect, sf(6.0), sf(14.0), sf(4.0), 0.42);
     overlay_canvas.draw_rounded_box(
         popup_rect,
         sf(6.0),

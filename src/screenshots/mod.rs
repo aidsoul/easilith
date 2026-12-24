@@ -518,9 +518,9 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
                     }
                     Ok(chars) => {
                         crate::ui_common::toast::run_toast_blocking(
-                            crate::ui_common::toast::toast_info(
-                                "Текст распознан (OCR)",
-                                format!("Скопировано в буфер обмена ({} симв.).", chars),
+                            crate::ui_common::toast::toast_success(
+                                "Текст скопирован (OCR)",
+                                format!("{} симв.", chars),
                             ),
                         );
                     }
@@ -622,10 +622,7 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
 
             if let Some(color_text) = picked {
                 crate::ui_common::toast::run_toast_blocking(
-                    crate::ui_common::toast::toast_info(
-                        "Цвет скопирован",
-                        format!("{} помещён в буфер обмена.", color_text),
-                    ),
+                    crate::ui_common::toast::toast_success("Цвет скопирован", color_text),
                 );
             }
             Ok(())

@@ -56,9 +56,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, IntersectClipRect, InvalidateRect, RestoreDC, SaveDC, ScreenToClient, SelectObject,
-    SetBkMode, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBRUSH, HDC,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    EndPaint, GetDIBits, IntersectClipRect, InvalidateRect, RestoreDC, SaveDC, ScreenToClient,
+    SelectObject, SetBkMode, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    HBRUSH, HDC, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -3177,6 +3177,15 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
     );
     match &state.active_page {
         ActivePage::Category(_) | ActivePage::Search(_) => {
+            canvas.fill_rect(
+                RECT {
+                    left: state.shell.sidebar_divider_x + 1,
+                    top: state.shell.category_viewport_bottom,
+                    right: width,
+                    bottom: height,
+                },
+                COL_BG,
+            );
             draw_category_header_shapes(&mut canvas, state, border_w);
         }
         ActivePage::Module { view, .. } => {
@@ -3249,7 +3258,11 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
     // 2a. Scrollable right-pane ClearType text strictly clipped to `viewport_rect`
     let saved_dc = SaveDC(mem_dc);
     let vp = state.shell.viewport_rect;
-    let _ = IntersectClipRect(mem_dc, vp.left, vp.top, vp.right, vp.bottom);
+    let clip_bottom = match &state.active_page {
+        ActivePage::Category(_) | ActivePage::Search(_) => state.shell.category_viewport_bottom,
+        _ => vp.bottom,
+    };
+    let _ = IntersectClipRect(mem_dc, vp.left, vp.top, vp.right, clip_bottom);
     match &state.active_page {
         ActivePage::Category(_) | ActivePage::Search(_) => {
             draw_category_content_text(mem_dc, state, &core);
@@ -3280,6 +3293,52 @@ unsafe fn paint_settings_window(hwnd: HWND, screen_dc: HDC, state: &mut Settings
 
     // 2c. Left sidebar text
     draw_sidebar_text(mem_dc, state, &core);
+
+    // 2d. Uniformly dim settings cards & text below the Hero enable card when a module is disabled
+    if let ActivePage::Module { view, .. } = &state.active_page {
+        if !core.module_enabled(view.module) {
+            let vp = state.shell.viewport_rect;
+            let dy = -view.scroll_y;
+            let pad = state.shell.scale(4);
+            let dim_top = (view.layout.card_enable.bottom + dy + pad).max(vp.top);
+            let dim_bottom = (view.layout.btn_reset.top + dy - pad).min(vp.bottom);
+            if dim_top < dim_bottom {
+                let dim_rect = RECT {
+                    left: vp.left,
+                    top: dim_top,
+                    right: (state.shell.scrollbar_track.left - state.shell.scale(2)).max(vp.left),
+                    bottom: dim_bottom,
+                };
+                let mut readback_bmi = bmi;
+                SelectObject(mem_dc, old_bmp);
+                let _ = GetDIBits(
+                    mem_dc,
+                    mem_bmp,
+                    0,
+                    height as u32,
+                    Some(canvas.pixels.as_mut_ptr().cast()),
+                    &mut readback_bmi,
+                    DIB_RGB_COLORS,
+                );
+                SelectObject(mem_dc, mem_bmp);
+                canvas.dim_rect(dim_rect, COL_BG, 0.44);
+                let _ = SetDIBitsToDevice(
+                    mem_dc,
+                    0,
+                    0,
+                    width as u32,
+                    height as u32,
+                    0,
+                    0,
+                    0,
+                    height as u32,
+                    canvas.pixels.as_ptr().cast(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
+    }
 
     // Pass 3: Open dropdown flyout OR contextual hover tooltip
     if let ActivePage::Module { view, .. } = &state.active_page {

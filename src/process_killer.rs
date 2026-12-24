@@ -3,7 +3,7 @@ use crate::diag_log;
 use crate::ipc;
 use crate::monitors::{get_monitor_at_cursor, get_monitor_for_window, get_primary_monitor};
 use crate::ui_common::toast::{
-    notify_background_toast, toast_error, toast_info, toast_warning,
+    notify_background_toast, toast_error, toast_info, toast_success, toast_warning,
 };
 use crate::ui_common::{
     color, create_ui_font, draw_text_line, ui_font_face, Canvas, OwnedFont, COL_CARD,
@@ -469,58 +469,39 @@ fn notify_kill_outcome(outcome: &KillOutcome, cfg: &AppConfig) {
             pid,
             was_hung,
         } => {
-            let msg = if *was_hung {
-                format!("{} (PID {}) — зависший процесс закрыт", exe_name, pid)
+            let title = if *was_hung {
+                "Зависший процесс завершён"
             } else {
-                format!("{} (PID {}) принудительно закрыт", exe_name, pid)
+                "Процесс завершён принудительно"
             };
-            notify_background_toast(
-                &toast_info("Процесс завершён", msg).with_duration_ms(2800),
-            );
+            let msg = format!("{} · PID {}", exe_name, pid);
+            notify_background_toast(&toast_success(title, msg).with_duration_ms(2800));
         }
         KillOutcome::ProtectedSystem(exe) => {
             notify_background_toast(
-                &toast_warning(
-                    "Системный процесс защищён",
-                    format!("{} нельзя завершить этим модулем.", exe),
-                )
-                .with_duration_ms(3200),
+                &toast_warning("Системный процесс защищён", exe.clone()).with_duration_ms(3200),
             );
         }
         KillOutcome::ProtectedUser(exe) => {
             notify_background_toast(
-                &toast_warning(
-                    "Процесс в списке защиты",
-                    format!("{} защищён в настройках модуля.", exe),
-                )
-                .with_duration_ms(3200),
+                &toast_warning("Процесс в списке защиты", exe.clone()).with_duration_ms(3200),
             );
         }
         KillOutcome::AccessDenied(exe) => {
             notify_background_toast(
-                &toast_error(
-                    "Нет прав доступа",
-                    format!(
-                        "Не удалось завершить {} (процесс с правами администратора или защищён античитом).",
-                        exe
-                    ),
-                )
-                .with_duration_ms(4200),
+                &toast_error("Нет прав доступа", format!("{} · UAC или античит", exe))
+                    .with_duration_ms(4200),
             );
         }
         KillOutcome::AlreadyExited(exe) => {
             notify_background_toast(
-                &toast_info("Процесс уже закрыт", format!("{} больше не запущен.", exe))
-                    .with_duration_ms(2400),
+                &toast_info("Процесс уже закрыт", exe.clone()).with_duration_ms(2400),
             );
         }
         KillOutcome::Failed(exe, code) => {
             notify_background_toast(
-                &toast_error(
-                    "Ошибка завершения",
-                    format!("Не удалось завершить {} (код {}).", exe, code),
-                )
-                .with_duration_ms(3800),
+                &toast_error("Ошибка завершения", format!("{} · код {}", exe, code))
+                    .with_duration_ms(3800),
             );
         }
     }
@@ -535,7 +516,7 @@ pub fn kill_foreground_process(cfg: &AppConfig) {
     let Some(target) = resolve_target_process(fg) else {
         if cfg.process_killer_show_toast {
             notify_background_toast(
-                &toast_warning("Нет активного окна", "Не выбрано приложение для завершения.")
+                &toast_warning("Нет активного окна", "Выберите приложение для завершения.")
                     .with_duration_ms(2400),
             );
         }

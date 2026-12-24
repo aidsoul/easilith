@@ -747,17 +747,7 @@ impl IndexEntry {
     fn display_subtitle(&self, dirs: &[DirNode]) -> String {
         match self.kind {
             ItemKind::UwpApp => "Приложение Microsoft Store".into(),
-            ItemKind::DesktopApp => {
-                let dir = dirs
-                    .get(self.parent_id as usize)
-                    .map(|d| d.orig.as_ref())
-                    .unwrap_or("");
-                if dir.is_empty() {
-                    "Приложение".into()
-                } else {
-                    shorten_display_dir(dir)
-                }
-            }
+            ItemKind::DesktopApp => "Приложение".into(),
             ItemKind::Folder | ItemKind::File => {
                 let dir = dirs
                     .get(self.parent_id as usize)

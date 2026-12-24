@@ -3,13 +3,14 @@ use crate::hooks::{
     HookEvent, WM_APP_DAEMON_QUIT, WM_APP_IMAGE_EDITOR_OPEN, WM_APP_OPEN_TRAY_MENU,
 };
 use crate::hotkeys::CommandAction;
-use crate::icon::{render_rgba, render_rgba_for, render_rgba_with_badge, AppIconKind};
+use crate::icon::{render_rgba, render_rgba_with_badge};
 use crate::ipc;
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, color, create_ui_font, draw_chevron_right, draw_icon_history,
-    draw_icon_pin, draw_icon_update, draw_text_line, load_app_hicon, pt_in_rect, ui_font_face,
-    unpack_lparam_coords, Canvas, COL_BTN_PRESS, COL_DIVIDER, COL_MENU_BG, COL_MENU_BORDER,
-    COL_ROW_HOVER, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    draw_icon_pencil, draw_icon_pin, draw_icon_update, draw_text_line, load_app_hicon, pt_in_rect,
+    ui_font_face, unpack_lparam_coords, Canvas, COL_BTN_PRESS, COL_DANGER_TINT, COL_ERROR_TEXT,
+    COL_MENU_BG, COL_MENU_BORDER, COL_ROW_HOVER, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY,
 };
 use crate::window_ops::{find_topmost_valid_window, is_valid_target_window, HiddenWindowInfo};
 use crossbeam_channel::{Sender, TrySendError};
@@ -31,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
     SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -325,6 +326,9 @@ struct TrayMenuLayout {
     dividers_y: [i32; 3],
 }
 
+/// Subtle 1px hairline visible against `COL_MENU_BG` (#2C2C2C), matching `COL_DIVIDER` contrast on `COL_BG`.
+const COL_MENU_DIVIDER: COLORREF = color(66, 66, 66);
+
 impl TrayMenuLayout {
     fn new(
         dpi: i32,
@@ -334,11 +338,25 @@ impl TrayMenuLayout {
         has_pins: bool,
     ) -> Self {
         let s = |px: i32| -> i32 { (px * dpi) / 96 };
-        let rect = |x: i32, y: i32, w: i32, h: i32| RECT {
-            left: s(x),
-            top: s(y),
-            right: s(x + w),
-            bottom: s(y + h),
+        let width = s(236);
+        let pad = s(5);
+        let item_left = pad;
+        let item_right = width - pad;
+        let row_h = s(28);
+        let row_gap = s(2);
+        let row_step = row_h + row_gap;
+        let div_gap = s(4);
+
+        let push_row = |items: &mut Vec<(TrayMenuItemKind, RECT)>, kind: TrayMenuItemKind, y: i32| {
+            items.push((
+                kind,
+                RECT {
+                    left: item_left,
+                    top: y,
+                    right: item_right,
+                    bottom: y + row_h,
+                },
+            ));
         };
 
         let mut items = Vec::with_capacity(
@@ -347,44 +365,45 @@ impl TrayMenuLayout {
                 + usize::from(has_image_editor)
                 + usize::from(has_pins),
         );
-        let mut y = 42;
+        let div1_y = s(35);
+        let mut y = div1_y + 1 + div_gap;
         if has_update {
-            items.push((TrayMenuItemKind::UpdateAvailable, rect(5, y, 226, 30)));
-            y += 32;
+            push_row(&mut items, TrayMenuItemKind::UpdateAvailable, y);
+            y += row_step;
         }
-        items.push((TrayMenuItemKind::Settings, rect(5, y, 226, 30)));
-        y += 32;
-        items.push((TrayMenuItemKind::ScreenshotHistory, rect(5, y, 226, 30)));
-        y += 32;
+        push_row(&mut items, TrayMenuItemKind::Settings, y);
+        y += row_step;
+        push_row(&mut items, TrayMenuItemKind::ScreenshotHistory, y);
+        y += row_step;
         if has_image_editor {
-            items.push((TrayMenuItemKind::ImageEditor, rect(5, y, 226, 30)));
-            y += 32;
+            push_row(&mut items, TrayMenuItemKind::ImageEditor, y);
+            y += row_step;
         }
-        let div2_dp = y + 2;
-        y += 7;
-        items.push((TrayMenuItemKind::ToggleFreeCursor, rect(5, y, 226, 30)));
-        y += 32;
-        items.push((TrayMenuItemKind::ToggleBorderless, rect(5, y, 226, 30)));
-        y += 32;
+        let div2_y = (y - row_gap) + div_gap;
+        y = div2_y + 1 + div_gap;
+        push_row(&mut items, TrayMenuItemKind::ToggleFreeCursor, y);
+        y += row_step;
+        push_row(&mut items, TrayMenuItemKind::ToggleBorderless, y);
+        y += row_step;
         if has_pins {
-            items.push((TrayMenuItemKind::TogglePinClickThrough, rect(5, y, 226, 30)));
-            y += 32;
+            push_row(&mut items, TrayMenuItemKind::TogglePinClickThrough, y);
+            y += row_step;
         }
         if has_hidden {
-            items.push((TrayMenuItemKind::HiddenWindowsSubmenu, rect(5, y, 226, 30)));
-            y += 32;
+            push_row(&mut items, TrayMenuItemKind::HiddenWindowsSubmenu, y);
+            y += row_step;
         }
-        let div3_dp = y + 2;
-        let quit_y = div3_dp + 5;
-        items.push((TrayMenuItemKind::Quit, rect(5, quit_y, 226, 30)));
-        let height = s(quit_y + 36);
+        let div3_y = (y - row_gap) + div_gap;
+        let quit_y = div3_y + 1 + div_gap;
+        push_row(&mut items, TrayMenuItemKind::Quit, quit_y);
+        let height = quit_y + row_h + pad;
 
         Self {
-            width: s(236),
+            width,
             height,
             dpi,
             items,
-            dividers_y: [s(37), s(div2_dp), s(div3_dp)],
+            dividers_y: [div1_y, div2_y, div3_y],
         }
     }
 
@@ -493,9 +512,9 @@ struct TrayMenuState {
     pressed: Option<TrayMenuItemKind>,
     hidden_submenu_open: bool,
     icon_rgba: Vec<u8>,
-    editor_icon_rgba: Vec<u8>,
     icon_size: i32,
     font_header: HFONT,
+    font_version: HFONT,
     font_item: HFONT,
     cursor_arrow: HCURSOR,
     cursor_hand: HCURSOR,
@@ -505,7 +524,7 @@ impl Drop for TrayMenuState {
     fn drop(&mut self) {
         // SAFETY: Releases GDI font resources owned by the transient popup menu window.
         unsafe {
-            for font in [self.font_header, self.font_item] {
+            for font in [self.font_header, self.font_version, self.font_item] {
                 if !font.0.is_null() {
                     let _ = DeleteObject(font);
                 }
@@ -721,11 +740,6 @@ pub fn open_tray_menu(
 
         let icon_size = layout.scale(16).max(16);
         let icon_rgba = render_rgba(icon_size as u32);
-        let editor_icon_rgba = if image_editor_module_enabled {
-            render_rgba_for(AppIconKind::Editor, icon_size as u32)
-        } else {
-            Vec::new()
-        };
         let face_text = ui_font_face();
         let state = Box::new(TrayMenuState {
             daemon_hwnd,
@@ -747,9 +761,9 @@ pub fn open_tray_menu(
             pressed: None,
             hidden_submenu_open: false,
             icon_rgba,
-            editor_icon_rgba,
             icon_size,
             font_header: create_ui_font(target_dpi, 9, 600, face_text),
+            font_version: create_ui_font(target_dpi, 8, 400, face_text),
             font_item: create_ui_font(target_dpi, 9, 400, face_text),
             cursor_arrow: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             cursor_hand: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
@@ -1425,16 +1439,17 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
         Some((COL_MENU_BORDER, border_w)),
     );
 
+    let logo_y = (1 + lay.dividers_y[0] - state.icon_size) / 2;
     canvas.draw_rgba(
         s(12),
-        s(11),
+        logo_y,
         state.icon_size,
         state.icon_size,
         &state.icon_rgba,
     );
 
     for y in lay.dividers_y {
-        canvas.draw_hline(s(10), width - s(10), y, COL_DIVIDER);
+        canvas.draw_hline(s(10), width - s(10), y, COL_MENU_DIVIDER);
     }
 
     for (kind, r) in &lay.items {
@@ -1457,6 +1472,12 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
         };
         if *kind == TrayMenuItemKind::UpdateAvailable {
             canvas.draw_rounded_box(*r, sf(4.0), row_bg, Some((color(48, 96, 68), border_w)));
+        } else if *kind == TrayMenuItemKind::Quit {
+            if is_pressed {
+                canvas.draw_rounded_box_alpha(*r, sf(4.0), COL_DANGER_TINT, 0.24);
+            } else if is_hovered {
+                canvas.draw_rounded_box_alpha(*r, sf(4.0), COL_DANGER_TINT, 0.16);
+            }
         } else if is_hovered || is_pressed {
             canvas.draw_rounded_box(*r, sf(4.0), row_bg, None);
         }
@@ -1487,14 +1508,12 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
                 draw_icon_history(canvas, glyph_cx, glyph_cy, sf(1.0), icon_col);
             }
             TrayMenuItemKind::ImageEditor => {
-                let ix = r.left + s(15) - state.icon_size / 2;
-                let iy = (r.top + r.bottom - state.icon_size) / 2;
-                canvas.draw_rgba(
-                    ix,
-                    iy,
-                    state.icon_size,
-                    state.icon_size,
-                    &state.editor_icon_rgba,
+                draw_icon_pencil(
+                    canvas,
+                    glyph_cx + sf(0.3),
+                    glyph_cy - sf(0.3),
+                    sf(1.06),
+                    icon_col,
                 );
             }
             TrayMenuItemKind::ToggleFreeCursor => {
@@ -1524,7 +1543,14 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
                     icon_col,
                 );
             }
-            TrayMenuItemKind::Quit => {}
+            TrayMenuItemKind::Quit => {
+                let quit_icon_col = if is_hovered || is_pressed {
+                    COL_ERROR_TEXT
+                } else {
+                    COL_TEXT_MUTED
+                };
+                draw_menu_exit_icon(canvas, glyph_cx, glyph_cy, sf(1.0), quit_icon_col);
+            }
         }
     }
 
@@ -1567,21 +1593,32 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
         DIB_RGB_COLORS,
     );
 
+    let header_rect = RECT {
+        left: s(34),
+        top: 1,
+        right: width - s(12),
+        bottom: lay.dividers_y[0],
+    };
     draw_text_line(
         mem_dc,
         state.font_header,
         COL_TEXT_PRIMARY,
-        RECT {
-            left: s(34),
-            top: s(6),
-            right: width - s(12),
-            bottom: s(32),
-        },
+        header_rect,
         "Easilith",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+    draw_text_line(
+        mem_dc,
+        state.font_version,
+        COL_TEXT_DIM,
+        header_rect,
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 
     for (kind, r) in &lay.items {
+        let is_hovered = state.hovered == Some(*kind);
+        let is_pressed = state.pressed == Some(*kind);
         let (label, text_col): (Cow<'static, str>, COLORREF) = match kind {
             TrayMenuItemKind::UpdateAvailable => (
                 Cow::Owned(format!(
@@ -1620,7 +1657,14 @@ unsafe fn paint_tray_menu(hwnd: HWND, screen_dc: HDC, state: &mut TrayMenuState)
                 Cow::Owned(format!("Скрытые окна ({})", state.hidden_count)),
                 COL_TEXT_PRIMARY,
             ),
-            TrayMenuItemKind::Quit => (Cow::Borrowed("Выход"), COL_TEXT_PRIMARY),
+            TrayMenuItemKind::Quit => (
+                Cow::Borrowed("Выход"),
+                if is_hovered || is_pressed {
+                    COL_ERROR_TEXT
+                } else {
+                    COL_TEXT_PRIMARY
+                },
+            ),
         };
 
         let right_pad = if matches!(
@@ -1678,7 +1722,7 @@ unsafe fn paint_tray_submenu(hwnd: HWND, screen_dc: HDC, state: &mut TraySubmenu
         Some((COL_MENU_BORDER, border_w)),
     );
 
-    canvas.draw_hline(s(10), width - s(10), lay.divider_y, COL_DIVIDER);
+    canvas.draw_hline(s(10), width - s(10), lay.divider_y, COL_MENU_DIVIDER);
 
     for (target, r) in &lay.items {
         let is_hovered = state.hovered == Some(*target);
@@ -1863,4 +1907,24 @@ fn draw_menu_restore_icon(
         stroke,
         col,
     );
+}
+
+fn draw_menu_exit_icon(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let stroke = (1.15 * scale).max(1.05);
+    let x0 = cx - 4.4 * scale;
+    let x1 = cx;
+    let y0 = cy - 4.0 * scale;
+    let y1 = cy + 4.0 * scale;
+    // Door frame (open on the right)
+    canvas.draw_segment(x0, y0, x1, y0, stroke, col);
+    canvas.draw_segment(x0, y0, x0, y1, stroke, col);
+    canvas.draw_segment(x0, y1, x1, y1, stroke, col);
+    // Outgoing arrow
+    let ax0 = cx - 1.6 * scale;
+    let ax1 = cx + 4.4 * scale;
+    let barb_x = cx + 2.0 * scale;
+    let barb_dy = 2.4 * scale;
+    canvas.draw_segment(ax0, cy, ax1, cy, stroke, col);
+    canvas.draw_segment(ax1, cy, barb_x, cy - barb_dy, stroke, col);
+    canvas.draw_segment(ax1, cy, barb_x, cy + barb_dy, stroke, col);
 }

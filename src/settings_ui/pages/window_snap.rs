@@ -1,19 +1,19 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    HOTKEYS_GROUP_WINDOW_SNAP, SNAP_DISTANCE_PRESETS, SNAP_MODIFIER_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, HOTKEYS_GROUP_WINDOW_SNAP,
+    SNAP_DISTANCE_PRESETS, SNAP_MODIFIER_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
-use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text};
+use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text, draw_section_header};
 use crate::config::SnapMouseAction;
 use crate::ui_common::{
-    draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
+    draw_bind_button_shape_ex, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
     COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 
@@ -300,18 +300,26 @@ pub(in crate::settings_ui) fn draw_shapes(
     }
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(429), COL_DIVIDER);
 
+    let mouse_assigned = [
+        core.draft_cfg.window_snap_lmb_action != SnapMouseAction::None,
+        core.draft_cfg.window_snap_rmb_action != SnapMouseAction::None,
+        core.draft_cfg.window_snap_mmb_action != SnapMouseAction::None,
+        core.draft_cfg.window_snap_x1_action != SnapMouseAction::None,
+        core.draft_cfg.window_snap_x2_action != SnapMouseAction::None,
+    ];
     for idx in 0..5 {
         let row = sr(lay.snap_mouse_rows[idx]);
         let btn = sr(lay.btn_snap_mouse[idx]);
         if idx > 0 {
             canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), row.top, COL_DIVIDER);
         }
-        draw_bind_button_shape(
+        draw_bind_button_shape_ex(
             canvas,
             btn,
             sf(4.0),
             border_w,
             mod_on,
+            mouse_assigned[idx],
             false,
             view.hovered == Some(ModuleHitTarget::CycleSnapMouseAction(idx)),
             view.pressed == Some(ModuleHitTarget::CycleSnapMouseAction(idx)),
@@ -341,23 +349,19 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let dy = -view.scroll_y;
     let sr = |r: RECT| shift_rect_y(r, dy);
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let mod_on = core.draft_cfg.enable_window_snap_module;
     let snap_on = mod_on && core.draft_cfg.window_snap_enabled;
 
     // Section 1: AutoSnap
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Умное прилипание (AutoSnap)",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let toggle_rows = [
@@ -442,31 +446,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 2: Mouse controls with modifier
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(366),
-            right: s(520),
-            bottom: sy(384),
-        },
+        lay,
+        fonts,
+        dy,
+        366,
+        384,
         "Управление мышью с модификатором",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(520),
-            top: sy(366),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(384),
-        },
-        "Клик меняет действие",
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Клик меняет действие"),
     );
 
     let r_mod = sr(lay.row_snap_modifier);
@@ -533,16 +521,21 @@ pub(in crate::settings_ui) unsafe fn draw_text(
             label,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
-        let btn_col = if !mod_on {
-            COL_TEXT_DIM
-        } else if *action == SnapMouseAction::None {
-            COL_TEXT_MUTED
+        let (btn_font, btn_col) = if *action == SnapMouseAction::None {
+            (fonts.small, if mod_on { COL_TEXT_MUTED } else { COL_TEXT_DIM })
         } else {
-            COL_TEXT_PRIMARY
+            (
+                fonts.keycap,
+                if mod_on {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_DIM
+                },
+            )
         };
         draw_text_line(
             mem_dc,
-            fonts.keycap,
+            btn_font,
             btn_col,
             btn,
             action.display_name(),
@@ -551,35 +544,19 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 3: Hotkeys
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(618),
-            right: s(480),
-            bottom: sy(636),
-        },
+        lay,
+        fonts,
+        dy,
+        618,
+        636,
         "Горячие клавиши",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(618),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(636),
-        },
-        if mod_on {
+        Some(if mod_on {
             "Нажмите на комбинацию для смены"
         } else {
             "Отключаются вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        }),
     );
 
     draw_hotkey_rows_text(

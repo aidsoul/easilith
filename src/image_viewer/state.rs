@@ -2,8 +2,8 @@ use super::assoc::resolve_viewer_input_path;
 use super::compare::{CompareMode, CompareState};
 use super::{
     s, VIEWER_ANIM_TIMER_ID, VIEWER_PROXY_MAX_DIM, VIEWER_PROXY_MAX_PIXELS, VIEWER_PROXY_MIN_DIM,
-    VIEWER_STATUS_DP, VIEWER_STATUS_TIMER_ID, VIEWER_TOAST_MS, VIEWER_TOPBAR_DP,
-    VIEWER_ZOOM_TICK_MS, VIEWER_ZOOM_TIMER_ID,
+    VIEWER_STATUS_DP, VIEWER_STATUS_TIMER_ID, VIEWER_TOOLTIP_TIMER_ID, VIEWER_TOAST_MS,
+    VIEWER_TOPBAR_DP, VIEWER_ZOOM_TICK_MS, VIEWER_ZOOM_TIMER_ID,
 };
 use crate::config::AppConfig;
 use crate::ipc;
@@ -86,8 +86,11 @@ pub(super) struct ViewerToolbar {
     pub(super) topbar_rect: RECT,
     pub(super) status_rect: RECT,
     pub(super) counter_rect: RECT,
+    pub(super) zoom_group_rect: RECT,
     pub(super) sep1_x: i32,
     pub(super) sep2_x: i32,
+    pub(super) sep_r1_x: Option<i32>,
+    pub(super) sep_r2_x: Option<i32>,
 }
 
 pub(super) struct ViewerFonts {
@@ -318,6 +321,9 @@ pub(super) struct ViewerState {
     pub(super) toolbar: ViewerToolbar,
     pub(super) hovered_btn: Option<ViewerHit>,
     pub(super) pressed_btn: Option<ViewerHit>,
+    pub(super) pending_tooltip: Option<(ViewerHit, RECT)>,
+    pub(super) tooltip_hit: Option<ViewerHit>,
+    pub(super) tooltip_anchor: RECT,
     pub(super) tracking_mouse: bool,
     pub(super) status_msg: Option<(String, bool)>,
     pub(super) edit_handoff: Option<(PathBuf, AppConfig)>,
@@ -405,6 +411,9 @@ impl ViewerState {
             toolbar: ViewerToolbar::default(),
             hovered_btn: None,
             pressed_btn: None,
+            pending_tooltip: None,
+            tooltip_hit: None,
+            tooltip_anchor: RECT::default(),
             tracking_mouse: false,
             status_msg: None,
             edit_handoff: None,
@@ -679,11 +688,12 @@ impl ViewerState {
         };
 
         let pad = self.scale_px(12);
-        let gap = self.scale_px(6);
+        let btn_gap = self.scale_px(2);
+        let sep_gap = self.scale_px(8);
         let btn_h = self.scale_px(28);
         let btn_y = (top_h - btn_h) / 2;
 
-        // Left cluster: [Prev] [1 / N] [Next] | [-] [100%] [+] | [↻] [⛶]
+        // Left cluster: [Prev] [1 / N] [Next] | ([-] [100%] [+]) | [↻] [⛶] [▶]
         let mut x = pad;
         let nav_w = self.scale_px(28);
         self.toolbar.buttons.push((
@@ -695,16 +705,16 @@ impl ViewerState {
             },
             ViewerHit::Prev,
         ));
-        x += nav_w + self.scale_px(4);
+        x += nav_w + btn_gap;
 
-        let counter_w = self.scale_px(58);
+        let counter_w = self.scale_px(52);
         self.toolbar.counter_rect = RECT {
             left: x,
             top: btn_y,
             right: x + counter_w,
             bottom: btn_y + btn_h,
         };
-        x += counter_w + self.scale_px(4);
+        x += counter_w + btn_gap;
 
         self.toolbar.buttons.push((
             RECT {
@@ -715,11 +725,13 @@ impl ViewerState {
             },
             ViewerHit::Next,
         ));
-        x += nav_w + self.scale_px(8);
+        x += nav_w + sep_gap;
 
         self.toolbar.sep1_x = x;
-        x += self.scale_px(8);
+        x += 1 + sep_gap;
 
+        // Unified compact zoom control: [−  100%  +]
+        let zoom_left = x;
         let zbtn_w = self.scale_px(28);
         self.toolbar.buttons.push((
             RECT {
@@ -730,9 +742,9 @@ impl ViewerState {
             },
             ViewerHit::ZoomOut,
         ));
-        x += zbtn_w + self.scale_px(4);
+        x += zbtn_w;
 
-        let fit_w = self.scale_px(58);
+        let fit_w = self.scale_px(50);
         self.toolbar.buttons.push((
             RECT {
                 left: x,
@@ -742,7 +754,7 @@ impl ViewerState {
             },
             ViewerHit::ZoomFit,
         ));
-        x += fit_w + self.scale_px(4);
+        x += fit_w;
 
         self.toolbar.buttons.push((
             RECT {
@@ -753,10 +765,17 @@ impl ViewerState {
             },
             ViewerHit::ZoomIn,
         ));
-        x += zbtn_w + self.scale_px(8);
+        x += zbtn_w;
+        self.toolbar.zoom_group_rect = RECT {
+            left: zoom_left,
+            top: btn_y,
+            right: x,
+            bottom: btn_y + btn_h,
+        };
+        x += sep_gap;
 
         self.toolbar.sep2_x = x;
-        x += self.scale_px(8);
+        x += 1 + sep_gap;
 
         self.toolbar.buttons.push((
             RECT {
@@ -794,33 +813,53 @@ impl ViewerState {
             x += zbtn_w;
         }
 
-        // Right cluster (right-to-left, compact icon-only buttons):
-        // [Удалить] [Папка] [Копировать] [Конверт] [Сравнить] [Инфо] [Редактировать]
+        // Right cluster (right-to-left, logically grouped with muted vertical dividers):
+        // [Редактировать  Инфо  Сравнить] | [Экспорт  Копировать  Папка] | [Удалить]
+        self.toolbar.sep_r1_x = None;
+        self.toolbar.sep_r2_x = None;
+        let min_rx = x + self.scale_px(12);
         let mut rx = w - pad;
         let icon_w = self.scale_px(30);
 
-        for hit in [
-            ViewerHit::Delete,
-            ViewerHit::Reveal,
-            ViewerHit::Copy,
-            ViewerHit::Convert,
-            ViewerHit::Compare,
-            ViewerHit::Info,
-            ViewerHit::Edit,
-        ] {
-            if rx - icon_w <= x + self.scale_px(8) {
-                break;
+        let mut push_right_group = |hits: &[ViewerHit], add_leading_sep: bool| -> Option<i32> {
+            let group_count = hits.len() as i32;
+            let group_w = group_count * icon_w + (group_count - 1).max(0) * btn_gap;
+            if rx - group_w < min_rx {
+                return None;
             }
-            self.toolbar.buttons.push((
-                RECT {
-                    left: rx - icon_w,
-                    top: btn_y,
-                    right: rx,
-                    bottom: btn_y + btn_h,
-                },
-                hit,
-            ));
-            rx -= icon_w + gap;
+            for (i, &hit) in hits.iter().enumerate() {
+                self.toolbar.buttons.push((
+                    RECT {
+                        left: rx - icon_w,
+                        top: btn_y,
+                        right: rx,
+                        bottom: btn_y + btn_h,
+                    },
+                    hit,
+                ));
+                rx -= icon_w;
+                if i + 1 < hits.len() {
+                    rx -= btn_gap;
+                }
+            }
+            if add_leading_sep && rx - (sep_gap * 2 + 1) >= min_rx {
+                rx -= sep_gap;
+                let sep_x = rx - 1;
+                rx = sep_x - sep_gap;
+                Some(sep_x)
+            } else {
+                None
+            }
+        };
+
+        self.toolbar.sep_r2_x = push_right_group(&[ViewerHit::Delete], true);
+        if self.toolbar.sep_r2_x.is_some() {
+            self.toolbar.sep_r1_x =
+                push_right_group(&[ViewerHit::Reveal, ViewerHit::Copy, ViewerHit::Convert], true);
+            if self.toolbar.sep_r1_x.is_some() {
+                let _ =
+                    push_right_group(&[ViewerHit::Compare, ViewerHit::Info, ViewerHit::Edit], false);
+            }
         }
 
         if self.fit_mode {
@@ -1229,6 +1268,68 @@ impl ViewerState {
             }
         }
         None
+    }
+
+    pub(super) fn toolbar_button_rect(&self, target: ViewerHit) -> Option<RECT> {
+        self.toolbar
+            .buttons
+            .iter()
+            .find(|(_, hit)| *hit == target)
+            .map(|(r, _)| *r)
+    }
+
+    pub(super) fn tooltip_text_for(&self, hit: ViewerHit) -> &'static str {
+        match hit {
+            ViewerHit::Prev => "Предыдущее изображение (←)",
+            ViewerHit::Next => "Следующее изображение (→)",
+            ViewerHit::ZoomOut => "Уменьшить (−)",
+            ViewerHit::ZoomFit => "По размеру окна / 100% (0)",
+            ViewerHit::ZoomIn => "Увеличить (+)",
+            ViewerHit::RotateCw => "Повернуть на 90° (R)",
+            ViewerHit::Fullscreen => {
+                if self.is_fullscreen {
+                    "Выйти из полноэкранного режима (F11)"
+                } else {
+                    "На весь экран (F11)"
+                }
+            }
+            ViewerHit::AnimToggle => {
+                if self.anim_playing {
+                    "Пауза анимации (P)"
+                } else {
+                    "Воспроизвести анимацию (P)"
+                }
+            }
+            ViewerHit::Edit => {
+                if !self.cfg.enable_image_editor_module {
+                    "Редактор отключён в настройках"
+                } else if self.current_is_editable() {
+                    "Редактировать (E)"
+                } else {
+                    "Формат не поддерживается редактором"
+                }
+            }
+            ViewerHit::Info => "Информация о файле (I)",
+            ViewerHit::Compare => {
+                if self.compare.is_some() {
+                    "Сравнить изображения (C — режим, X — обмен)"
+                } else {
+                    "Сравнить изображения (C)"
+                }
+            }
+            ViewerHit::Convert => "Экспорт / Конвертировать (Ctrl+S)",
+            ViewerHit::Copy => "Копировать изображение (Ctrl+C)",
+            ViewerHit::Reveal => "Открыть в папке",
+            ViewerHit::Delete => "Удалить в корзину (Del)",
+        }
+    }
+
+    pub(super) fn clear_tooltip(&mut self, hwnd: HWND) -> bool {
+        unsafe {
+            let _ = KillTimer(hwnd, VIEWER_TOOLTIP_TIMER_ID);
+        }
+        self.pending_tooltip = None;
+        self.tooltip_hit.take().is_some()
     }
 
     pub(super) fn set_status(&mut self, hwnd: HWND, msg: impl Into<String>, is_error: bool) {

@@ -53,11 +53,25 @@ pub(super) unsafe fn render_to_layered_dib(
     surface: &mut OverlayLayeredSurface,
     state: &mut OverlayState,
 ) -> Option<(i32, i32, i32, i32)> {
-    let w = state.cur_w.max(1);
-    let h = state.cur_h.max(1);
+    let card_w = state.cur_w.max(1);
+    let card_h = state.cur_h.max(1);
     let dpi = state.dpi;
+    let (pad_x, pad_top, pad_bottom) = state.shadow_margins();
+    let win_w = card_w + pad_x * 2;
+    let win_h = card_h + pad_top + pad_bottom;
 
-    state.canvas.reset(w, h, COL_MENU_BG);
+    // Ensure reusable 32-bit top-down DIB section early so GDI text measurements for
+    // keycap capsules match ClearType rendering pixel-for-pixel.
+    if !surface.ensure(win_w, win_h) {
+        return None;
+    }
+    let mem_dc = surface.mem_dc;
+    let bits_ptr = surface.bits_ptr;
+
+    let w = card_w;
+    let h = card_h;
+
+    state.canvas.reset(w, h, COL_BG);
 
     let search_h = scale(SEARCH_BAR_H_DIP, dpi);
     let footer_h = scale(FOOTER_H_DIP, dpi);
@@ -71,7 +85,7 @@ pub(super) unsafe fn render_to_layered_dib(
             right: w,
             bottom: h,
         },
-        COL_BG,
+        COL_SIDEBAR_BG,
     );
 
     // Search icon in top-left
@@ -120,15 +134,18 @@ pub(super) unsafe fn render_to_layered_dib(
             state
                 .canvas
                 .draw_rounded_box(slot.rect, row_radius, COL_ROW_HOVER, None);
-            let pill_pad_y = scale(10, dpi);
+            // Windows 11 navigation rail proportion (matches settings sidebar active indicator).
+            let bar_h = scale(18, dpi).min((slot.rect.bottom - slot.rect.top).max(accent_bar_w));
+            let bar_top = (slot.rect.top + slot.rect.bottom - bar_h) / 2;
+            let bar_left = slot.rect.left + scale(4, dpi);
             state.canvas.draw_rounded_box(
                 RECT {
-                    left: slot.rect.left + scale(2, dpi),
-                    top: slot.rect.top + pill_pad_y,
-                    right: slot.rect.left + scale(2, dpi) + accent_bar_w,
-                    bottom: slot.rect.bottom - pill_pad_y,
+                    left: bar_left,
+                    top: bar_top,
+                    right: bar_left + accent_bar_w,
+                    bottom: bar_top + bar_h,
                 },
-                scalef(1.5, dpi),
+                accent_bar_w as f32 * 0.5,
                 COL_ACCENT,
                 None,
             );
@@ -254,19 +271,183 @@ pub(super) unsafe fn render_to_layered_dib(
         }
     }
 
-    // Ensure reusable 32-bit top-down DIB section for GDI ClearType text + per-pixel alpha rounding
-    if !surface.ensure(w, h) {
-        return None;
-    }
-    let mem_dc = surface.mem_dc;
-    let bits_ptr = surface.bits_ptr;
+    // Measure and draw subtle rounded keycap for the selected row's "Enter" hotkey.
+    let keycap_col_key = COL_TEXT_PRIMARY;
+    let enter_keycap: Option<RECT> = state
+        .row_slots
+        .iter()
+        .find(|slot| slot.result_idx == state.selected_idx)
+        .map(|slot| {
+            let text_w = measure_text_width(mem_dc, state.fonts.footer_key, "Enter");
+            let cap_w = text_w + scale(12, dpi);
+            let cap_h = scale(20, dpi);
+            let right = slot.rect.right - scale(12, dpi);
+            let top = (slot.rect.top + slot.rect.bottom - cap_h) / 2;
+            let r = RECT {
+                left: right - cap_w,
+                top,
+                right,
+                bottom: top + cap_h,
+            };
+            state.canvas.draw_rounded_box(
+                r,
+                scalef(4.5, dpi),
+                COL_CARD,
+                Some((COL_BTN_BORDER_HOVER, scalef(1.0, dpi).max(1.0))),
+            );
+            r
+        });
 
-    let pixel_count = (w as usize) * (h as usize);
-    std::ptr::copy_nonoverlapping(
-        state.canvas.pixels.as_ptr(),
-        bits_ptr.cast::<u32>(),
-        pixel_count.min(state.canvas.pixels.len()),
-    );
+    // Measure and draw subtle rounded keycap capsules for the context-aware footer hints.
+    let sel_can_kill = state.can_kill_selected();
+    let footer_hints: &[(&str, &str)] = if state.action_target.is_some() {
+        &[
+            ("Enter", "Выполнить"),
+            ("Alt+1..9", "Быстро"),
+            ("Esc", "Назад"),
+        ]
+    } else if help_active {
+        &[
+            ("Enter / Tab", "Выбрать"),
+            ("Alt+↑↓", "История"),
+            ("Esc", "Закрыть"),
+        ]
+    } else {
+        match state.results.get(state.selected_idx).map(|r| r.kind) {
+            Some(ItemKind::Calculator | ItemKind::Color | ItemKind::Snippet) => &[
+                ("Enter", "Копировать"),
+                ("Ctrl+C", "Без закрытия"),
+                ("Alt+↑↓", "История"),
+                ("Esc", "Закрыть"),
+            ],
+            Some(ItemKind::Clipboard) => &[
+                ("Enter", "Копировать"),
+                ("Ctrl+C", "Без закрытия"),
+                ("Shift+Del", "Удалить"),
+                ("Esc", "Закрыть"),
+            ],
+            Some(ItemKind::Command) => &[
+                ("Enter", "Выполнить"),
+                ("Alt+1..9", "Быстро"),
+                ("Esc", "Закрыть"),
+            ],
+            Some(ItemKind::Url | ItemKind::Bookmark) => &[
+                ("Enter", "Открыть"),
+                ("Ctrl+C", "Ссылка"),
+                ("Ctrl+.", "Меню"),
+                ("Esc", "Закрыть"),
+            ],
+            Some(ItemKind::UwpApp) => &[
+                ("Enter", "Открыть"),
+                ("Shift+Del", "Забыть"),
+                ("Ctrl+.", "Меню"),
+                ("Esc", "Закрыть"),
+            ],
+            Some(ItemKind::Folder) => &[
+                ("Enter", "Открыть"),
+                ("Tab", "Обзор"),
+                ("Ctrl+T", "Терминал"),
+                ("Ctrl+C", "Путь"),
+                ("Ctrl+.", "Меню"),
+            ],
+            Some(ItemKind::OpenWindow) => {
+                if sel_can_kill {
+                    &[
+                        ("Enter", "Окно"),
+                        ("Ctrl+Enter", "Папка"),
+                        ("Ctrl+K", "Завершить"),
+                        ("Ctrl+.", "Меню"),
+                    ]
+                } else {
+                    &[
+                        ("Enter", "Окно"),
+                        ("Ctrl+Enter", "Папка"),
+                        ("Ctrl+.", "Меню"),
+                        ("Esc", "Закрыть"),
+                    ]
+                }
+            }
+            Some(ItemKind::DesktopApp) => {
+                if sel_can_kill {
+                    &[
+                        ("Enter", "Запуск"),
+                        ("Ctrl+Enter", "Папка"),
+                        ("Ctrl+K", "Завершить"),
+                        ("Ctrl+.", "Меню"),
+                    ]
+                } else {
+                    &[
+                        ("Enter", "Запуск"),
+                        ("Ctrl+Enter", "Папка"),
+                        ("Ctrl+.", "Меню"),
+                        ("Esc", "Закрыть"),
+                    ]
+                }
+            }
+            _ => &[
+                ("Enter", "Открыть"),
+                ("Ctrl+Enter", "Папка"),
+                ("Ctrl+T", "Терминал"),
+                ("Ctrl+C", "Путь"),
+                ("Ctrl+.", "Меню"),
+            ],
+        }
+    };
+
+    let footer_max_x = w - scale(16, dpi);
+    let cap_h = scale(18, dpi);
+    let cap_top = footer_top + (footer_h - cap_h) / 2;
+    let cap_pad_x = scale(5, dpi);
+    let key_label_gap = scale(5, dpi);
+    let group_gap = scale(14, dpi);
+    let mut hint_layout: Vec<(RECT, RECT, &str, &str)> = Vec::with_capacity(footer_hints.len());
+    let mut fx = scale(16, dpi);
+    for &(key, label) in footer_hints {
+        let kw = measure_text_width(mem_dc, state.fonts.footer_key, key);
+        let lw = measure_text_width(mem_dc, state.fonts.footer, label);
+        let cap_w = kw + cap_pad_x * 2;
+        let label_left = fx + cap_w + key_label_gap;
+        let label_right = label_left + lw;
+        if label_right > footer_max_x && !hint_layout.is_empty() {
+            break;
+        }
+        let cap_rect = RECT {
+            left: fx,
+            top: cap_top,
+            right: fx + cap_w,
+            bottom: cap_top + cap_h,
+        };
+        let label_rect = RECT {
+            left: label_left,
+            top: footer_top,
+            right: label_right.min(footer_max_x),
+            bottom: h,
+        };
+        state.canvas.draw_rounded_box(
+            cap_rect,
+            scalef(4.0, dpi),
+            COL_CARD,
+            Some((COL_BTN_BORDER, scalef(1.0, dpi).max(1.0))),
+        );
+        hint_layout.push((cap_rect, label_rect, key, label));
+        fx = label_right + group_gap;
+    }
+
+    // Copy card canvas pixels into the centered sub-rect of the larger shadow DIB.
+    let win_pixel_count = (win_w as usize) * (win_h as usize);
+    let dst_slice = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), win_pixel_count);
+    let cw_usize = card_w as usize;
+    let ww_usize = win_w as usize;
+    for row in 0..(card_h as usize) {
+        let src_off = row * cw_usize;
+        let dst_off = ((pad_top as usize) + row) * ww_usize + (pad_x as usize);
+        dst_slice[dst_off..dst_off + cw_usize]
+            .copy_from_slice(&state.canvas.pixels[src_off..src_off + cw_usize]);
+    }
+
+    // Shift GDI viewport origin into card-local coordinates for all ClearType text drawing.
+    let outer_saved_dc = SaveDC(mem_dc);
+    let _ = SetViewportOrgEx(mem_dc, pad_x, pad_top, None);
 
     // 1. Search query text, selection highlight & static caret (zero timer -> 0.0% idle CPU)
     state.clamp_cursor();
@@ -502,11 +683,14 @@ pub(super) unsafe fn render_to_layered_dib(
 
             let is_selected = slot.result_idx == state.selected_idx;
             let show_alt_hint = !is_selected && slot.result_idx < 9;
+            let (is_running, _) = state
+                .row_run_states
+                .get(slot.result_idx)
+                .copied()
+                .unwrap_or((false, false));
             let text_x = slot.rect.left + icon_pad_l + icon_px + scale(12, dpi);
-            let badge_w = if is_selected {
-                scale(112, dpi)
-            } else if show_alt_hint {
-                scale(50, dpi)
+            let badge_w = if is_selected || show_alt_hint {
+                scale(58, dpi)
             } else {
                 scale(12, dpi)
             };
@@ -534,41 +718,36 @@ pub(super) unsafe fn render_to_layered_dib(
                 COL_ACCENT,
             );
 
+            let (sub_text, sub_col) = if item.kind == ItemKind::DesktopApp && is_running {
+                ("Запущено", COL_SUCCESS_TEXT)
+            } else {
+                (item.subtitle.as_str(), COL_TEXT_MUTED)
+            };
             draw_text_line(
                 mem_dc,
                 state.fonts.item_sub,
-                COL_TEXT_MUTED,
+                sub_col,
                 RECT {
                     left: text_x,
                     top: mid_y - scale(1, dpi),
                     right: text_right,
                     bottom: slot.rect.bottom - scale(4, dpi),
                 },
-                &item.subtitle,
+                sub_text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
             );
 
             if is_selected {
-                let kind_label = if matches!(item.kind, ItemKind::HelpPrefix | ItemKind::Action)
-                    && !item.path_key.is_empty()
-                {
-                    item.path_key.as_str()
-                } else {
-                    item.kind.display_label()
-                };
-                draw_text_line(
-                    mem_dc,
-                    state.fonts.footer,
-                    COL_TEXT_DIM,
-                    RECT {
-                        left: text_right + scale(4, dpi),
-                        top: slot.rect.top,
-                        right: slot.rect.right - scale(12, dpi),
-                        bottom: slot.rect.bottom,
-                    },
-                    kind_label,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                if let Some(cap_r) = enter_keycap {
+                    draw_text_line(
+                        mem_dc,
+                        state.fonts.footer_key,
+                        keycap_col_key,
+                        cap_r,
+                        "Enter",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
             } else if show_alt_hint {
                 const ALT_HINTS: [&str; 9] = [
                     "Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5", "Alt+6", "Alt+7", "Alt+8", "Alt+9",
@@ -608,106 +787,146 @@ pub(super) unsafe fn render_to_layered_dib(
         );
     }
 
-    // 4. Context-aware footer keyboard shortcut legend
-    let footer_hint = if state.action_target.is_some() {
-        "Enter  Выполнить   ·   Alt+1..9  Быстро   ·   Esc / Backspace  Назад"
-    } else if help_active {
-        "Enter / Tab  Выбрать префикс   ·   Alt+↑↓  История   ·   Esc  Закрыть"
-    } else {
-        match state.results.get(state.selected_idx).map(|r| r.kind) {
-            Some(ItemKind::Calculator | ItemKind::Color | ItemKind::Snippet) => {
-                "Enter  Копировать   ·   Ctrl+C  Без закрытия   ·   Alt+↑↓  История   ·   Esc  Закрыть"
-            }
-            Some(ItemKind::Clipboard) => {
-                "Enter  Копировать   ·   Ctrl+C  Без закрытия   ·   Shift+Del  Удалить   ·   Esc  Закрыть"
-            }
-            Some(ItemKind::Command) => "Enter  Выполнить   ·   Alt+1..9  Быстро   ·   Esc  Закрыть",
-            Some(ItemKind::Url | ItemKind::Bookmark) => {
-                "Enter  Открыть   ·   Ctrl+C  Ссылка   ·   Ctrl+. / ПКМ  Меню   ·   Esc  Закрыть"
-            }
-            Some(ItemKind::UwpApp) => {
-                "Enter  Открыть   ·   Shift+Del  Забыть   ·   Ctrl+. / ПКМ  Меню   ·   Esc  Закрыть"
-            }
-            Some(ItemKind::Folder) => {
-                "Enter  Открыть   ·   Tab  Обзор   ·   Ctrl+T  Терминал   ·   Ctrl+C  Путь   ·   Ctrl+.  Меню"
-            }
-            Some(ItemKind::OpenWindow) => {
-                "Enter  Окно   ·   Ctrl+Enter  Папка   ·   Ctrl+K  Завершить   ·   Ctrl+. / ПКМ  Меню"
-            }
-            Some(ItemKind::DesktopApp) => {
-                "Enter  Запуск   ·   Ctrl+Enter  Папка   ·   Ctrl+K  Завершить   ·   Ctrl+. / ПКМ  Меню"
-            }
-            _ => "Enter  Открыть   ·   Ctrl+Enter  Папка   ·   Ctrl+T  Терминал   ·   Ctrl+C  Путь   ·   Ctrl+.  Меню",
-        }
-    };
-    draw_text_line(
-        mem_dc,
-        state.fonts.footer,
-        COL_TEXT_MUTED,
-        RECT {
-            left: scale(18, dpi),
-            top: footer_top,
-            right: w - scale(18, dpi),
-            bottom: h,
-        },
-        footer_hint,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
+    // 4. Context-aware footer keyboard shortcut legend (bright keycaps + muted labels)
+    for (cap_rect, label_rect, key, label) in hint_layout {
+        draw_text_line(
+            mem_dc,
+            state.fonts.footer_key,
+            keycap_col_key,
+            cap_rect,
+            key,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_line(
+            mem_dc,
+            state.fonts.footer,
+            COL_TEXT_MUTED,
+            label_rect,
+            label,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    if outer_saved_dc != 0 {
+        let _ = RestoreDC(mem_dc, outer_saved_dc);
+    }
 
     let _ = GdiFlush();
 
-    // Apply smooth anti-aliased rounded window mask + crisp rounded border and premultiply alpha.
-    let dib_pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), pixel_count);
+    // Apply smooth anti-aliased rounded card mask, crisp border, and deep soft drop shadow.
+    let dib_pixels = std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), win_pixel_count);
     let radius = scalef(WINDOW_RADIUS_DIP, dpi);
     let border_w = scalef(1.15, dpi).max(1.0);
-    apply_rounded_window_mask(dib_pixels, w, h, radius, border_w, COL_MENU_BORDER);
+    apply_rounded_window_mask_with_shadow(
+        dib_pixels,
+        win_w,
+        win_h,
+        pad_x,
+        pad_top,
+        card_w,
+        card_h,
+        radius,
+        border_w,
+        COL_MENU_BORDER,
+        dpi,
+    );
 
-    Some((state.anchor_x, state.anchor_y, w, h))
+    Some((state.anchor_x - pad_x, state.anchor_y - pad_top, win_w, win_h))
 }
 
-/// Applies an anti-aliased rounded-rectangle SDF mask with a crisp outer border and
-/// premultiplied BGRA alpha directly onto the 32-bit top-down DIB pixels.
-pub(super) fn apply_rounded_window_mask(
+#[inline]
+fn sd_rrect(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = px.abs() - hx + r;
+    let qy = py.abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Applies an anti-aliased rounded-rectangle card mask with a crisp outer border and a soft
+/// 2-layer ambient + directional drop shadow composited with premultiplied BGRA alpha.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_rounded_window_mask_with_shadow(
     pixels: &mut [u32],
-    w: i32,
-    h: i32,
+    win_w: i32,
+    win_h: i32,
+    card_x: i32,
+    card_y: i32,
+    card_w: i32,
+    card_h: i32,
     radius: f32,
     border_w: f32,
     border_col: COLORREF,
+    dpi: i32,
 ) {
-    if w <= 0 || h <= 0 {
+    if win_w <= 0 || win_h <= 0 || card_w <= 0 || card_h <= 0 {
         return;
     }
-    let w_usize = w as usize;
-    let half_w = w as f32 * 0.5;
-    let half_h = h as f32 * 0.5;
+    let ww = win_w as usize;
+    let half_w = card_w as f32 * 0.5;
+    let half_h = card_h as f32 * 0.5;
+    let card_cx = card_x as f32 + half_w;
+    let card_cy = card_y as f32 + half_h;
     let r = radius.min(half_w).min(half_h).max(1.0);
-    let inner_x = (half_w - r).max(0.0);
-    let inner_y = (half_h - r).max(0.0);
     let inner_solid_thresh = -(border_w + 0.75);
 
     let br = (border_col.0 & 0xFF) as f32;
     let bg = ((border_col.0 >> 8) & 0xFF) as f32;
     let bb = ((border_col.0 >> 16) & 0xFF) as f32;
 
-    let blend_edge_px = |px_slot: &mut u32, d: f32| {
+    // 2-layer shadow: soft deep directional key shadow + tighter ambient contact rim.
+    let key_off_y = scalef(10.0, dpi);
+    let key_inset = scalef(1.5, dpi);
+    let key_hx = (half_w - key_inset).max(1.0);
+    let key_hy = (half_h - key_inset).max(1.0);
+    let key_r = (r - key_inset).max(1.0);
+    let key_inv_sigma = 1.0 / scalef(11.5, dpi).max(2.0);
+
+    let amb_off_y = scalef(2.0, dpi);
+    let amb_inv_sigma = 1.0 / scalef(4.2, dpi).max(1.5);
+    let edge_fade_inv = 1.0 / scalef(4.0, dpi).max(2.0);
+
+    let solid_x0 = ((card_x as f32 + border_w + 1.5).ceil() as usize).min(ww);
+    let solid_x1 = ((card_x as f32 + card_w as f32 - border_w - 1.5).floor() as usize).clamp(solid_x0, ww);
+    let corner_y0 = (card_y as f32 + r + border_w + 1.0).ceil() as i32;
+    let corner_y1 = (card_y as f32 + card_h as f32 - r - border_w - 1.0).floor() as i32;
+
+    let shadow_alpha_at = |cx: f32, cy: f32, edge_dist: f32| -> f32 {
+        let d_key = sd_rrect(cx, cy - key_off_y, key_hx, key_hy, key_r);
+        let t_key = d_key.max(0.0) * key_inv_sigma;
+        let a_key = 0.54 * (-t_key * t_key * 1.15).exp();
+
+        let d_amb = sd_rrect(cx, cy - amb_off_y, half_w, half_h, r);
+        let t_amb = d_amb.max(0.0) * amb_inv_sigma;
+        let a_amb = 0.36 * (-t_amb * t_amb * 1.35).exp();
+
+        let combined = 1.0 - (1.0 - a_key) * (1.0 - a_amb);
+        let fade = (edge_dist * edge_fade_inv).clamp(0.0, 1.0);
+        (combined * fade).clamp(0.0, 1.0)
+    };
+
+    let shade_px = |px_slot: &mut u32, cx: f32, cy: f32, edge_dist: f32| {
+        let d = sd_rrect(cx, cy, half_w, half_h, r);
         if d <= inner_solid_thresh {
             *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
         } else if d >= 0.5 {
-            *px_slot = 0;
+            let sh_a = shadow_alpha_at(cx, cy, edge_dist);
+            let a_u8 = (sh_a * 255.0 + 0.5) as u32;
+            *px_slot = a_u8 << 24;
         } else {
             let cov = (0.5 - d).clamp(0.0, 1.0);
             let border_t = (d + border_w + 0.5).clamp(0.0, 1.0);
+            let sh_a = shadow_alpha_at(cx, cy, edge_dist);
             let raw = *px_slot;
             let src_r = ((raw >> 16) & 0xFF) as f32;
             let src_g = ((raw >> 8) & 0xFF) as f32;
             let src_b = (raw & 0xFF) as f32;
 
+            // Porter-Duff SrcOver: premultiplied card edge over pure-black shadow (0, 0, 0, sh_a).
             let inv_bt = 1.0 - border_t;
             let r_out = (src_r * inv_bt + br * border_t) * cov;
             let g_out = (src_g * inv_bt + bg * border_t) * cov;
             let b_out = (src_b * inv_bt + bb * border_t) * cov;
-            let a_u8 = (cov * 255.0 + 0.5) as u32;
+            let a_out = cov + sh_a * (1.0 - cov);
+            let a_u8 = (a_out * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
             let r_u8 = (r_out + 0.5).clamp(0.0, 255.0) as u32;
             let g_u8 = (g_out + 0.5).clamp(0.0, 255.0) as u32;
             let b_u8 = (b_out + 0.5).clamp(0.0, 255.0) as u32;
@@ -716,64 +935,31 @@ pub(super) fn apply_rounded_window_mask(
         }
     };
 
-    let solid_edge_x = ((border_w + 1.0).ceil() as usize).min(w_usize / 2);
-    let corner_span_x = ((r + border_w + 1.0).ceil() as usize).min(w_usize / 2);
+    for y in 0..win_h {
+        let cy = (y as f32 + 0.5) - card_cy;
+        let edge_y = y.min(win_h - 1 - y);
+        let row = &mut pixels[(y as usize) * ww..((y + 1) as usize) * ww];
 
-    for y in 0..h {
-        let py = (y as f32 + 0.5 - half_h).abs() - inner_y;
-        let row = &mut pixels[(y as usize) * w_usize..((y + 1) as usize) * w_usize];
-
-        if py <= 0.0 {
-            // Straight vertical sides: py <= 0, so d = px - r (zero hypotf calls).
-            let mid_start = solid_edge_x;
-            let mid_end = w_usize.saturating_sub(solid_edge_x).max(mid_start);
-
-            for (x, px_slot) in row[..mid_start].iter_mut().enumerate() {
-                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
-                let d = px.max(py) - r;
-                blend_edge_px(px_slot, d);
+        if y >= corner_y0 && y < corner_y1 {
+            for (x, px_slot) in row[..solid_x0].iter_mut().enumerate() {
+                let cx = (x as f32 + 0.5) - card_cx;
+                let edge_dist = (x as i32).min(win_w - 1 - x as i32).min(edge_y) as f32;
+                shade_px(px_slot, cx, cy, edge_dist);
             }
-            if py - r <= inner_solid_thresh {
-                for px_slot in &mut row[mid_start..mid_end] {
-                    *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
-                }
-            } else {
-                let d = py - r;
-                for px_slot in &mut row[mid_start..mid_end] {
-                    blend_edge_px(px_slot, d);
-                }
+            for px_slot in &mut row[solid_x0..solid_x1] {
+                *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
             }
-            for (offset, px_slot) in row[mid_end..].iter_mut().enumerate() {
-                let x = mid_end + offset;
-                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
-                let d = px.max(py) - r;
-                blend_edge_px(px_slot, d);
+            for (offset, px_slot) in row[solid_x1..].iter_mut().enumerate() {
+                let x = solid_x1 + offset;
+                let cx = (x as f32 + 0.5) - card_cx;
+                let edge_dist = (x as i32).min(win_w - 1 - x as i32).min(edge_y) as f32;
+                shade_px(px_slot, cx, cy, edge_dist);
             }
         } else {
-            // Top / bottom corner bands: only the left/right corner squares need hypotf.
-            let mid_start = corner_span_x;
-            let mid_end = w_usize.saturating_sub(corner_span_x).max(mid_start);
-
-            for (x, px_slot) in row[..mid_start].iter_mut().enumerate() {
-                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
-                let d = (px.max(0.0).hypot(py) + px.max(py).min(0.0)) - r;
-                blend_edge_px(px_slot, d);
-            }
-            let mid_d = py - r;
-            if mid_d <= inner_solid_thresh {
-                for px_slot in &mut row[mid_start..mid_end] {
-                    *px_slot = (*px_slot & 0x00FF_FFFF) | 0xFF00_0000;
-                }
-            } else {
-                for px_slot in &mut row[mid_start..mid_end] {
-                    blend_edge_px(px_slot, mid_d);
-                }
-            }
-            for (offset, px_slot) in row[mid_end..].iter_mut().enumerate() {
-                let x = mid_end + offset;
-                let px = (x as f32 + 0.5 - half_w).abs() - inner_x;
-                let d = (px.max(0.0).hypot(py) + px.max(py).min(0.0)) - r;
-                blend_edge_px(px_slot, d);
+            for (x, px_slot) in row.iter_mut().enumerate() {
+                let cx = (x as f32 + 0.5) - card_cx;
+                let edge_dist = (x as i32).min(win_w - 1 - x as i32).min(edge_y) as f32;
+                shade_px(px_slot, cx, cy, edge_dist);
             }
         }
     }
@@ -801,7 +987,7 @@ pub(super) fn draw_icon_calc(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32
             bottom: iy + icon_px - pad,
         },
         scalef(5.0, dpi),
-        COL_BG,
+        COL_CARD,
         Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
     );
     let cx = (ix + icon_px / 2) as f32;
@@ -823,7 +1009,7 @@ pub(super) fn draw_icon_command(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: 
             bottom: iy + icon_px - pad,
         },
         scalef(5.0, dpi),
-        COL_BG,
+        COL_CARD,
         Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
     );
     let cx = (ix + icon_px / 2) as f32;
@@ -872,7 +1058,7 @@ pub(super) fn draw_icon_apps(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32
             bottom: iy + icon_px - pad,
         },
         scalef(5.0, dpi),
-        COL_BG,
+        COL_CARD,
         Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
     );
     let cell = scale(5, dpi).max(4);
@@ -910,7 +1096,7 @@ pub(super) fn draw_icon_file(canvas: &mut Canvas, ix: i32, iy: i32, icon_px: i32
             bottom: iy + icon_px - pad,
         },
         scalef(5.0, dpi),
-        COL_BG,
+        COL_CARD,
         Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
     );
     let cx = (ix + icon_px / 2) as f32;
@@ -932,7 +1118,7 @@ pub(super) fn draw_icon_bookmark(canvas: &mut Canvas, ix: i32, iy: i32, icon_px:
             bottom: iy + icon_px - pad,
         },
         scalef(5.0, dpi),
-        COL_BG,
+        COL_CARD,
         Some((COL_MENU_BORDER, scalef(1.0, dpi).max(1.0))),
     );
     let cx = (ix + icon_px / 2) as f32;

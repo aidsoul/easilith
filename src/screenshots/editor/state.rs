@@ -741,8 +741,11 @@ pub(super) struct ToolbarLayout {
     pub(super) header_rect: RECT,
     pub(super) status_rect: RECT,
     pub(super) save_split_rect: RECT,
+    pub(super) tool_sep1_x: i32,
+    pub(super) tool_sep2_x: i32,
     pub(super) crop_sep_x: i32,
     pub(super) file_sep_x: i32,
+    pub(super) del_sep_x: i32,
     pub(super) cut_sep_x: i32,
     pub(super) resize_sep_x: i32,
     pub(super) resize_x_rect: RECT,
@@ -1038,6 +1041,10 @@ impl EditorState {
     #[inline]
     pub(super) fn sf(&self, dp: f32) -> f32 {
         dp * (self.dpi as f32 / 96.0)
+    }
+
+    pub(super) fn build_window_title_wide(&self) -> Vec<u16> {
+        to_wide(&format!("{} — Редактор Easilith", self.file_name))
     }
 
     #[inline]
@@ -1343,7 +1350,7 @@ impl EditorState {
         self.recompute_layout();
         ipc::trim_process_working_set();
         unsafe {
-            let title = to_wide(&format!("Easilith — Редактор: {}", self.file_name));
+            let title = self.build_window_title_wide();
             let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
         }
     }
@@ -1826,6 +1833,8 @@ impl EditorState {
         let row1_y = (row1_h - btn_h) / 2;
 
         let mut x = pad_x;
+        self.toolbar.tool_sep1_x = 0;
+        self.toolbar.tool_sep2_x = 0;
         for tool in Tool::ALL {
             let r = RECT {
                 left: x,
@@ -1835,6 +1844,13 @@ impl EditorState {
             };
             self.toolbar.buttons.push((r, ToolbarHit::Tool(tool)));
             x += btn_w + gap;
+            if tool == Tool::Cutout {
+                self.toolbar.tool_sep1_x = x + self.s(2);
+                x = self.toolbar.tool_sep1_x + self.s(7);
+            } else if tool == Tool::Ellipse {
+                self.toolbar.tool_sep2_x = x + self.s(2);
+                x = self.toolbar.tool_sep2_x + self.s(7);
+            }
         }
 
         self.toolbar.crop_sep_x = x + self.s(2);
@@ -1904,7 +1920,9 @@ impl EditorState {
             bottom: row1_y + btn_h,
         };
         self.toolbar.buttons.push((del_rect, ToolbarHit::Delete));
-        rx = del_rect.left - gap;
+        rx = del_rect.left - self.s(7);
+        self.toolbar.del_sep_x = rx;
+        rx -= self.s(6);
 
         let redo_rect = RECT {
             left: rx - icon_w,
@@ -1922,9 +1940,9 @@ impl EditorState {
             bottom: row1_y + btn_h,
         };
         self.toolbar.buttons.push((undo_rect, ToolbarHit::Undo));
-        rx = undo_rect.left - self.s(3);
+        rx = undo_rect.left - self.s(7);
         self.toolbar.file_sep_x = rx;
-        rx -= self.s(7);
+        rx -= self.s(6);
 
         let paste_rect = RECT {
             left: rx - icon_w,
@@ -2633,7 +2651,7 @@ impl EditorState {
                     .unwrap_or("image.png")
                     .to_string();
                 self.dirty_since_save = false;
-                let title = to_wide(&format!("Easilith — Редактор: {}", self.file_name));
+                let title = self.build_window_title_wide();
                 let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
                 notify_screenshots_history_changed();
                 self.set_status(hwnd, "Сохранено и скопировано в буфер", true);

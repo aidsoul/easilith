@@ -94,7 +94,7 @@ impl VirtualListState {
         let dpi = dpi.max(96);
         let sc = |px: i32| (px * dpi) / 96;
         self.sb_width = sc(5).max(4);
-        self.sb_gap = sc(4).max(3);
+        self.sb_gap = sc(5).max(4);
         self.min_thumb_h = sc(20).max(16);
         self.sb_hit_pad = sc(4).max(3);
     }

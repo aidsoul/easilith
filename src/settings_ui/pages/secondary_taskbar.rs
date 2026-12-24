@@ -1,12 +1,13 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    SECONDARY_TASKBAR_ALPHA_PRESETS, SECONDARY_TASKBAR_DELAY_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, SECONDARY_TASKBAR_ALPHA_PRESETS,
+    SECONDARY_TASKBAR_DELAY_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{
     build_taskbar_monitor_options, format_taskbar_delay_ms, invalidate_all_windows,
     step_taskbar_alpha, step_taskbar_delay, taskbar_alpha_to_percent, SharedSettingsCore, UiFonts,
 };
+use super::{draw_info_note_icon, draw_info_note_text, draw_section_header};
 use crate::ui_common::{
     draw_bind_button_shape, draw_chevron_down, draw_subtle_button_shape, draw_text_line,
     pt_in_rect, Canvas, COL_ACCENT, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
@@ -261,6 +262,7 @@ pub(in crate::settings_ui) fn draw_dropdown_shapes(
 
     let (popup_rect, item_rects) =
         lay.taskbar_monitor_popup_geometry(core.taskbar_monitor_options.len(), view.scroll_y);
+    overlay_canvas.draw_rounded_shadow(popup_rect, sf(6.0), sf(14.0), sf(4.0), 0.42);
     overlay_canvas.draw_rounded_box(
         popup_rect,
         sf(6.0),
@@ -467,12 +469,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_rounded_box(
-        sr(lay.card_taskbar_info),
-        sf(8.0),
-        COL_CARD,
-        Some((COL_CARD_BORDER, border_w)),
-    );
+    draw_info_note_icon(canvas, lay, dy, lay.card_taskbar_info);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -485,21 +482,17 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let dy = -view.scroll_y;
     let sr = |r: RECT| shift_rect_y(r, dy);
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let mod_on = core.draft_cfg.enable_secondary_taskbar_fade;
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Параметры панелей задач",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     // 1. Monitor selector row
@@ -740,25 +733,8 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         );
     }
 
-    let info_lines = [
-        "Прозрачность применяется только к выбранным мониторам; клики сохраняются.",
-        "При открытии меню «Пуск», трея или контекстного меню панель не скрывается.",
-        "Поверх полноэкранных игр и видео на мониторе панель остаётся скрытой.",
-    ];
-    for (idx, line) in info_lines.iter().enumerate() {
-        let y = 382 + (idx as i32) * 23;
-        draw_text_line(
-            mem_dc,
-            fonts.small,
-            COL_TEXT_MUTED,
-            RECT {
-                left: s(CARD_INNER_LEFT),
-                top: sy(y),
-                right: s(CARD_INNER_RIGHT),
-                bottom: sy(y + 20),
-            },
-            line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    }
+    let info_text = "Прозрачность применяется только к выбранным мониторам; клики сохраняются.\n\
+        При открытии меню «Пуск», трея или контекстного меню панель не скрывается.\n\
+        Поверх полноэкранных игр и видео на мониторе панель остаётся скрытой.";
+    draw_info_note_text(mem_dc, lay, fonts, dy, lay.card_taskbar_info, info_text);
 }

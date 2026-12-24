@@ -41,6 +41,20 @@ fn active_update_badge_label(core: &SharedSettingsCore) -> Option<String> {
     Some(format!("v{}", ver))
 }
 
+fn draw_nav_active_indicator(canvas: &mut Canvas, item_r: RECT, s: impl Fn(i32) -> i32) {
+    let bar_w = s(3).max(2);
+    let bar_h = s(16).min((item_r.bottom - item_r.top).max(bar_w));
+    let bar_top = (item_r.top + item_r.bottom - bar_h) / 2;
+    let bar_left = item_r.left + s(4);
+    let bar = RECT {
+        left: bar_left,
+        top: bar_top,
+        right: bar_left + bar_w,
+        bottom: bar_top + bar_h,
+    };
+    canvas.draw_rounded_box(bar, bar_w as f32 * 0.5, COL_ACCENT, None);
+}
+
 pub(in crate::settings_ui) fn draw_sidebar_shapes(
     canvas: &mut Canvas,
     state: &SettingsDialogState,
@@ -119,13 +133,7 @@ pub(in crate::settings_ui) fn draw_sidebar_shapes(
 
         if is_active {
             canvas.draw_rounded_box(item_r, sf(6.0), COL_ROW_HOVER, None);
-            let bar = RECT {
-                left: item_r.left,
-                top: item_r.top + s(8),
-                right: item_r.left + s(3).max(2),
-                bottom: item_r.bottom - s(8),
-            };
-            canvas.draw_rounded_box(bar, sf(1.5), COL_ACCENT, None);
+            draw_nav_active_indicator(canvas, item_r, s);
         } else if is_hovered {
             canvas.draw_rounded_box(item_r, sf(6.0), COL_CARD_ROW_HOVER, None);
         }
@@ -167,13 +175,7 @@ pub(in crate::settings_ui) fn draw_sidebar_shapes(
     let sys_hovered = state.hovered == Some(ShellHitTarget::NavSystem);
     if sys_active {
         canvas.draw_rounded_box(sys_r, sf(6.0), COL_ROW_HOVER, None);
-        let bar = RECT {
-            left: sys_r.left,
-            top: sys_r.top + s(8),
-            right: sys_r.left + s(3).max(2),
-            bottom: sys_r.bottom - s(8),
-        };
-        canvas.draw_rounded_box(bar, sf(1.5), COL_ACCENT, None);
+        draw_nav_active_indicator(canvas, sys_r, s);
     } else if sys_hovered {
         canvas.draw_rounded_box(sys_r, sf(6.0), COL_CARD_ROW_HOVER, None);
     }

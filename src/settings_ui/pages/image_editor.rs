@@ -1,16 +1,17 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    IMAGE_EDITOR_LAUNCH_MODE_PRESETS, SCREENSHOT_FORMAT_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, IMAGE_EDITOR_LAUNCH_MODE_PRESETS,
+    SCREENSHOT_FORMAT_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{CaptureTarget, SharedSettingsCore, UiFonts};
+use super::{draw_info_note_icon, draw_info_note_text, draw_section_header};
 use crate::hotkeys::CommandAction;
 use crate::shortcuts::{ShortcutLocation, ShortcutStatus};
 use crate::ui_common::{
-    draw_action_button_shape, draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes,
+    draw_action_button_shape, draw_bind_button_shape_ex, draw_text_line, draw_toggle_row_shapes,
     pt_in_rect, Canvas, COL_ACCENT, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
     COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED,
-    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_TEXT_PRIMARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -186,13 +187,18 @@ pub(in crate::settings_ui) fn draw_shapes(
     // Row 1: Hotkey
     let hk_idx = CommandAction::OpenImageEditor.index();
     let hk_capturing = core.capturing == Some(CaptureTarget::Hotkey(hk_idx));
+    let hk_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::OpenImageEditor)
+        .is_some();
     let hk_target = ModuleHitTarget::BindHotkey(hk_idx);
-    draw_bind_button_shape(
+    draw_bind_button_shape_ex(
         canvas,
         sr(lay.btn_editor_hotkey),
         sf(4.0),
         border_w,
         mod_on,
+        hk_assigned,
         hk_capturing,
         view.hovered == Some(hk_target),
         view.pressed == Some(hk_target),
@@ -350,13 +356,8 @@ pub(in crate::settings_ui) fn draw_shapes(
         view.pressed == Some(ModuleHitTarget::ToggleEditorShortcut(ShortcutLocation::Desktop)),
     );
 
-    // Card 3: Shortcuts info card
-    canvas.draw_rounded_box(
-        sr(lay.card_editor_info),
-        sf(8.0),
-        COL_CARD,
-        Some((COL_CARD_BORDER, border_w)),
-    );
+    // Section note (borderless info icon + muted text)
+    draw_info_note_icon(canvas, lay, dy, lay.card_editor_info);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -372,35 +373,19 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let sy = |px: i32| lay.scale(px) + dy;
     let mod_on = core.draft_cfg.enable_image_editor_module;
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(480),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Параметры редактора",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
-        if mod_on {
+        Some(if mod_on {
             "Нажмите на комбинацию для смены"
         } else {
             "Отключается вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        }),
     );
 
     // Row 1: Hotkey
@@ -408,6 +393,10 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let btn_hk = sr(lay.btn_editor_hotkey);
     let hk_idx = CommandAction::OpenImageEditor.index();
     let hk_capturing = core.capturing == Some(CaptureTarget::Hotkey(hk_idx));
+    let hk_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::OpenImageEditor)
+        .is_some();
     draw_text_line(
         mem_dc,
         fonts.body,
@@ -427,22 +416,31 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         "Открыть редактор",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    let hk_label = if hk_capturing {
-        "Нажмите клавиши…".to_string()
+    let (hk_font, hk_col, hk_label) = if hk_capturing {
+        (fonts.small, COL_ACCENT, "Нажмите клавиши…".to_string())
+    } else if !hk_assigned {
+        (
+            fonts.small,
+            COL_TEXT_MUTED,
+            core.draft_cfg
+                .hotkey_label_for_action(CommandAction::OpenImageEditor),
+        )
     } else {
-        core.draft_cfg
-            .hotkey_label_for_action(CommandAction::OpenImageEditor)
+        (
+            fonts.keycap,
+            if mod_on {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_DIM
+            },
+            core.draft_cfg
+                .hotkey_label_for_action(CommandAction::OpenImageEditor),
+        )
     };
     draw_text_line(
         mem_dc,
-        if hk_capturing { fonts.small } else { fonts.keycap },
-        if hk_capturing {
-            COL_ACCENT
-        } else if mod_on {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_DIM
-        },
+        hk_font,
+        hk_col,
         btn_hk,
         &hk_label,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -587,19 +585,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 2: Launch Shortcuts
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(376),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(394),
-        },
-        "Ярлыки запуска",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_section_header(mem_dc, lay, fonts, dy, 376, 394, "Ярлыки запуска", None);
 
     draw_text_line(
         mem_dc,
@@ -692,27 +678,13 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
-    // Info card lines
-    let card_info = sr(lay.card_editor_info);
-    let info_lines = [
-        "Вырезание (M): выделите область, перетащите или масштабируйте рамкой.",
-        "Enter — закрепить слой · Delete — вырезать · Ctrl+V / перетаскивание — вставить.",
-        "Колесо мыши — зум к курсору (10%–800%) · Пробел или СКМ — панорамирование.",
-    ];
-    for (idx, line) in info_lines.iter().enumerate() {
-        let top = card_info.top + s(8 + (idx as i32) * 23);
-        draw_text_line(
-            mem_dc,
-            fonts.small,
-            COL_TEXT_MUTED,
-            RECT {
-                left: s(CARD_INNER_LEFT),
-                top,
-                right: s(CARD_INNER_RIGHT),
-                bottom: top + s(20),
-            },
-            line,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-    }
+    // Borderless section note
+    draw_info_note_text(
+        mem_dc,
+        lay,
+        fonts,
+        dy,
+        lay.card_editor_info,
+        "Вырезание (M): выделите область, перетащите или масштабируйте рамкой.\nEnter — закрепить слой · Delete — вырезать · Ctrl+V / перетаскивание — вставить.\nКолесо мыши — зум к курсору (10%–800%) · Пробел или СКМ — панорамирование.",
+    );
 }

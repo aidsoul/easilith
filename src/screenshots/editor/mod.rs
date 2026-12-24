@@ -10,7 +10,7 @@ use crate::monitors::{get_monitor_at_cursor, get_primary_monitor};
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, clear_window_app_user_model_id, load_module_hicon,
     load_shared_module_hicon, pt_in_rect, set_window_app_user_model_id,
-    set_window_app_user_model_relaunch, show_dark_popup_menu, to_wide, PopupMenuItem, COL_BG,
+    set_window_app_user_model_relaunch, show_dark_popup_menu, PopupMenuItem, COL_BG,
     COL_CARD_BORDER,
 };
 use ops::{
@@ -293,7 +293,7 @@ fn run_editor_window(path: Option<PathBuf>, cfg: AppConfig) {
             mon_dpi,
             show_welcome,
         ));
-        let title_wide = to_wide(&format!("Easilith — Редактор: {}", state.file_name));
+        let title_wide = state.build_window_title_wide();
 
         let big_dim = scale_dp(32);
         let small_dim = scale_dp(16);

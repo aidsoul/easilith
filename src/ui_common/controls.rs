@@ -4,8 +4,8 @@ use super::theme::{
     COL_BTN_FOCUS_BORDER, COL_BTN_HOVER, COL_BTN_PRESS, COL_CAPTURE_BG, COL_CARD,
     COL_CARD_ROW_HOVER, COL_DANGER_BG, COL_DANGER_HOVER, COL_DANGER_PRESS, COL_DIVIDER,
     COL_MENU_BG, COL_MENU_BORDER, COL_PRIMARY_BG, COL_PRIMARY_HOVER, COL_PRIMARY_PRESS,
-    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_TOGGLE_OFF_BG, COL_TOGGLE_OFF_BORDER,
-    COL_TOGGLE_OFF_KNOB, COL_TOGGLE_ON_KNOB,
+    COL_SEGMENT_WELL, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY, COL_TOGGLE_OFF_BG,
+    COL_TOGGLE_OFF_BORDER, COL_TOGGLE_OFF_KNOB, COL_TOGGLE_ON_KNOB,
 };
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -109,19 +109,42 @@ pub fn draw_bind_button_shape(
     hovered: bool,
     pressed: bool,
 ) {
-    let (fill, border) = if capturing {
-        (COL_CAPTURE_BG, COL_ACCENT)
+    draw_bind_button_shape_ex(
+        canvas, rect, radius, border_w, enabled, enabled, capturing, hovered, pressed,
+    );
+}
+
+/// Renders a hotkey / gesture bind button with 3 distinct visual states:
+/// - **Capturing**: blue accent border (`COL_ACCENT`) + subtle accent fill (`COL_CAPTURE_BG`).
+/// - **Assigned**: calm backing (`COL_BTN_BG`) + standard border (`COL_BTN_BORDER`).
+/// - **Empty ("Не назначено")**: quiet recessed fill (`COL_SEGMENT_WELL`) + softer border (`COL_DIVIDER`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bind_button_shape_ex(
+    canvas: &mut Canvas,
+    rect: RECT,
+    radius: f32,
+    border_w: f32,
+    enabled: bool,
+    assigned: bool,
+    capturing: bool,
+    hovered: bool,
+    pressed: bool,
+) {
+    let (fill, border, bw) = if capturing {
+        (COL_CAPTURE_BG, COL_ACCENT, border_w.max(1.25))
     } else if pressed {
-        (COL_BTN_PRESS, COL_BTN_BORDER_HOVER)
+        (COL_BTN_PRESS, COL_BTN_BORDER_HOVER, border_w)
     } else if hovered {
-        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER)
-    } else if enabled {
-        (COL_BTN_BG, COL_BTN_BORDER)
+        (COL_BTN_HOVER, COL_BTN_BORDER_HOVER, border_w)
+    } else if assigned && enabled {
+        (COL_BTN_BG, COL_BTN_BORDER, border_w)
+    } else if !assigned {
+        (COL_SEGMENT_WELL, COL_DIVIDER, border_w)
     } else {
-        (COL_CARD, COL_DIVIDER)
+        (COL_CARD, COL_DIVIDER, border_w)
     };
 
-    canvas.draw_rounded_box(rect, radius, fill, Some((border, border_w)));
+    canvas.draw_rounded_box(rect, radius, fill, Some((border, bw)));
 }
 
 pub fn draw_action_button_shape(

@@ -6,7 +6,7 @@
 
 Управление окнами, курсором, скриншотами, буфером обмена, панелями задач и быстрым поиском — без Electron, WebView2 и фоновой нагрузки.
 
-[![Version](https://img.shields.io/badge/version-1.2.3-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
+[![Version](https://img.shields.io/badge/version-1.3.0-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#требования)
 [![Rust](https://img.shields.io/badge/Rust-Win32%20API%200.58-DEA584?style=flat-square&logo=rust&logoColor=1a1a1a)](#архитектура)
 [![Footprint](https://img.shields.io/badge/daemon-3--6%20MB%20RAM%20%7C%200.0%25%20CPU-2EA043?style=flat-square)](#архитектура)
@@ -161,26 +161,12 @@
       <sub><b>Обзор настроек</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/settings-module-page.png" alt="Страница модуля" /><br />
-      <sub><b>Страница настроек модуля</b></sub>
-    </td>
-    <td align="center" width="33%">
       <img src="docs/screenshots/launcher-search.png" alt="Быстрый поиск" /><br />
       <sub><b>Быстрый поиск (Win+F)</b></sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/window-snap.png" alt="WindowSnap" /><br />
-      <sub><b>WindowSnap и меню действий</b></sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/screenshots/screenshot-region-capture.png" alt="Захват области" /><br />
-      <sub><b>Захват области, лупа и пипетка</b></sub>
-    </td>
-    <td align="center" width="33%">
-      <img src="docs/screenshots/screenshot-pinned-overlay.png" alt="Закреплённый фрагмент" /><br />
-      <sub><b>Закрепление поверх окон (Pin)</b></sub>
+      <img src="docs/screenshots/launcher-search-modes.png" alt="Режимы поиска" /><br />
+      <sub><b>Режимы и фильтры поиска</b></sub>
     </td>
   </tr>
   <tr>

@@ -1036,7 +1036,7 @@ pub(super) fn show_convert_dialog(
         };
 
         let _modal_guard = OwnerModalGuard::enter(owner);
-        apply_dark_dwm_frame_colors(hwnd, COL_CARD, COL_CARD_BORDER);
+        apply_dark_dwm_frame_colors(hwnd, COL_BG, COL_CARD_BORDER);
 
         let (big_icon, big_owned) = load_module_hicon(hinstance, AppIconKind::Viewer, s(32, dpi));
         let (small_icon, small_owned) =

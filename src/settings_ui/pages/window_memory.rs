@@ -1,19 +1,20 @@
-use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-};
+use super::super::layout::{shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT};
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, StatusKind, UiFonts};
 use super::super::virtual_list::{row_delete_btn_rect, InnerListId};
-use super::running_picker;
+use super::{
+    draw_clean_list_row_shapes, draw_refresh_icon_button, draw_row_delete_button,
+    draw_section_header, running_picker,
+};
 use crate::ui_common::{
-    draw_close_x, draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect,
-    Canvas, COL_CARD, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DANGER_BG, COL_DIVIDER,
-    COL_SEGMENT_WELL, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
+    COL_CARD, COL_CARD_BORDER, COL_DANGER_HOVER_ALPHA, COL_DANGER_TINT, COL_DIVIDER,
+    COL_ERROR_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use crate::window_memory::list_running_window_exes;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
 pub(in crate::settings_ui) fn hit_test(
@@ -56,6 +57,9 @@ pub(in crate::settings_ui) fn tooltip_at(
             "Повторно применяет сохранённые позиции окон после выхода из сна или переподключения мониторов/RDP.",
             shift_rect_y(lay.row_winmem_restore_wake, -view.scroll_y),
         ));
+    }
+    if pt_in_rect(lay.btn_refresh_exes, x, y) {
+        return Some(("Обновить", shift_rect_y(lay.btn_refresh_exes, -view.scroll_y)));
     }
     if pt_in_rect(lay.rect_winmem_history_header, x, y)
         || (pt_in_rect(lay.card_winmem_history, x, y) && !pt_in_rect(lay.btn_clear_history, x, y))
@@ -161,14 +165,22 @@ pub(in crate::settings_ui) fn draw_shapes(
         COL_CARD,
         Some((COL_CARD_BORDER, border_w)),
     );
-    draw_subtle_button_shape(
-        canvas,
-        sr(lay.btn_clear_history),
-        sf(4.0),
-        border_w,
-        view.hovered == Some(ModuleHitTarget::ClearWindowHistory),
-        view.pressed == Some(ModuleHitTarget::ClearWindowHistory),
-    );
+    let clr_hov = view.hovered == Some(ModuleHitTarget::ClearWindowHistory);
+    let clr_prs = view.pressed == Some(ModuleHitTarget::ClearWindowHistory);
+    let btn_clr = sr(lay.btn_clear_history);
+    draw_subtle_button_shape(canvas, btn_clr, sf(4.0), border_w, clr_hov, clr_prs);
+    if clr_hov || clr_prs {
+        canvas.draw_rounded_box_alpha(
+            btn_clr,
+            sf(4.0),
+            COL_DANGER_TINT,
+            if clr_prs {
+                COL_DANGER_HOVER_ALPHA + 0.08
+            } else {
+                COL_DANGER_HOVER_ALPHA
+            },
+        );
+    }
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(209), COL_DIVIDER);
     draw_toggle_row_shapes(
         canvas,
@@ -187,35 +199,15 @@ pub(in crate::settings_ui) fn draw_shapes(
         Some((COL_CARD_BORDER, border_w)),
     );
 
+    let first_vis = view.list_exclusions.first_visible();
     for abs_idx in view.list_exclusions.visible_range() {
         let row = sr(view.list_exclusions.row_rect(abs_idx));
         let rm_rect = row_delete_btn_rect(row, lay.dpi);
         let rm_hov = view.hovered == Some(ModuleHitTarget::RemoveExclusion(abs_idx));
         let row_hov = rm_hov || view.hovered == Some(ModuleHitTarget::HoverExclusionRow(abs_idx));
-        canvas.draw_rounded_box(
-            row,
-            sf(4.0),
-            if row_hov {
-                COL_CARD_ROW_HOVER
-            } else {
-                COL_SEGMENT_WELL
-            },
-            Some((COL_CARD_BORDER, border_w)),
-        );
-        if rm_hov {
-            canvas.draw_rounded_box(rm_rect, sf(4.0), COL_DANGER_BG, None);
-        }
-        draw_close_x(
-            canvas,
-            (rm_rect.left + rm_rect.right) as f32 * 0.5,
-            (rm_rect.top + rm_rect.bottom) as f32 * 0.5,
-            sf(0.85),
-            if rm_hov {
-                COL_TEXT_PRIMARY
-            } else {
-                COL_TEXT_MUTED
-            },
-        );
+        let div_y = (abs_idx > first_vis).then_some(row.top - s(1));
+        draw_clean_list_row_shapes(canvas, row, div_y, sf(4.0), row_hov, false);
+        draw_row_delete_button(canvas, rm_rect, sf(4.0), sf(0.85), rm_hov);
     }
     view.list_exclusions.draw_scrollbar(
         canvas,
@@ -230,10 +222,11 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(453), COL_DIVIDER);
 
-    draw_subtle_button_shape(
+    draw_refresh_icon_button(
         canvas,
         sr(lay.btn_refresh_exes),
         sf(4.0),
+        sf(0.95),
         border_w,
         view.hovered == Some(ModuleHitTarget::RefreshRunningExes),
         view.pressed == Some(ModuleHitTarget::RefreshRunningExes),
@@ -259,13 +252,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let sy = |px: i32| lay.scale(px) + dy;
     let sr = |r: RECT| shift_rect_y(r, dy);
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        sr(lay.rect_winmem_history_header),
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "История позиций",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let history_label = if core.runtime_synced {
@@ -293,8 +288,10 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     draw_text_line(
         mem_dc,
         fonts.small,
-        if view.hovered == Some(ModuleHitTarget::ClearWindowHistory) {
-            COL_TEXT_PRIMARY
+        if view.hovered == Some(ModuleHitTarget::ClearWindowHistory)
+            || view.pressed == Some(ModuleHitTarget::ClearWindowHistory)
+        {
+            COL_ERROR_TEXT
         } else {
             COL_TEXT_SECONDARY
         },
@@ -319,32 +316,16 @@ pub(in crate::settings_ui) unsafe fn draw_text(
 
     // Exclusions header
     let total = core.draft_cfg.window_memory_exclusions.len();
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(264),
-            right: s(560),
-            bottom: sy(282),
-        },
-        "Исключения запоминания окон",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let count_label = format!("{}", total);
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(560),
-            top: sy(264),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(282),
-        },
-        &count_label,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        lay,
+        fonts,
+        dy,
+        264,
+        282,
+        "Исключения запоминания окон",
+        Some(&count_label),
     );
 
     if total == 0 {
@@ -396,18 +377,6 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         },
         "Добавить из открытых окон",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        if view.hovered == Some(ModuleHitTarget::RefreshRunningExes) {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_SECONDARY
-        },
-        btn_ref,
-        "Обновить",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
     let count_rect = RECT {

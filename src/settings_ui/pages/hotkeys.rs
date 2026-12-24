@@ -1,18 +1,19 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CHORD_TIMEOUT_PRESETS, CONTENT_LEFT,
-    CONTENT_RIGHT, HOTKEYS_GROUP_CHORDS, HOTKEYS_GROUP_TILING, HOTKEYS_GROUP_WINDOWS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CHORD_TIMEOUT_PRESETS,
+    HOTKEYS_GROUP_CHORDS, HOTKEYS_GROUP_TILING, HOTKEYS_GROUP_WINDOWS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{CaptureTarget, SharedSettingsCore, UiFonts};
-use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text};
+use super::{draw_hotkey_rows_shapes, draw_hotkey_rows_text, draw_section_header};
 use crate::ui_common::{
-    draw_bind_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas, COL_ACCENT,
-    COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL,
-    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_bind_button_shape, draw_bind_button_shape_ex, draw_text_line, draw_toggle_row_shapes,
+    pt_in_rect, Canvas, COL_ACCENT, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
+    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC,
 };
 
 pub(in crate::settings_ui) fn hit_test(
@@ -206,17 +207,19 @@ pub(in crate::settings_ui) fn draw_shapes(
         let btn = sr(lay.btn_window_chords[pos]);
         let idx = action.index();
         let enabled = chords_on && core.draft_cfg.is_hotkey_action_enabled(action);
+        let assigned = core.draft_cfg.chord_key_for_action(action).is_some();
 
         if pos > 0 {
             canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), row.top, COL_DIVIDER);
         }
 
-        draw_bind_button_shape(
+        draw_bind_button_shape_ex(
             canvas,
             btn,
             sf(4.0),
             border_w,
             enabled,
+            assigned,
             core.capturing == Some(CaptureTarget::ChordKey(idx)),
             view.hovered == Some(ModuleHitTarget::BindChordKey(idx)),
             view.pressed == Some(ModuleHitTarget::BindChordKey(idx)),
@@ -233,38 +236,17 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let lay = &view.layout;
     let dy = -view.scroll_y;
     let s = |px: i32| lay.scale(px);
-    let sy = |px: i32| lay.scale(px) + dy;
     let sr = |r: RECT| shift_rect_y(r, dy);
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(480),
-            bottom: sy(160),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Горячие клавиши",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(160),
-        },
-        if core.draft_cfg.enable_hotkeys {
-            "Нажмите на комбинацию для смены"
-        } else {
-            "Отключаются вместе с модулем"
-        },
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Нажмите на комбинацию для смены"),
     );
 
     draw_hotkey_rows_text(
@@ -277,31 +259,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         &HOTKEYS_GROUP_WINDOWS,
     );
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(428),
-            right: s(480),
-            bottom: sy(446),
-        },
+        lay,
+        fonts,
+        dy,
+        428,
+        446,
         "Размещение окон по сетке",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(428),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(446),
-        },
-        "Половины, четверти, трети и цикл пресетов",
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Половины, четверти, трети и цикл пресетов"),
     );
 
     draw_hotkey_rows_text(
@@ -318,31 +284,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let mod_on = core.draft_cfg.enable_hotkeys;
     let chords_on = mod_on && core.draft_cfg.enable_hotkey_chords;
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(952),
-            right: s(480),
-            bottom: sy(970),
-        },
+        lay,
+        fonts,
+        dy,
+        952,
+        970,
         "Аккорды (префиксная клавиша)",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-    draw_text_line(
-        mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(480),
-            top: sy(952),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(970),
-        },
-        "Префикс → вторая клавиша (Del — снять)",
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        Some("Префикс → клавиша (Del — снять)"),
     );
 
     let r_en = sr(lay.row_chord_enabled);
@@ -387,7 +337,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
     let (pref_col, pref_lbl) = if pref_cap {
-        (COL_ACCENT, "Нажмите клавиши...".to_string())
+        (COL_ACCENT, "Нажмите клавиши…".to_string())
     } else {
         (
             if chords_on {
@@ -450,6 +400,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         let idx = action.index();
         let is_capturing = core.capturing == Some(CaptureTarget::ChordKey(idx));
         let enabled = chords_on && core.draft_cfg.is_hotkey_action_enabled(action);
+        let assigned = core.draft_cfg.chord_key_for_action(action).is_some();
 
         draw_text_line(
             mem_dc,
@@ -471,10 +422,17 @@ pub(in crate::settings_ui) unsafe fn draw_text(
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
-        let (text_col, label) = if is_capturing {
-            (COL_ACCENT, "Нажмите клавишу...".to_string())
+        let (btn_font, text_col, label) = if is_capturing {
+            (fonts.small, COL_ACCENT, "Нажмите клавиши…".to_string())
+        } else if !assigned {
+            (
+                fonts.small,
+                COL_TEXT_MUTED,
+                core.draft_cfg.chord_label_for_action(action),
+            )
         } else {
             (
+                fonts.keycap,
                 if enabled {
                     COL_TEXT_PRIMARY
                 } else {
@@ -485,11 +443,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         };
         draw_text_line(
             mem_dc,
-            if is_capturing {
-                fonts.small
-            } else {
-                fonts.keycap
-            },
+            btn_font,
             text_col,
             btn,
             &label,

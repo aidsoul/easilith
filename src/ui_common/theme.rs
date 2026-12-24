@@ -28,16 +28,25 @@ pub const fn color(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(rgb(r, g, b))
 }
 
-// Windows 11 Native Dark Mode (Graphite) + System Blue accent
-pub const COL_BG: COLORREF = color(32, 32, 32); // #202020 — standard Win11 dark window background
-pub const COL_SIDEBAR_BG: COLORREF = color(27, 27, 27); // #1B1B1B — subtle darker left navigation rail
+// Windows 11 Native Dark Mode (Neutral Graphite) + System Blue accent
+pub const COL_BG: COLORREF = color(32, 32, 32); // #202020 — standard Win11 dark window/chrome background
+pub const COL_CANVAS_BG: COLORREF = color(20, 20, 20); // #141414 — deep neutral dark canvas for Viewer & Editor
+pub const COL_CHECKER_A: COLORREF = color(32, 32, 32); // #202020 — neutral transparency checkerboard (dark cell)
+pub const COL_CHECKER_B: COLORREF = color(44, 44, 44); // #2C2C2C — neutral transparency checkerboard (light cell)
+pub const COL_SIDEBAR_BG: COLORREF = color(27, 27, 27); // #1B1B1B — subtle darker left navigation rail / footer
 pub const COL_MENU_BG: COLORREF = color(44, 44, 44); // #2C2C2C — Win11 MenuFlyout surface
-pub const COL_CARD: COLORREF = color(43, 43, 43); // #2B2B2B — settings card surface
+pub const COL_CARD: COLORREF = color(43, 43, 43); // #2B2B2B — settings card & element backing surface
 pub const COL_CARD_BORDER: COLORREF = color(53, 53, 53); // #353535 — subtle 1px structural hairline
+pub const COL_IMAGE_BORDER: COLORREF = color(56, 56, 56); // #383838 — subtle neutral 1px border around image on dark canvas
 pub const COL_MENU_BORDER: COLORREF = color(61, 61, 61); // #3D3D3D — popup flyout border
 pub const COL_CARD_ROW_HOVER: COLORREF = color(50, 50, 50); // #323232 — subtle row hover inside cards
 pub const COL_ROW_HOVER: COLORREF = color(56, 56, 56); // #383838 — menu hover & active fill
 pub const COL_DIVIDER: COLORREF = color(54, 54, 54); // #363636 — hairline divider
+pub const COL_OVERLAY_LIGHT: COLORREF = color(255, 255, 255); // #FFFFFF — tint for translucent hover/press overlays
+pub const COL_HOVER_ALPHA: f32 = 0.085; // soft translucent hover wash alpha
+pub const COL_PRESS_ALPHA: f32 = 0.145; // soft translucent press wash alpha
+pub const COL_DANGER_TINT: COLORREF = color(220, 72, 72); // #DC4848 — tint for destructive hover/press overlays
+pub const COL_DANGER_HOVER_ALPHA: f32 = 0.22; // subtle reddish hover wash for list delete buttons
 
 pub const COL_TEXT_PRIMARY: COLORREF = color(243, 243, 243); // #F3F3F3
 pub const COL_TEXT_SECONDARY: COLORREF = color(206, 206, 206); // #CECECE

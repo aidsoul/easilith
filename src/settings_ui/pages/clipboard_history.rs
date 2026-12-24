@@ -1,13 +1,15 @@
 use super::super::layout::{
     shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CLIPBOARD_MAX_ITEMS_PRESETS,
-    CLIPBOARD_TTL_PRESETS, CONTENT_LEFT, CONTENT_RIGHT,
+    CLIPBOARD_TTL_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
+use super::draw_section_header;
 use crate::ui_common::{
-    draw_bind_button_shape, draw_text_line, pt_in_rect, Canvas, COL_BTN_BG, COL_BTN_BORDER,
-    COL_BTN_BORDER_HOVER, COL_BTN_PRESS, COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_ERROR_TEXT,
-    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    draw_subtle_button_shape, draw_text_line, pt_in_rect, Canvas, COL_BTN_PRESS, COL_CARD,
+    COL_CARD_BORDER, COL_DANGER_HOVER_ALPHA, COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT,
+    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
+    COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
@@ -96,6 +98,8 @@ pub(in crate::settings_ui) fn draw_shapes(
     let sf = |px: f32| lay.scale_f32(px);
     let sr = |r: RECT| shift_rect_y(r, dy);
 
+    let mod_on = core.draft_cfg.enable_clipboard_history;
+
     canvas.draw_rounded_box(
         sr(lay.card_clip_opts),
         sf(8.0),
@@ -120,28 +124,19 @@ pub(in crate::settings_ui) fn draw_shapes(
         let active = core.draft_cfg.clipboard_history_max_items == val;
         let hovered = view.hovered == Some(ModuleHitTarget::SelectClipboardMaxItems(idx));
         let pressed = view.pressed == Some(ModuleHitTarget::SelectClipboardMaxItems(idx));
-        let fill = if active {
-            COL_SEGMENT_ACTIVE
+        let btn = sr(lay.btn_clip_max_items[idx]);
+        if active {
+            canvas.draw_rounded_box(
+                btn,
+                sf(4.0),
+                if mod_on { COL_SEGMENT_ACTIVE } else { COL_CARD },
+                None,
+            );
         } else if pressed {
-            COL_BTN_PRESS
+            canvas.draw_rounded_box(btn, sf(4.0), COL_BTN_PRESS, None);
         } else if hovered {
-            COL_BTN_BG
-        } else {
-            continue;
-        };
-        let border = if active {
-            Some((
-                if hovered {
-                    COL_BTN_BORDER_HOVER
-                } else {
-                    COL_BTN_BORDER
-                },
-                border_w,
-            ))
-        } else {
-            None
-        };
-        canvas.draw_rounded_box(sr(lay.btn_clip_max_items[idx]), sf(4.0), fill, border);
+            canvas.draw_rounded_box(btn, sf(4.0), COL_CARD, None);
+        }
     }
 
     canvas.draw_rounded_box(
@@ -154,28 +149,19 @@ pub(in crate::settings_ui) fn draw_shapes(
         let active = core.draft_cfg.clipboard_history_ttl_minutes == mins;
         let hovered = view.hovered == Some(ModuleHitTarget::SelectClipboardTtl(idx));
         let pressed = view.pressed == Some(ModuleHitTarget::SelectClipboardTtl(idx));
-        let fill = if active {
-            COL_SEGMENT_ACTIVE
+        let btn = sr(lay.btn_clip_ttls[idx]);
+        if active {
+            canvas.draw_rounded_box(
+                btn,
+                sf(4.0),
+                if mod_on { COL_SEGMENT_ACTIVE } else { COL_CARD },
+                None,
+            );
         } else if pressed {
-            COL_BTN_PRESS
+            canvas.draw_rounded_box(btn, sf(4.0), COL_BTN_PRESS, None);
         } else if hovered {
-            COL_BTN_BG
-        } else {
-            continue;
-        };
-        let border = if active {
-            Some((
-                if hovered {
-                    COL_BTN_BORDER_HOVER
-                } else {
-                    COL_BTN_BORDER
-                },
-                border_w,
-            ))
-        } else {
-            None
-        };
-        canvas.draw_rounded_box(sr(lay.btn_clip_ttls[idx]), sf(4.0), fill, border);
+            canvas.draw_rounded_box(btn, sf(4.0), COL_CARD, None);
+        }
     }
 
     // Security & ephemeral RAM info card
@@ -189,16 +175,27 @@ pub(in crate::settings_ui) fn draw_shapes(
     let clear_hovered = view.hovered == Some(ModuleHitTarget::ClearClipboardHistory);
     let clear_pressed = view.pressed == Some(ModuleHitTarget::ClearClipboardHistory);
     let has_entries = core.runtime_synced && core.runtime_modules.clipboard_history_count > 0;
-    draw_bind_button_shape(
+    let btn_clr = sr(lay.btn_clip_clear);
+    draw_subtle_button_shape(
         canvas,
-        sr(lay.btn_clip_clear),
+        btn_clr,
         sf(4.0),
         border_w,
-        has_entries,
-        false,
-        clear_hovered,
-        clear_pressed,
+        clear_hovered && has_entries,
+        clear_pressed && has_entries,
     );
+    if has_entries && (clear_hovered || clear_pressed) {
+        canvas.draw_rounded_box_alpha(
+            btn_clr,
+            sf(4.0),
+            COL_DANGER_TINT,
+            if clear_pressed {
+                COL_DANGER_HOVER_ALPHA + 0.08
+            } else {
+                COL_DANGER_HOVER_ALPHA
+            },
+        );
+    }
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -213,24 +210,23 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let sr = |r: RECT| shift_rect_y(r, dy);
     let sy = |y: i32| s(y) + dy;
 
-    draw_text_line(
+    let mod_on = core.draft_cfg.enable_clipboard_history;
+
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(136),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(156),
-        },
+        lay,
+        fonts,
+        dy,
+        142,
+        160,
         "Лимиты и хранение",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     draw_text_line(
         mem_dc,
         fonts.body,
-        COL_TEXT_PRIMARY,
+        if mod_on { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
         RECT {
             left: s(CARD_INNER_LEFT),
             top: sr(lay.row_clip_max_items).top,
@@ -242,13 +238,16 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
     for (idx, &val) in CLIPBOARD_MAX_ITEMS_PRESETS.iter().enumerate() {
         let active = core.draft_cfg.clipboard_history_max_items == val;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectClipboardMaxItems(idx));
         draw_text_line(
             mem_dc,
-            fonts.small,
-            if active {
+            if active { fonts.keycap } else { fonts.small },
+            if !mod_on {
+                COL_TEXT_DIM
+            } else if active || hovered {
                 COL_TEXT_PRIMARY
             } else {
-                COL_TEXT_SECONDARY
+                COL_TEXT_MUTED
             },
             sr(lay.btn_clip_max_items[idx]),
             &val.to_string(),
@@ -259,7 +258,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     draw_text_line(
         mem_dc,
         fonts.body,
-        COL_TEXT_PRIMARY,
+        if mod_on { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
         RECT {
             left: s(CARD_INNER_LEFT),
             top: sr(lay.row_clip_ttl).top,
@@ -271,13 +270,16 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
     for (idx, &(mins, label)) in CLIPBOARD_TTL_PRESETS.iter().enumerate() {
         let active = core.draft_cfg.clipboard_history_ttl_minutes == mins;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectClipboardTtl(idx));
         draw_text_line(
             mem_dc,
-            fonts.small,
-            if active {
+            if active { fonts.keycap } else { fonts.small },
+            if !mod_on {
+                COL_TEXT_DIM
+            } else if active || hovered {
                 COL_TEXT_PRIMARY
             } else {
-                COL_TEXT_SECONDARY
+                COL_TEXT_MUTED
             },
             sr(lay.btn_clip_ttls[idx]),
             label,
@@ -285,18 +287,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         );
     }
 
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(264),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(284),
-        },
+        lay,
+        fonts,
+        dy,
+        266,
+        284,
         "Конфиденциальность и управление",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
 
     let count_line = if !core.draft_cfg.enable_clipboard_history {
@@ -351,13 +350,17 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
 
     let has_entries = core.runtime_synced && core.runtime_modules.clipboard_history_count > 0;
+    let clear_active = view.hovered == Some(ModuleHitTarget::ClearClipboardHistory)
+        || view.pressed == Some(ModuleHitTarget::ClearClipboardHistory);
     draw_text_line(
         mem_dc,
         fonts.small,
-        if has_entries {
+        if !has_entries {
+            COL_TEXT_DIM
+        } else if clear_active {
             COL_ERROR_TEXT
         } else {
-            COL_TEXT_MUTED
+            COL_TEXT_SECONDARY
         },
         sr(lay.btn_clip_clear),
         "Очистить",

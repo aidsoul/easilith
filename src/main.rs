@@ -784,9 +784,9 @@ fn main() -> windows::core::Result<()> {
 
     if post_update_launch {
         ui_common::toast::notify_background_toast(
-            &ui_common::toast::toast_info(
+            &ui_common::toast::toast_success(
                 "Easilith обновлён",
-                format!("Установлена версия v{}.", env!("CARGO_PKG_VERSION")),
+                format!("Версия v{}", env!("CARGO_PKG_VERSION")),
             )
             .with_action(ui_common::toast::ToastAction::OpenUpdates)
             .with_duration_ms(4_500),
@@ -1177,9 +1177,9 @@ fn main() -> windows::core::Result<()> {
                             );
                         } else {
                             ui_common::toast::notify_background_toast(
-                                &ui_common::toast::toast_info(
+                                &ui_common::toast::toast_success(
                                     "Конфигурация перезагружена",
-                                    "Параметры из config.toml применены.",
+                                    "config.toml",
                                 ),
                             );
                         }

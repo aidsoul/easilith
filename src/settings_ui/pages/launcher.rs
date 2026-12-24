@@ -1,31 +1,33 @@
 use super::super::layout::{
-    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, CONTENT_LEFT, CONTENT_RIGHT,
-    LAUNCHER_ALIAS_KIND_PRESETS, LAUNCHER_MAX_RESULTS_PRESETS,
+    shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, LAUNCHER_ALIAS_KIND_PRESETS,
+    LAUNCHER_MAX_RESULTS_PRESETS,
 };
 use super::super::module_window::{
     InlineModuleView, LauncherAliasField, LauncherListTab, ModuleHitTarget,
 };
 use super::super::state::{CaptureTarget, SharedSettingsCore, StatusKind, UiFonts};
 use super::super::virtual_list::{row_delete_btn_rect, row_edit_btn_rect, InnerListId};
+use super::{
+    draw_clean_list_row_shapes, draw_inline_input_text, draw_row_delete_button,
+    draw_section_header,
+};
 use crate::config::{
     sanitize_single_launcher_pattern, LauncherAlias, LauncherAliasKind, MAX_LAUNCHER_ALIASES,
     MAX_LAUNCHER_ALIAS_DESC_CHARS, MAX_LAUNCHER_ALIAS_NAME_CHARS, MAX_LAUNCHER_ALIAS_VALUE_CHARS,
     MAX_LAUNCHER_EXCLUDED_PATTERNS, MAX_LAUNCHER_FOLDERS,
 };
 use crate::hotkeys::CommandAction;
-use super::draw_inline_input_text;
 use crate::ui_common::{
-    draw_bind_button_shape, draw_close_x, draw_icon_pencil, draw_icon_search,
+    draw_bind_button_shape_ex, draw_close_x, draw_icon_pencil, draw_icon_search,
     draw_subtle_button_shape, draw_text_line, draw_toggle_row_shapes, pt_in_rect, Canvas,
     COL_ACCENT, COL_BTN_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_BTN_PRESS,
-    COL_CARD, COL_CARD_BORDER, COL_CARD_ROW_HOVER, COL_DANGER_BG, COL_DIVIDER, COL_ROW_HOVER,
-    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    COL_CARD, COL_CARD_BORDER, COL_DIVIDER, COL_ROW_HOVER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL,
+    COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
+    HDC,
 };
 
 const LAUNCHER_PREFIX_HINTS: [(&str, &str); 8] = [
@@ -736,13 +738,18 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     let hk_idx = CommandAction::ToggleLauncher.index();
     let hk_capturing = core.capturing == Some(CaptureTarget::Hotkey(hk_idx));
+    let hk_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::ToggleLauncher)
+        .is_some();
     let hk_target = ModuleHitTarget::BindHotkey(hk_idx);
-    draw_bind_button_shape(
+    draw_bind_button_shape_ex(
         canvas,
         sr(lay.btn_launcher_hotkey),
         sf(4.0),
         border_w,
         mod_on,
+        hk_assigned,
         hk_capturing,
         view.hovered == Some(hk_target),
         view.pressed == Some(hk_target),
@@ -851,20 +858,27 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     match view.launcher_tab {
         LauncherListTab::IncludedFolders => {
-            for abs_idx in view.list_launcher_folders.visible_range() {
+            let vis = view.list_launcher_folders.visible_range();
+            let first_vis = vis.start;
+            for abs_idx in vis {
                 let row = sr(view.list_launcher_folders.row_rect(abs_idx));
                 let rm_rect = row_delete_btn_rect(row, dpi);
                 let rm_hov =
                     view.hovered == Some(ModuleHitTarget::RemoveLauncherFolder(abs_idx));
                 let row_hov = rm_hov
                     || view.hovered == Some(ModuleHitTarget::HoverLauncherFolderRow(abs_idx));
+                let div_y = if abs_idx > first_vis {
+                    Some(row.top)
+                } else {
+                    None
+                };
                 draw_list_row_shape(
                     canvas,
                     row,
+                    div_y,
                     rm_rect,
                     sf(4.0),
                     sf(0.85),
-                    border_w,
                     row_hov,
                     rm_hov,
                 );
@@ -881,7 +895,9 @@ pub(in crate::settings_ui) fn draw_shapes(
             );
         }
         LauncherListTab::ExcludedFolders => {
-            for abs_idx in view.list_launcher_excluded_folders.visible_range() {
+            let vis = view.list_launcher_excluded_folders.visible_range();
+            let first_vis = vis.start;
+            for abs_idx in vis {
                 let row = sr(view.list_launcher_excluded_folders.row_rect(abs_idx));
                 let rm_rect = row_delete_btn_rect(row, dpi);
                 let rm_hov =
@@ -889,13 +905,18 @@ pub(in crate::settings_ui) fn draw_shapes(
                 let row_hov = rm_hov
                     || view.hovered
                         == Some(ModuleHitTarget::HoverLauncherExcludedFolderRow(abs_idx));
+                let div_y = if abs_idx > first_vis {
+                    Some(row.top)
+                } else {
+                    None
+                };
                 draw_list_row_shape(
                     canvas,
                     row,
+                    div_y,
                     rm_rect,
                     sf(4.0),
                     sf(0.85),
-                    border_w,
                     row_hov,
                     rm_hov,
                 );
@@ -935,20 +956,27 @@ pub(in crate::settings_ui) fn draw_shapes(
                 view.pressed == Some(ModuleHitTarget::AddLauncherPattern),
             );
 
-            for abs_idx in view.list_launcher_patterns.visible_range() {
+            let vis = view.list_launcher_patterns.visible_range();
+            let first_vis = vis.start;
+            for abs_idx in vis {
                 let row = sr(view.list_launcher_patterns.row_rect(abs_idx));
                 let rm_rect = row_delete_btn_rect(row, dpi);
                 let rm_hov =
                     view.hovered == Some(ModuleHitTarget::RemoveLauncherPattern(abs_idx));
                 let row_hov = rm_hov
                     || view.hovered == Some(ModuleHitTarget::HoverLauncherPatternRow(abs_idx));
+                let div_y = if abs_idx > first_vis {
+                    Some(row.top)
+                } else {
+                    None
+                };
                 draw_list_row_shape(
                     canvas,
                     row,
+                    div_y,
                     rm_rect,
                     sf(4.0),
                     sf(0.85),
-                    border_w,
                     row_hov,
                     rm_hov,
                 );
@@ -1134,7 +1162,9 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    for display_idx in view.list_launcher_aliases.visible_range() {
+    let vis_aliases = view.list_launcher_aliases.visible_range();
+    let first_alias_vis = vis_aliases.start;
+    for display_idx in vis_aliases {
         let Some(real_idx) = view.alias_real_index(display_idx) else {
             continue;
         };
@@ -1145,16 +1175,14 @@ pub(in crate::settings_ui) fn draw_shapes(
         let row_hov = edit_hov
             || rm_hov
             || view.hovered == Some(ModuleHitTarget::EditLauncherAlias(real_idx));
-        let (fill, brd) = if editing_row {
-            (COL_SEGMENT_ACTIVE, Some((COL_ACCENT, border_w)))
-        } else if row_hov {
-            (COL_ROW_HOVER, Some((COL_CARD_BORDER, border_w)))
+        let div_y = if display_idx > first_alias_vis {
+            Some(row.top)
         } else {
-            (COL_SEGMENT_WELL, Some((COL_CARD_BORDER, border_w)))
+            None
         };
-        canvas.draw_rounded_box(row, sf(4.0), fill, brd);
+        draw_clean_list_row_shapes(canvas, row, div_y, sf(4.0), row_hov, editing_row);
 
-        // Compact kind badge well
+        // Compact borderless kind badge
         canvas.draw_rounded_box(
             RECT {
                 left: row.left + s(6),
@@ -1163,8 +1191,8 @@ pub(in crate::settings_ui) fn draw_shapes(
                 bottom: row.bottom - s(4),
             },
             sf(3.0),
-            COL_CARD,
-            Some((COL_DIVIDER, border_w)),
+            COL_SEGMENT_WELL,
+            None,
         );
 
         if row_hov || editing_row {
@@ -1184,20 +1212,7 @@ pub(in crate::settings_ui) fn draw_shapes(
                     COL_TEXT_SECONDARY
                 },
             );
-            if rm_hov {
-                canvas.draw_rounded_box(rm_rect, sf(4.0), COL_DANGER_BG, None);
-            }
-            draw_close_x(
-                canvas,
-                (rm_rect.left + rm_rect.right) as f32 * 0.5,
-                (rm_rect.top + rm_rect.bottom) as f32 * 0.5,
-                sf(0.85),
-                if rm_hov {
-                    COL_TEXT_PRIMARY
-                } else {
-                    COL_TEXT_MUTED
-                },
-            );
+            draw_row_delete_button(canvas, rm_rect, sf(4.0), sf(0.85), rm_hov);
         }
     }
     view.list_launcher_aliases.draw_scrollbar(
@@ -1232,7 +1247,7 @@ pub(in crate::settings_ui) fn draw_shapes(
             },
             sf(4.0),
             COL_SEGMENT_WELL,
-            Some((COL_CARD_BORDER, border_w)),
+            None,
         );
     }
 }
@@ -1241,37 +1256,15 @@ pub(in crate::settings_ui) fn draw_shapes(
 fn draw_list_row_shape(
     canvas: &mut Canvas,
     row: RECT,
+    divider_y: Option<i32>,
     rm_rect: RECT,
     radius: f32,
     x_scale: f32,
-    border_w: f32,
     row_hov: bool,
     rm_hov: bool,
 ) {
-    canvas.draw_rounded_box(
-        row,
-        radius,
-        if row_hov {
-            COL_CARD_ROW_HOVER
-        } else {
-            COL_SEGMENT_WELL
-        },
-        Some((COL_CARD_BORDER, border_w)),
-    );
-    if rm_hov {
-        canvas.draw_rounded_box(rm_rect, radius, COL_DANGER_BG, None);
-    }
-    draw_close_x(
-        canvas,
-        (rm_rect.left + rm_rect.right) as f32 * 0.5,
-        (rm_rect.top + rm_rect.bottom) as f32 * 0.5,
-        x_scale,
-        if rm_hov {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_MUTED
-        },
-    );
+    draw_clean_list_row_shapes(canvas, row, divider_y, radius, row_hov, false);
+    draw_row_delete_button(canvas, rm_rect, radius, x_scale, rm_hov);
 }
 
 pub(in crate::settings_ui) unsafe fn draw_text(
@@ -1287,19 +1280,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     let sy = |px: i32| lay.scale(px) + dy;
     let mod_on = core.draft_cfg.enable_launcher_module;
 
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(142),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(158),
-        },
-        "Параметры поиска",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    draw_section_header(mem_dc, lay, fonts, dy, 142, 158, "Параметры поиска", None);
 
     // Row 1: Hotkey
     let row_hk = sr(lay.row_launcher_hotkey);
@@ -1323,22 +1304,35 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
     let hk_idx = CommandAction::ToggleLauncher.index();
     let hk_capturing = core.capturing == Some(CaptureTarget::Hotkey(hk_idx));
-    let hk_label = if hk_capturing {
-        "Нажмите клавиши…".to_string()
+    let hk_assigned = core
+        .draft_cfg
+        .hotkey_for_action(CommandAction::ToggleLauncher)
+        .is_some();
+    let (hk_font, hk_col, hk_label) = if hk_capturing {
+        (fonts.small, COL_ACCENT, "Нажмите клавиши…".to_string())
+    } else if !hk_assigned {
+        (
+            fonts.small,
+            COL_TEXT_MUTED,
+            core.draft_cfg
+                .hotkey_label_for_action(CommandAction::ToggleLauncher),
+        )
     } else {
-        core.draft_cfg
-            .hotkey_label_for_action(CommandAction::ToggleLauncher)
+        (
+            fonts.keycap,
+            if mod_on {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_DIM
+            },
+            core.draft_cfg
+                .hotkey_label_for_action(CommandAction::ToggleLauncher),
+        )
     };
     draw_text_line(
         mem_dc,
-        fonts.keycap,
-        if hk_capturing {
-            COL_ACCENT
-        } else if mod_on {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_DIM
-        },
+        hk_font,
+        hk_col,
         btn_hk,
         &hk_label,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1425,20 +1419,6 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 2 header: Indexing & Exclusions
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(328),
-            right: s(560),
-            bottom: sy(344),
-        },
-        "Индексация и исключения",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
-
     let (active_total, active_limit) = match view.launcher_tab {
         LauncherListTab::IncludedFolders => {
             (core.draft_cfg.launcher_folders.len(), MAX_LAUNCHER_FOLDERS)
@@ -1453,18 +1433,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         ),
     };
     let count_meta = format!("{} / {}", active_total, active_limit);
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(560),
-            top: sy(328),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(344),
-        },
-        &count_meta,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        lay,
+        fonts,
+        dy,
+        328,
+        344,
+        "Индексация и исключения",
+        Some(&count_meta),
     );
 
     // Segmented tab labels
@@ -1753,20 +1730,6 @@ pub(in crate::settings_ui) unsafe fn draw_text(
 
     // Section 3: Custom Aliases & Snippets inline editor
     let total_aliases = core.draft_cfg.launcher_aliases.len();
-
-    draw_text_line(
-        mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(612),
-            right: s(560),
-            bottom: sy(628),
-        },
-        "Алиасы и сниппеты",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let alias_meta = if view.alias_filter_visible(total_aliases) && view.alias_filter_active() {
         format!(
             "{} из {}",
@@ -1775,18 +1738,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     } else {
         format!("{} / {}", total_aliases, MAX_LAUNCHER_ALIASES)
     };
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.small,
-        COL_TEXT_MUTED,
-        RECT {
-            left: s(560),
-            top: sy(612),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(628),
-        },
-        &alias_meta,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        lay,
+        fonts,
+        dy,
+        612,
+        628,
+        "Алиасы и сниппеты",
+        Some(&alias_meta),
     );
 
     let pad_x = s(9);
@@ -2028,18 +1988,15 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 4: Read-only Search Prefixes reference card
-    draw_text_line(
+    draw_section_header(
         mem_dc,
-        fonts.section,
-        COL_TEXT_SECONDARY,
-        RECT {
-            left: s(CONTENT_LEFT),
-            top: sy(1020),
-            right: s(CONTENT_RIGHT),
-            bottom: sy(1036),
-        },
+        lay,
+        fonts,
+        dy,
+        1020,
+        1036,
         "Префиксы поиска",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        None,
     );
     for (idx, &(prefix, desc)) in LAUNCHER_PREFIX_HINTS.iter().enumerate() {
         let row = (idx / 2) as i32;

@@ -156,6 +156,7 @@ pub(super) unsafe fn paint_history_window(hwnd: HWND, screen_dc: HDC, state: &mu
         &state.header_icon_rgba,
     );
     canvas.draw_hline(s(20), s(540), s(52), COL_DIVIDER);
+    canvas.draw_hline(s(20), s(540), s(547), COL_DIVIDER);
 
     // Optional bulk-delete button in header right when items are selected
     if !state.selected_paths.is_empty() {
@@ -222,13 +223,19 @@ pub(super) unsafe fn paint_history_window(hwnd: HWND, screen_dc: HDC, state: &mu
         );
     }
 
-    draw_subtle_button_shape(
+    let ref_hov = state.hovered == Some(HistoryHitTarget::Refresh);
+    let ref_prs = state.pressed == Some(HistoryHitTarget::Refresh);
+    draw_subtle_button_shape(&mut canvas, lay.btn_refresh, sf(4.0), border_w, ref_hov, ref_prs);
+    draw_icon_refresh(
         &mut canvas,
-        lay.btn_refresh,
-        sf(4.0),
-        border_w,
-        state.hovered == Some(HistoryHitTarget::Refresh),
-        state.pressed == Some(HistoryHitTarget::Refresh),
+        (lay.btn_refresh.left + lay.btn_refresh.right) as f32 * 0.5,
+        (lay.btn_refresh.top + lay.btn_refresh.bottom) as f32 * 0.5,
+        sf(1.0),
+        if ref_hov || ref_prs {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_SECONDARY
+        },
     );
     draw_subtle_button_shape(
         &mut canvas,
@@ -393,7 +400,7 @@ pub(super) unsafe fn paint_history_window(hwnd: HWND, screen_dc: HDC, state: &mu
             state.fonts.small,
             COL_TEXT_DIM,
             lay.status_rect,
-            "Drag-out в др. окна · Ctrl/Shift+клик — выбор · Del — в корзину · Ctrl+F — поиск",
+            "Перетаскивание в другие окна · Ctrl/Shift — выбор · Del — в корзину · Ctrl+F — поиск",
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
     }
@@ -434,7 +441,7 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
             RECT {
                 left: vp.left,
                 top: vp.top,
-                right: vp.right,
+                right: vp.right - s(14),
                 bottom: vp.top + s(84),
             },
             sf(8.0),
@@ -480,7 +487,7 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
             card,
             sf(7.0),
             if is_selected {
-                color(34, 44, 62)
+                COL_CAPTURE_BG
             } else {
                 COL_CARD
             },
@@ -496,20 +503,7 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
             )),
         );
 
-        let thumb_hovered = state.hovered == Some(HistoryHitTarget::CardOpen(c.entry_idx));
-        canvas.draw_rounded_box(
-            thumb_well,
-            sf(5.0),
-            COL_SEGMENT_WELL,
-            Some((
-                if thumb_hovered || is_selected {
-                    COL_ACCENT
-                } else {
-                    COL_CARD_BORDER
-                },
-                border_w,
-            )),
-        );
+        canvas.draw_rounded_box(thumb_well, sf(5.0), COL_SEGMENT_WELL, None);
 
         if let Some(entry) = hist.all_entries.get(c.entry_idx) {
             if let Some(thumb) = hist.cache.get(&entry.path) {
@@ -536,7 +530,11 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
         if state.cfg.enable_image_editor_module && btn_edit.right > btn_edit.left {
             let edit_hov = state.hovered == Some(HistoryHitTarget::CardEdit(c.entry_idx));
             let edit_prs = state.pressed == Some(HistoryHitTarget::CardEdit(c.entry_idx));
-            draw_subtle_button_shape(canvas, btn_edit, sf(4.0), border_w, edit_hov, edit_prs);
+            if edit_prs {
+                canvas.draw_rounded_box_alpha(btn_edit, sf(4.0), COL_OVERLAY_LIGHT, 0.015);
+            } else if edit_hov {
+                canvas.draw_rounded_box_alpha(btn_edit, sf(4.0), COL_OVERLAY_LIGHT, 0.03);
+            }
             draw_icon_pencil(
                 canvas,
                 (btn_edit.left + btn_edit.right) as f32 * 0.5,
@@ -552,7 +550,11 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
 
         let copy_hov = state.hovered == Some(HistoryHitTarget::CardCopy(c.entry_idx));
         let copy_prs = state.pressed == Some(HistoryHitTarget::CardCopy(c.entry_idx));
-        draw_subtle_button_shape(canvas, btn_copy, sf(4.0), border_w, copy_hov, copy_prs);
+        if copy_prs {
+            canvas.draw_rounded_box_alpha(btn_copy, sf(4.0), COL_OVERLAY_LIGHT, 0.015);
+        } else if copy_hov {
+            canvas.draw_rounded_box_alpha(btn_copy, sf(4.0), COL_OVERLAY_LIGHT, 0.03);
+        }
         draw_icon_copy(
             canvas,
             (btn_copy.left + btn_copy.right) as f32 * 0.5,
@@ -567,7 +569,11 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
 
         let fold_hov = state.hovered == Some(HistoryHitTarget::CardReveal(c.entry_idx));
         let fold_prs = state.pressed == Some(HistoryHitTarget::CardReveal(c.entry_idx));
-        draw_subtle_button_shape(canvas, btn_folder, sf(4.0), border_w, fold_hov, fold_prs);
+        if fold_prs {
+            canvas.draw_rounded_box_alpha(btn_folder, sf(4.0), COL_OVERLAY_LIGHT, 0.015);
+        } else if fold_hov {
+            canvas.draw_rounded_box_alpha(btn_folder, sf(4.0), COL_OVERLAY_LIGHT, 0.03);
+        }
         draw_icon_folder(
             canvas,
             (btn_folder.left + btn_folder.right) as f32 * 0.5,
@@ -582,14 +588,11 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
 
         let del_hov = state.hovered == Some(HistoryHitTarget::CardDelete(c.entry_idx));
         let del_prs = state.pressed == Some(HistoryHitTarget::CardDelete(c.entry_idx));
-        let (del_fill, del_border) = if del_prs {
-            (color(88, 34, 34), COL_ERROR_TEXT)
+        if del_prs {
+            canvas.draw_rounded_box_alpha(btn_delete, sf(4.0), COL_DANGER_TINT, 0.16);
         } else if del_hov {
-            (color(74, 34, 34), COL_ERROR_TEXT)
-        } else {
-            (COL_BTN_BG, COL_BTN_BORDER)
-        };
-        canvas.draw_rounded_box(btn_delete, sf(4.0), del_fill, Some((del_border, border_w)));
+            canvas.draw_rounded_box_alpha(btn_delete, sf(4.0), COL_DANGER_TINT, 0.09);
+        }
         draw_close_x(
             canvas,
             (btn_delete.left + btn_delete.right) as f32 * 0.5,
@@ -614,14 +617,14 @@ pub(super) fn draw_history_grid_shapes(canvas: &mut Canvas, state: &HistoryWindo
                 right: sb.thumb_draw.right,
                 bottom: vp.bottom,
             };
-            canvas.draw_rounded_box(track_vis, sf(3.0), color(36, 40, 48), None);
+            canvas.draw_rounded_box(track_vis, sf(3.0), COL_SEGMENT_WELL, None);
         }
         let thumb_col = if state.dragging_scrollbar {
-            color(164, 172, 184)
+            COL_TEXT_SECONDARY
         } else if state.hovered == Some(HistoryHitTarget::Scrollbar) {
-            color(132, 140, 152)
+            COL_TEXT_MUTED
         } else {
-            color(96, 96, 96)
+            COL_TEXT_DIM
         };
         canvas.draw_rounded_box(sb.thumb_draw, sf(3.0), thumb_col, None);
     }
@@ -668,18 +671,6 @@ pub(super) unsafe fn draw_history_body_text(mem_dc: HDC, state: &HistoryWindowSt
         );
     }
 
-    draw_text_line(
-        mem_dc,
-        state.fonts.small,
-        if state.hovered == Some(HistoryHitTarget::Refresh) {
-            COL_TEXT_PRIMARY
-        } else {
-            COL_TEXT_SECONDARY
-        },
-        lay.btn_refresh,
-        "Обновить",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     draw_text_line(
         mem_dc,
         state.fonts.small,
@@ -764,7 +755,7 @@ pub(super) unsafe fn draw_history_body_text(mem_dc: HDC, state: &HistoryWindowSt
         let r = RECT {
             left: vp.left + s(2),
             top: hdr.y + dy,
-            right: vp.right - s(12),
+            right: vp.right - s(14),
             bottom: hdr.y + hdr.h + dy,
         };
         if r.bottom <= vp.top || r.top >= vp.bottom {
@@ -792,18 +783,51 @@ pub(super) unsafe fn draw_history_body_text(mem_dc: HDC, state: &HistoryWindowSt
         let title = shift_rect_y(c.title, dy);
         let thumb_well = shift_rect_y(c.thumb_well, dy);
 
-        let caption = if entry.process_label.is_empty() {
-            entry.file_name.clone()
+        let proc_display = if entry.process_label.is_empty() {
+            entry.file_name.as_str()
+        } else if entry.process_label.eq_ignore_ascii_case("unknown") {
+            "Рабочий стол"
         } else {
-            format!("{} · {}", entry.time_label, entry.process_label)
+            entry.process_label.as_str()
+        };
+        let time_short = if entry.time_label.len() >= 5
+            && entry.time_label.is_char_boundary(5)
+            && entry.time_label.as_bytes()[2] == b':'
+        {
+            &entry.time_label[..5]
+        } else {
+            entry.time_label.as_str()
+        };
+
+        let inset = s(2);
+        let time_w = measure_text_width(mem_dc, state.fonts.small, time_short);
+        let time_rect = RECT {
+            left: (title.right - inset - time_w - s(2)).max(title.left + inset),
+            top: title.top,
+            right: title.right - inset,
+            bottom: title.bottom,
+        };
+        let proc_rect = RECT {
+            left: title.left + inset,
+            top: title.top,
+            right: (time_rect.left - s(8)).max(title.left + inset),
+            bottom: title.bottom,
         };
         draw_text_line(
             mem_dc,
             state.fonts.small,
             COL_TEXT_PRIMARY,
-            title,
-            &caption,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            proc_rect,
+            proc_display,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        draw_text_line(
+            mem_dc,
+            state.fonts.small,
+            COL_TEXT_MUTED,
+            time_rect,
+            time_short,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
         if !hist.cache.contains_key(&entry.path) {

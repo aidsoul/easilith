@@ -1222,14 +1222,6 @@ impl AppConfig {
             })
     }
 
-    /// Returns `true` when screenshot hotkeys are enabled and at least one is bound.
-    pub fn has_active_screenshot_hotkeys(&self) -> bool {
-        self.enable_screenshots_module
-            && CommandAction::ALL
-                .iter()
-                .any(|&action| action.is_screenshot_action() && self.hotkey_for_action(action).is_some())
-    }
-
     /// Returns `true` when Process Killer hotkeys are enabled and at least one is bound.
     pub fn has_active_process_killer_hotkeys(&self) -> bool {
         self.enable_process_killer_module
