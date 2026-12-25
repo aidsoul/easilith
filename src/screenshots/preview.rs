@@ -850,10 +850,9 @@ fn run_preview_window(
     match boxed.close_action {
         PreviewCloseAction::OpenEditor => {
             let path = boxed.file_path.clone();
-            let cfg = boxed.cfg.clone();
             drop(boxed);
             crate::ipc::trim_process_working_set();
-            super::editor::run_editor_blocking_guarded(Some(path), cfg, true);
+            super::spawn_editor_for_file_forced(path);
         }
         PreviewCloseAction::OpenHistory => {
             drop(boxed);

@@ -158,11 +158,11 @@ free_cursor_interval_ms = 24
     }
 
     #[test]
-    fn build_rs_manifest_version_matches_cargo_pkg_version() {
-        let build_rs = include_str!("../../build.rs");
+    fn common_build_rs_manifest_version_matches_cargo_pkg_version() {
+        let build_rs = include_str!("../../bins/common_build.rs");
         let expected = format!(r#"version="{}.0""#, env!("CARGO_PKG_VERSION"));
         assert!(
             build_rs.contains(&expected),
-            "build.rs APP_MANIFEST must contain {expected} matching Cargo.toml version"
+            "bins/common_build.rs manifest must contain {expected} matching Cargo.toml version"
         );
     }

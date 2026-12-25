@@ -15,24 +15,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify tag matches Cargo.toml and build.rs versions
+      - name: Verify tag matches workspace and manifest versions
         shell: pwsh
         run: |
           $tagVer = "${{ github.ref_name }}".TrimStart('v')
           $cargo = Get-Content -Raw Cargo.toml
           if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
-            throw "Could not parse version from Cargo.toml"
+            throw "Could not parse version from root Cargo.toml"
           }
-          $cargoVer = $Matches[1]
-          if ($tagVer -ne $cargoVer) {
-            throw "Git tag v$tagVer does not match Cargo.toml version $cargoVer"
+          $ver = $Matches[1]
+          if ($tagVer -ne $ver) {
+            throw "Git tag v$tagVer does not match root Cargo.toml version $ver"
           }
-          $buildRs = Get-Content -Raw build.rs
-          $expected = "version=""$cargoVer.0"""
-          if (-not $buildRs.Contains($expected)) {
-            throw "build.rs APP_MANIFEST does not contain $expected"
+          foreach ($crate in @("bins/app/Cargo.toml", "bins/editor/Cargo.toml", "bins/viewer/Cargo.toml")) {
+            $c = Get-Content -Raw $crate
+            if ($c -notmatch "(?m)^version\s*=\s*""$([regex]::Escape($ver))""") {
+              throw "$crate version does not match root Cargo.toml ($ver)"
+            }
           }
-          Write-Host "Release version verified: v$cargoVer"
+          $commonBuild = Get-Content -Raw bins/common_build.rs
+          $expectedManifest = "version=""$ver.0"""
+          if (-not $commonBuild.Contains($expectedManifest)) {
+            throw "bins/common_build.rs manifest does not contain $expectedManifest"
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release version verified: v$ver"
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -43,23 +50,32 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
-      - name: Build release binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Build release workspace
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
 
-      - name: Generate SHA-256 checksum manifest
+      - name: Package portable ZIP and generate SHA-256
         shell: pwsh
         run: |
-          $exe = "target/x86_64-pc-windows-msvc/release/easilith.exe"
-          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *easilith.exe" | Set-Content -Path "target/x86_64-pc-windows-msvc/release/easilith.exe.sha256" -NoNewline -Encoding ascii
-          Get-Content "target/x86_64-pc-windows-msvc/release/easilith.exe.sha256"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $relDir = "target/x86_64-pc-windows-msvc/release"
+          $zipName = "Easilith-Portable-$($env:VERSION).zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Force -Path `
+            "$relDir/easilith.exe", `
+            "$relDir/easilith-editor.exe", `
+            "$relDir/easilith-viewer.exe", `
+            "$relDir/easilith_core.dll" `
+            -DestinationPath $zipPath
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash *$zipName" | Set-Content -Path "$zipPath.sha256" -NoNewline -Encoding ascii
+          Get-Content "$zipPath.sha256"
 
-      - name: Publish GitHub Release with binary and SHA-256 checksum
+      - name: Publish GitHub Release with Portable ZIP and SHA-256 checksum
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            target/x86_64-pc-windows-msvc/release/easilith.exe
-            target/x86_64-pc-windows-msvc/release/easilith.exe.sha256
+            dist/Easilith-Portable-${{ env.VERSION }}.zip
+            dist/Easilith-Portable-${{ env.VERSION }}.zip.sha256

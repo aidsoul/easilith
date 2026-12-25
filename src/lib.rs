@@ -1,5 +1,3 @@
-#![windows_subsystem = "windows"]
-
 mod alt_tab;
 mod app_profiles;
 mod chord_hud;
@@ -56,9 +54,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG,
-    WM_HOTKEY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, MSG, SM_CXICON, SM_CXSMICON, WM_HOTKEY, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// Bounded capacity prevents unbounded heap growth if high-polling-rate mouse events spike.
@@ -169,6 +168,13 @@ fn parse_launch_mode() -> LaunchMode {
 
     let take_optional_path =
         |args: &mut std::iter::Peekable<std::iter::Skip<std::env::ArgsOs>>| -> Option<std::path::PathBuf> {
+            if args.peek().and_then(|v| v.to_str()) == Some("--") {
+                args.next();
+                return args
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from);
+            }
             let next_is_flag = args
                 .peek()
                 .and_then(|v| v.to_str())
@@ -396,13 +402,24 @@ impl DaemonControlWindow {
             let class_name = w!("EasilithDaemonMsgWindow");
 
             if !DAEMON_MSG_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-                let wc = WNDCLASSW {
+                let big_icon = ui_common::load_shared_app_hicon(
+                    hinstance,
+                    GetSystemMetrics(SM_CXICON).max(32),
+                );
+                let small_icon = ui_common::load_shared_app_hicon(
+                    hinstance,
+                    GetSystemMetrics(SM_CXSMICON).max(16),
+                );
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     lpfnWndProc: Some(daemon_msg_wnd_proc),
                     hInstance: hinstance,
+                    hIcon: big_icon,
+                    hIconSm: small_icon,
                     lpszClassName: class_name,
                     ..Default::default()
                 };
-                let _ = RegisterClassW(&wc);
+                let _ = RegisterClassExW(&wc);
             }
 
             let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
@@ -568,18 +585,121 @@ unsafe extern "system" fn daemon_msg_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-fn main() -> windows::core::Result<()> {
+#[no_mangle]
+pub extern "C" fn easilith_run_app() -> i32 {
+    match run_main_app() {
+        Ok(()) => 0,
+        Err(err) => {
+            diag_log::log_error("core", format!("easilith_run_app failed: {err}"));
+            1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn easilith_run_editor() -> i32 {
+    match run_editor_bin() {
+        Ok(()) => 0,
+        Err(err) => {
+            diag_log::log_error("editor", format!("easilith_run_editor failed: {err}"));
+            1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn easilith_run_viewer() -> i32 {
+    match run_viewer_bin() {
+        Ok(()) => 0,
+        Err(err) => {
+            diag_log::log_error("viewer", format!("easilith_run_viewer failed: {err}"));
+            1
+        }
+    }
+}
+
+fn parse_tool_path_cli(primary_flag: &str, alt_flag: &str) -> (Option<std::path::PathBuf>, bool, bool) {
+    let mut path: Option<std::path::PathBuf> = None;
+    let mut used_alt_flag = false;
+    let mut after_double_dash = false;
+    for arg in std::env::args_os().skip(1) {
+        if !after_double_dash {
+            if let Some(s) = arg.to_str() {
+                if s == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if s.eq_ignore_ascii_case("--log") {
+                    diag_log::enable_file_logging();
+                    continue;
+                }
+                if s.eq_ignore_ascii_case(primary_flag) {
+                    continue;
+                }
+                if s.eq_ignore_ascii_case(alt_flag) {
+                    used_alt_flag = true;
+                    continue;
+                }
+                if is_known_cli_flag(s) {
+                    continue;
+                }
+            }
+        }
+        if path.is_none() && !arg.is_empty() {
+            path = Some(std::path::PathBuf::from(arg));
+        }
+    }
+    (path, used_alt_flag, after_double_dash)
+}
+
+fn run_editor_bin() -> windows::core::Result<()> {
+    // SAFETY: Must be called before any HWND creation or monitor queries.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    ui_common::set_current_process_app_user_model_id("Easilith.Editor");
+    ui_common::enable_dark_menus_for_process();
+    let (path, used_shot_flag, _) = parse_tool_path_cli("--editor", "--shot-editor");
+    if used_shot_flag && path.is_none() {
+        diag_log::log_warn("cli", "Missing required path argument for --shot-editor");
+        return Ok(());
+    }
+    screenshots::run_shot_process(screenshots::ShotCommand::OpenEditor {
+        path,
+        force_open: !used_shot_flag,
+    })
+}
+
+fn run_viewer_bin() -> windows::core::Result<()> {
+    // SAFETY: Must be called before any HWND creation or monitor queries.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    ui_common::set_current_process_app_user_model_id("Easilith.Viewer");
+    ui_common::enable_dark_menus_for_process();
+    let (path, used_shot_flag, _) = parse_tool_path_cli("--viewer", "--shot-viewer");
+    if used_shot_flag && path.is_none() {
+        diag_log::log_warn("cli", "Missing required path argument for --shot-viewer");
+        return Ok(());
+    }
+    match path {
+        Some(p) => image_viewer::run_viewer_process(p),
+        None => image_viewer::run_viewer_picker_process(),
+    }
+}
+
+fn run_main_app() -> windows::core::Result<()> {
     // SAFETY: Must be called before any HWND creation or monitor queries in all launch modes
     // so Windows does not virtualize DPI coordinates across heterogeneous monitors.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    // Single binary, multi-mode architecture:
-    // - `Easilith.exe --settings`: Ephemeral Settings UI process that exits completely when closed.
-    // - `Easilith.exe --shot-*`: Ephemeral screenshot capture/overlay/editor/viewer process so
-    //   D3D11/DXGI/WinRT/GPU driver DLLs and GDI+ never stay loaded in the background daemon.
-    // - `Easilith.exe`: Ultra-lightweight pure Win32 background daemon (target 3–6 MB RAM, 0% CPU).
+    // Multi-process architecture:
+    // - `easilith.exe`: Ultra-lightweight pure Win32 background daemon + ephemeral UI modes
+    //   (`--settings`, `--history`, `--shot-*`, `--color-picker`, `--kill-pick`, `--toast`).
+    // - `easilith-editor.exe`: Dedicated live Image Editor process (its own PE icon & identity).
+    // - `easilith-viewer.exe`: Dedicated live Image Viewer process (its own PE icon & identity).
     let (autostart_launch, post_update_launch, post_update_open_settings) = match parse_launch_mode() {
         LaunchMode::Settings { open_system } => {
             ui_common::set_current_process_app_user_model_id("Easilith.App");
@@ -587,25 +707,47 @@ fn main() -> windows::core::Result<()> {
             return settings_ui::run_settings_process_with_options(open_system);
         }
         LaunchMode::History => {
+            ui_common::set_current_process_app_user_model_id("Easilith.App");
             ui_common::enable_dark_menus_for_process();
             return settings_ui::run_history_process();
         }
         LaunchMode::ImageViewer(Some(path)) => {
+            if image_viewer::try_spawn_viewer_sibling(Some(&path)) {
+                return Ok(());
+            }
+            ui_common::set_current_process_app_user_model_id("Easilith.Viewer");
             ui_common::enable_dark_menus_for_process();
             return image_viewer::run_viewer_process(path);
         }
         LaunchMode::ImageViewer(None) => {
+            if image_viewer::try_spawn_viewer_sibling(None) {
+                return Ok(());
+            }
+            ui_common::set_current_process_app_user_model_id("Easilith.Viewer");
             ui_common::enable_dark_menus_for_process();
             return image_viewer::run_viewer_picker_process();
         }
         LaunchMode::Shot(cmd) => {
+            if let screenshots::ShotCommand::OpenEditor { ref path, force_open } = cmd {
+                if screenshots::try_spawn_editor_sibling(path.as_deref(), force_open) {
+                    return Ok(());
+                }
+            }
+            let app_id = if matches!(cmd, screenshots::ShotCommand::OpenEditor { .. }) {
+                "Easilith.Editor"
+            } else {
+                "Easilith.App"
+            };
+            ui_common::set_current_process_app_user_model_id(app_id);
             ui_common::enable_dark_menus_for_process();
             return screenshots::run_shot_process(cmd);
         }
         LaunchMode::KillPicker => {
+            ui_common::set_current_process_app_user_model_id("Easilith.App");
             return process_killer::run_click_picker_process();
         }
         LaunchMode::Toast(spec) => {
+            ui_common::set_current_process_app_user_model_id("Easilith.App");
             ui_common::toast::run_toast_blocking(spec);
             return Ok(());
         }
@@ -925,7 +1067,7 @@ fn main() -> windows::core::Result<()> {
                                 .and_then(|rt| rt.updater.take_ready_to_apply())
                         });
                         if let Some((staged_path, expected_sha256, relaunch_settings)) = ready {
-                            let apply_res = std::env::current_exe()
+                            let apply_res = ui_common::resolve_app_exe()
                                 .map_err(|e| format!("Не удалось определить путь программы: {}", e))
                                 .and_then(|target_exe| {
                                     updater::spawn_apply_update(

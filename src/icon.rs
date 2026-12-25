@@ -1,5 +1,6 @@
 /// Identifies which embedded/procedural application icon to render.
-/// Resource IDs match `build.rs` (`1` = Main, `2` = Editor, `3` = Viewer).
+/// Resource IDs match `bins/app/build.rs` (`1` = Main, `2` = Editor, `3` = Viewer);
+/// dedicated launchers `easilith-editor.exe` and `easilith-viewer.exe` embed their own icon at ID `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppIconKind {
     Main,

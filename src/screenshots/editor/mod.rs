@@ -368,7 +368,7 @@ fn run_editor_window(path: Option<PathBuf>, cfg: AppConfig) {
 
 unsafe fn apply_editor_app_user_model(hwnd: HWND) {
     const APP_ID: &str = "Easilith.Editor";
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::ui_common::resolve_editor_exe() {
         let raw = exe.to_string_lossy();
         let exe_str = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
             if !stripped.starts_with("UNC\\") {
@@ -380,9 +380,9 @@ unsafe fn apply_editor_app_user_model(hwnd: HWND) {
             raw.as_ref()
         };
         if !exe_str.is_empty() {
-            let relaunch_cmd = format!("\"{}\" --editor", exe_str);
+            let relaunch_cmd = format!("\"{}\"", exe_str);
             // MSDN System.AppUserModel.RelaunchIconResource format: unquoted `<path>,-<resource_id>`.
-            let icon_res = format!("{},-{}", exe_str, AppIconKind::Editor.resource_id());
+            let icon_res = format!("{},-1", exe_str);
             set_window_app_user_model_relaunch(
                 hwnd,
                 APP_ID,

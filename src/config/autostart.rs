@@ -8,7 +8,7 @@ pub(super) fn autostart_sync_mutex() -> &'static Mutex<()> {
 /// Fast synchronous pre-check for autostart location validity (used before offloading
 /// elevated `schtasks.exe` execution off UI threads).
 pub fn validate_autostart_location() -> std::io::Result<()> {
-    let exe_path = std::env::current_exe()?;
+    let exe_path = crate::ui_common::resolve_app_exe()?;
     verify_autostart_binary_location(&exe_path)
 }
 
@@ -111,7 +111,7 @@ pub fn sync_autostart(enabled: bool) -> std::io::Result<()> {
         ));
     }
 
-    let exe_path = std::env::current_exe()?;
+    let exe_path = crate::ui_common::resolve_app_exe()?;
     verify_autostart_binary_location(&exe_path)?;
     let exe_str = normalize_autostart_exe_str(&exe_path);
 

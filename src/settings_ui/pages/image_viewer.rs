@@ -94,13 +94,13 @@ pub(in crate::settings_ui) fn tooltip_at(
     }
     if pt_in_rect(lay.btn_viewer_shortcut_start, x, y) {
         return out(
-            "Создаёт, обновляет или удаляет ярлык «Просмотр изображений Easilith» (--viewer) в меню «Пуск».",
+            "Создаёт, обновляет или удаляет ярлык «Просмотр изображений Easilith» в меню «Пуск».",
             lay.btn_viewer_shortcut_start,
         );
     }
     if pt_in_rect(lay.btn_viewer_shortcut_desktop, x, y) {
         return out(
-            "Создаёт, обновляет или удаляет ярлык «Просмотр изображений Easilith» (--viewer) на Рабочем столе.",
+            "Создаёт, обновляет или удаляет ярлык «Просмотр изображений Easilith» на Рабочем столе.",
             lay.btn_viewer_shortcut_desktop,
         );
     }

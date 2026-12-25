@@ -25,7 +25,8 @@ pub use popup_menu::{show_dark_popup_menu, PopupMenuItem};
 pub use theme::{
     apply_dark_dwm_frame_colors, clear_window_app_user_model_id, color, create_ui_font,
     create_ui_font_underlined, enable_dark_menus_for_process, load_app_hicon, load_module_hicon,
-    load_shared_app_hicon, load_shared_module_hicon, pt_in_rect, rgb,
+    load_shared_app_hicon, load_shared_module_hicon, pt_in_rect,
+    resolve_app_exe, resolve_editor_exe, resolve_viewer_exe, rgb,
     set_current_process_app_user_model_id, set_shell_link_app_user_model_id,
     set_window_app_user_model_id, set_window_app_user_model_relaunch, to_wide,
     ui_display_font_face, ui_font_face, unpack_lparam_coords, OwnedFont, COL_ACCENT,

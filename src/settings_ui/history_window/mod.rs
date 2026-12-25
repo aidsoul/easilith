@@ -20,13 +20,14 @@ use crate::screenshots::history::{
     WM_APP_HISTORY_THUMB_READY,
 };
 use crate::ui_common::{
-    apply_dark_dwm_frame_colors, color, draw_close_x, draw_icon_copy, draw_icon_folder,
-    draw_icon_pencil, draw_icon_refresh, draw_icon_search, draw_subtle_button_shape,
-    draw_text_line, draw_tooltip_overlay, load_app_hicon, load_shared_app_hicon,
-    measure_text_width, pt_in_rect, to_wide, unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG,
-    COL_BTN_BORDER_HOVER, COL_BTN_PRESS, COL_CAPTURE_BG, COL_CARD, COL_CARD_BORDER,
-    COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT, COL_OVERLAY_LIGHT, COL_ROW_HOVER,
-    COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    apply_dark_dwm_frame_colors, clear_window_app_user_model_id, color, draw_close_x,
+    draw_icon_copy, draw_icon_folder, draw_icon_pencil, draw_icon_refresh, draw_icon_search,
+    draw_subtle_button_shape, draw_text_line, draw_tooltip_overlay, load_app_hicon,
+    load_shared_app_hicon, measure_text_width, pt_in_rect, set_window_app_user_model_id, to_wide,
+    unpack_lparam_coords, Canvas, COL_ACCENT, COL_BG, COL_BTN_BORDER_HOVER, COL_BTN_PRESS,
+    COL_CAPTURE_BG, COL_CARD, COL_CARD_BORDER, COL_DANGER_TINT, COL_DIVIDER, COL_ERROR_TEXT,
+    COL_OVERLAY_LIGHT, COL_ROW_HOVER, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -54,14 +55,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HCURSOR, HICON, HTCLIENT,
     ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDC_IBEAM, MF_SEPARATOR, MF_STRING, MSG, SM_CXDRAG,
     SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYDRAG, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOZORDER, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_TIMER,
-    WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
     WS_SYSMENU,
 };
 
@@ -835,16 +836,19 @@ pub fn run_history_process() -> windows::core::Result<()> {
         if !HISTORY_WIN_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let class_icon = load_shared_app_hicon(hinstance, big_dim);
-            let wc = WNDCLASSW {
+            let class_small_icon = load_shared_app_hicon(hinstance, small_dim);
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(history_wnd_proc),
                 hInstance: hinstance,
                 hIcon: class_icon,
+                hIconSm: class_small_icon,
                 hCursor: cursor,
                 hbrBackground: HBRUSH::default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassExW(&wc);
         }
 
         let sys_dpi = {
@@ -929,6 +933,7 @@ pub fn run_history_process() -> windows::core::Result<()> {
             );
         }
 
+        set_window_app_user_model_id(hwnd, "Easilith.App");
         apply_dark_dwm_frame_colors(hwnd, COL_BG, COL_CARD_BORDER);
 
         let mut owned_icons = Vec::new();
@@ -1662,6 +1667,7 @@ unsafe extern "system" fn history_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            clear_window_app_user_model_id(hwnd);
             let _ = KillTimer(hwnd, HISTORY_TOOLTIP_TIMER_ID);
             let _ = KillTimer(hwnd, HISTORY_STATUS_TIMER_ID);
             if !state_ptr.is_null() {

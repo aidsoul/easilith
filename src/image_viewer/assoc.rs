@@ -1,6 +1,5 @@
-use crate::icon::AppIconKind;
 use crate::screenshots::io;
-use crate::ui_common::to_wide;
+use crate::ui_common::{resolve_viewer_exe, to_wide};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -26,7 +25,8 @@ pub const IMAGE_ASSOC_EXTENSIONS: &[&str] = &[
 const PROG_ID: &str = "Easilith.ImageViewer";
 const REGISTERED_APP_NAME: &str = "Easilith";
 const CAPABILITIES_SUBKEY: &str = r"Software\Easilith\Capabilities";
-const DEFAULT_APP_CLASSES_SUBKEY: &str = r"Software\Classes\Applications\easilith.exe";
+const LEGACY_APP_CLASSES_SUBKEY: &str = r"Software\Classes\Applications\easilith.exe";
+const DEFAULT_APP_CLASSES_SUBKEY: &str = r"Software\Classes\Applications\easilith-viewer.exe";
 const PROGID_SUBKEY: &str = r"Software\Classes\Easilith.ImageViewer";
 
 #[cfg(windows)]
@@ -148,7 +148,7 @@ fn app_classes_subkey_for_exe(exe: &Path) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty() && !n.contains('\\') && !n.contains('/'))
-        .unwrap_or("easilith.exe");
+        .unwrap_or("easilith-viewer.exe");
     format!(r"Software\Classes\Applications\{}", exe_name)
 }
 
@@ -166,7 +166,7 @@ pub(super) fn resolve_viewer_input_path(path: PathBuf) -> PathBuf {
 }
 
 fn expected_viewer_command() -> std::io::Result<(String, String, String)> {
-    let exe = std::env::current_exe()?;
+    let exe = resolve_viewer_exe()?;
     io::verify_safe_existing_file(&exe)?;
     let exe_str = normalize_exe_path_for_registry(&exe);
     if exe_str.is_empty() || exe_str.contains('"') {
@@ -175,9 +175,9 @@ fn expected_viewer_command() -> std::io::Result<(String, String, String)> {
             "Некорректный путь к исполняемому файлу Easilith",
         ));
     }
-    let open_cmd = format!("\"{}\" --viewer \"%1\"", exe_str);
-    // Negative value instructs Windows Shell to load the icon by explicit Win32 resource ID (ID 3 = Viewer).
-    let icon_val = format!("\"{}\",-{}", exe_str, AppIconKind::Viewer.resource_id());
+    let open_cmd = format!("\"{}\" \"%1\"", exe_str);
+    // Negative value instructs Windows Shell to load the icon by explicit Win32 resource ID (ID 1 in easilith-viewer.exe).
+    let icon_val = format!("\"{}\",-1", exe_str);
     let app_subkey = app_classes_subkey_for_exe(&exe);
     Ok((open_cmd, icon_val, app_subkey))
 }
@@ -469,6 +469,7 @@ pub fn unregister_windows_image_associations() -> std::io::Result<()> {
             reg_delete_tree_ignore_missing(CAPABILITIES_SUBKEY),
             reg_delete_tree_ignore_missing(PROGID_SUBKEY),
             reg_delete_tree_ignore_missing(DEFAULT_APP_CLASSES_SUBKEY),
+            reg_delete_tree_ignore_missing(LEGACY_APP_CLASSES_SUBKEY),
         ] {
             if let Err(err) = res {
                 if first_err.is_none() {
@@ -476,9 +477,11 @@ pub fn unregister_windows_image_associations() -> std::io::Result<()> {
                 }
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Ok(exe) = resolve_viewer_exe() {
             let dyn_subkey = app_classes_subkey_for_exe(&exe);
-            if !dyn_subkey.eq_ignore_ascii_case(DEFAULT_APP_CLASSES_SUBKEY) {
+            if !dyn_subkey.eq_ignore_ascii_case(DEFAULT_APP_CLASSES_SUBKEY)
+                && !dyn_subkey.eq_ignore_ascii_case(LEGACY_APP_CLASSES_SUBKEY)
+            {
                 if let Err(err) = reg_delete_tree_ignore_missing(&dyn_subkey) {
                     if first_err.is_none() {
                         first_err = Some(err);

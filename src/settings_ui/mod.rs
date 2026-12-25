@@ -73,15 +73,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsWindow, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursor,
-    SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA,
-    HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_TIMER, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWLP_USERDATA, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SM_CXICON, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 #[cfg(windows)]
@@ -149,16 +148,19 @@ pub fn run_settings_process_with_options(open_system: bool) -> windows::core::Re
         if !SETTINGS_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
             let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
             let class_icon = load_shared_app_hicon(hinstance, big_dim);
-            let wc = WNDCLASSW {
+            let class_small_icon = load_shared_app_hicon(hinstance, small_dim);
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(settings_wnd_proc),
                 hInstance: hinstance,
                 hIcon: class_icon,
+                hIconSm: class_small_icon,
                 hCursor: cursor,
                 hbrBackground: HBRUSH::default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassExW(&wc);
         }
 
         let sys_dpi = {
@@ -3011,7 +3013,7 @@ fn toggle_windows_shortcut(
 
 unsafe fn apply_settings_app_user_model(hwnd: HWND) {
     const APP_ID: &str = "Easilith.App";
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::ui_common::resolve_app_exe() {
         let raw = exe.to_string_lossy();
         let exe_str = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
             if !stripped.starts_with("UNC\\") {

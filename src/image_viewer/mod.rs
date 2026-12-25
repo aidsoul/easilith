@@ -50,13 +50,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed,
-    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    IsZoomed, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE,
     SW_RESTORE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -111,14 +110,43 @@ pub fn close_active_windows_async() {
     let _ = screenshots::close_windows_by_class(VIEWER_CLASS);
 }
 
-/// Spawns an isolated ephemeral child process (`easilith.exe --viewer <path>`) so decoded images
-/// and GDI+ codecs never enter the resident daemon's working set.
+/// Attempts to spawn the dedicated `easilith-viewer.exe` sibling binary so Task Manager
+/// shows the Viewer's own executable, title, and icon. Returns `false` if the sibling is missing.
+pub fn try_spawn_viewer_sibling(path: Option<&std::path::Path>) -> bool {
+    let Ok(viewer_exe) = crate::ui_common::resolve_viewer_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(viewer_exe);
+    if crate::diag_log::is_file_logging_enabled() {
+        cmd.arg("--log");
+    }
+    if let Some(p) = path {
+        cmd.arg("--").arg(p.as_os_str());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(child) = cmd.spawn() {
+        ipc::allow_foreground_for_pid(child.id());
+        true
+    } else {
+        false
+    }
+}
+
+/// Spawns the dedicated `easilith-viewer.exe` process (falling back to `easilith.exe --viewer`).
 pub fn spawn_viewer_for_file(path: PathBuf) {
-    let Ok(exe_path) = std::env::current_exe() else {
+    if try_spawn_viewer_sibling(Some(&path)) {
+        return;
+    }
+    let Ok(exe_path) = crate::ui_common::resolve_app_exe() else {
         return;
     };
     let mut cmd = Command::new(exe_path);
-    cmd.args([OsStr::new("--viewer"), path.as_os_str()])
+    if crate::diag_log::is_file_logging_enabled() {
+        cmd.arg(OsStr::new("--log"));
+    }
+    cmd.args([OsStr::new("--viewer"), OsStr::new("--"), path.as_os_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -191,8 +219,8 @@ pub fn run_viewer_process(path: PathBuf) -> windows::core::Result<()> {
     drop(viewer_guard);
     ipc::trim_process_working_set();
 
-    if let Some((edit_path, next_cfg)) = edit_handoff {
-        editor::run_editor_blocking_guarded(Some(edit_path), next_cfg, true);
+    if let Some((edit_path, _next_cfg)) = edit_handoff {
+        screenshots::spawn_editor_for_file_forced(edit_path);
     }
     Ok(())
 }
@@ -677,7 +705,7 @@ fn run_viewer_window(
 
 unsafe fn apply_viewer_app_user_model(hwnd: HWND) {
     const APP_ID: &str = "Easilith.Viewer";
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::ui_common::resolve_viewer_exe() {
         let raw = exe.to_string_lossy();
         let exe_str = if let Some(stripped) = raw.strip_prefix(r"\\?\") {
             if !stripped.starts_with("UNC\\") {
@@ -689,9 +717,8 @@ unsafe fn apply_viewer_app_user_model(hwnd: HWND) {
             raw.as_ref()
         };
         if !exe_str.is_empty() {
-            let relaunch_cmd = format!("\"{}\" --viewer", exe_str);
-            // MSDN System.AppUserModel.RelaunchIconResource format: unquoted `<path>,-<resource_id>`.
-            let icon_res = format!("{},-{}", exe_str, AppIconKind::Viewer.resource_id());
+            let relaunch_cmd = format!("\"{}\"", exe_str);
+            let icon_res = format!("{},-1", exe_str);
             set_window_app_user_model_relaunch(
                 hwnd,
                 APP_ID,
@@ -739,6 +766,52 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.clear_tooltip(hwnd);
                 st.dpi = new_dpi;
                 st.fonts = ViewerFonts::new(new_dpi);
+            }
+            let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+            let big_dim = s(32, new_dpi).max(32);
+            let small_dim = s(16, new_dpi).max(16);
+            let (big_icon, big_owned) = load_module_hicon(hinst, AppIconKind::Viewer, big_dim);
+            let (small_icon, small_owned) =
+                load_module_hicon(hinst, AppIconKind::Viewer, small_dim);
+            if !big_icon.0.is_null() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(big_icon.0 as isize),
+                );
+            }
+            if !small_icon.0.is_null() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(small_icon.0 as isize),
+                );
+            }
+            let mut old_icons = Vec::new();
+            let ptr_icons = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+            if !ptr_icons.is_null() {
+                let st = &mut *ptr_icons;
+                old_icons = std::mem::take(&mut st.owned_icons);
+                if big_owned && !big_icon.0.is_null() {
+                    st.owned_icons.push(big_icon);
+                }
+                if small_owned && !small_icon.0.is_null() {
+                    st.owned_icons.push(small_icon);
+                }
+            } else {
+                if big_owned && !big_icon.0.is_null() {
+                    let _ = DestroyIcon(big_icon);
+                }
+                if small_owned && !small_icon.0.is_null() {
+                    let _ = DestroyIcon(small_icon);
+                }
+            }
+            for old in old_icons {
+                if !old.0.is_null() {
+                    let _ = DestroyIcon(old);
+                }
             }
             if lparam.0 != 0 {
                 let suggested = &*(lparam.0 as *const RECT);

@@ -7,11 +7,11 @@ use crate::monitors::get_primary_monitor;
 use crate::screenshots::io;
 use crate::ui_common::{
     apply_dark_dwm_frame_colors, create_ui_font, draw_styled_button_shape, draw_text_line,
-    draw_toggle_row_shapes, load_module_hicon, pt_in_rect, to_wide, ui_font_face,
-    unpack_lparam_coords, ButtonStyle, Canvas, OwnedFont, COL_ACCENT, COL_BG, COL_BTN_BG,
-    COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER, COL_DIVIDER,
-    COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
-    COL_TEXT_SECONDARY,
+    draw_toggle_row_shapes, load_module_hicon, load_shared_module_hicon, pt_in_rect, to_wide,
+    ui_font_face, unpack_lparam_coords, ButtonStyle, Canvas, OwnedFont, COL_ACCENT, COL_BG,
+    COL_BTN_BG, COL_BTN_BORDER, COL_BTN_BORDER_HOVER, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER,
+    COL_DIVIDER, COL_SEGMENT_ACTIVE, COL_SEGMENT_WELL, COL_TEXT_DIM, COL_TEXT_MUTED,
+    COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -32,14 +32,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MSG,
-    SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WNDCLASSW, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    SM_CXICON, SM_CXSMICON, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 #[cfg(windows)]
@@ -970,15 +970,28 @@ pub(super) fn show_convert_dialog(
         let hinstance = HINSTANCE(hmod.0);
 
         if !CONVERT_CLASS_REGISTERED.swap(true, Ordering::AcqRel) {
-            let wc = WNDCLASSW {
+            let class_big_icon = load_shared_module_hicon(
+                hinstance,
+                AppIconKind::Viewer,
+                GetSystemMetrics(SM_CXICON).max(32),
+            );
+            let class_small_icon = load_shared_module_hicon(
+                hinstance,
+                AppIconKind::Viewer,
+                GetSystemMetrics(SM_CXSMICON).max(16),
+            );
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(convert_wnd_proc),
                 hInstance: hinstance,
+                hIcon: class_big_icon,
+                hIconSm: class_small_icon,
                 hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
                 lpszClassName: CONVERT_CLASS,
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassExW(&wc);
         }
 
         let dpi = if !owner.0.is_null() && IsWindow(owner).as_bool() {

@@ -1,6 +1,5 @@
 use crate::config::{query_known_folder_path, reject_symlink_path, validate_autostart_location};
-use crate::icon::AppIconKind;
-use crate::ui_common::to_wide;
+use crate::ui_common::{resolve_app_exe, resolve_editor_exe, resolve_viewer_exe, to_wide};
 #[cfg(windows)]
 use crate::ui_common::set_shell_link_app_user_model_id;
 #[cfg(windows)]
@@ -54,11 +53,19 @@ impl ShortcutTarget {
         }
     }
 
+    pub fn exe_path(self) -> std::io::Result<PathBuf> {
+        match self {
+            ShortcutTarget::Settings => resolve_app_exe(),
+            ShortcutTarget::ImageEditor => resolve_editor_exe(),
+            ShortcutTarget::ImageViewer => resolve_viewer_exe(),
+        }
+    }
+
     pub const fn cli_arg(self) -> &'static str {
         match self {
             ShortcutTarget::Settings => "--settings",
-            ShortcutTarget::ImageEditor => "--editor",
-            ShortcutTarget::ImageViewer => "--viewer",
+            ShortcutTarget::ImageEditor => "",
+            ShortcutTarget::ImageViewer => "",
         }
     }
 
@@ -74,14 +81,10 @@ impl ShortcutTarget {
         }
     }
 
-    /// Win32 `IShellLinkW::SetIconLocation` icon index for `easilith.exe`:
-    /// negative `-N` selects explicit PE resource ID `N` (`1` = Main, `2` = Editor, `3` = Viewer).
+    /// Win32 `IShellLinkW::SetIconLocation` icon index: each dedicated binary
+    /// (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe`) embeds its own icon at ID `1`.
     pub const fn icon_index(self) -> i32 {
-        match self {
-            ShortcutTarget::Settings => -(AppIconKind::Main.resource_id() as i32),
-            ShortcutTarget::ImageEditor => -(AppIconKind::Editor.resource_id() as i32),
-            ShortcutTarget::ImageViewer => -(AppIconKind::Viewer.resource_id() as i32),
-        }
+        -1
     }
 
     /// `System.AppUserModel.ID` stored inside the `.lnk` property store so Windows
@@ -284,7 +287,7 @@ pub fn query_shortcut_status(target: ShortcutTarget, location: ShortcutLocation)
     if reject_symlink_path(&lnk_path, "symlink").is_err() {
         return ShortcutStatus::OutdatedPath;
     }
-    let Ok(exe_path) = std::env::current_exe() else {
+    let Ok(exe_path) = target.exe_path() else {
         return ShortcutStatus::OutdatedPath;
     };
     let expected_exe = normalize_win_path_str(&exe_path);
@@ -350,7 +353,7 @@ pub fn create_or_update_shortcut(
     use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
-    let exe_path = std::env::current_exe()?;
+    let exe_path = target.exe_path()?;
     reject_symlink_path(&exe_path, "Исполняемый файл является символической ссылкой")?;
     let exe_str = normalize_win_path_str(&exe_path);
     let work_dir = Path::new(&exe_str)
@@ -389,8 +392,7 @@ pub fn create_or_update_shortcut(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         link.SetPath(PCWSTR(exe_w.as_ptr()))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        link.SetArguments(PCWSTR(args_w.as_ptr()))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        let _ = link.SetArguments(PCWSTR(args_w.as_ptr()));
         if !work_dir.is_empty() {
             let _ = link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()));
         }

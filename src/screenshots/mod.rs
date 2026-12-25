@@ -19,7 +19,7 @@ use crate::monitors::{
     get_monitor_at_cursor, get_monitor_at_point, get_monitor_for_window, get_primary_monitor,
 };
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread;
@@ -190,19 +190,46 @@ pub fn shutdown_active_capture() {
 }
 
 fn spawn_shot_child(args: &[&OsStr]) {
-    let Ok(exe_path) = std::env::current_exe() else {
+    let Ok(exe_path) = crate::ui_common::resolve_app_exe() else {
         return;
     };
     let mut cmd = Command::new(exe_path);
-    cmd.args(args);
     if crate::diag_log::is_file_logging_enabled() {
         cmd.arg("--log");
+    }
+    cmd.args(args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(child) = cmd.spawn() {
+        ipc::allow_foreground_for_pid(child.id());
+    }
+}
+
+/// Attempts to spawn the dedicated `easilith-editor.exe` sibling binary so Task Manager
+/// shows the Editor's own executable, title, and icon. Returns `false` if the sibling is missing.
+pub fn try_spawn_editor_sibling(path: Option<&Path>, force_open: bool) -> bool {
+    let Ok(editor_exe) = crate::ui_common::resolve_editor_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(editor_exe);
+    if !force_open {
+        cmd.arg("--shot-editor");
+    }
+    if crate::diag_log::is_file_logging_enabled() {
+        cmd.arg("--log");
+    }
+    if let Some(p) = path {
+        cmd.arg("--").arg(p.as_os_str());
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Ok(child) = cmd.spawn() {
         ipc::allow_foreground_for_pid(child.id());
+        true
+    } else {
+        false
     }
 }
 
@@ -240,27 +267,39 @@ pub fn open_or_spawn_history() {
 }
 
 /// Opens the standalone Image Editor for an existing image/screenshot file on disk
-/// inside an isolated ephemeral child process (`--shot-editor`).
+/// inside the dedicated `easilith-editor.exe` process (falling back to `easilith.exe --shot-editor`).
 pub fn spawn_editor_for_file(path: PathBuf, cfg: AppConfig) {
     if !cfg.enable_image_editor_module {
         return;
     }
-    spawn_shot_child(&[OsStr::new("--shot-editor"), path.as_os_str()]);
+    if !try_spawn_editor_sibling(Some(&path), false) {
+        spawn_shot_child(&[OsStr::new("--shot-editor"), OsStr::new("--"), path.as_os_str()]);
+    }
 }
 
-/// Opens the standalone Image Editor without a pre-selected file (`--editor`), loading from
-/// clipboard, file picker, or blank canvas according to `AppConfig::image_editor_launch_mode`.
+/// Spawns the Image Editor for `path` in a fresh `easilith-editor.exe` process (bypassing the
+/// module-enabled gate) so Task Manager & Shell display the Editor's own executable and icon.
+pub fn spawn_editor_for_file_forced(path: PathBuf) {
+    if !try_spawn_editor_sibling(Some(&path), true) {
+        spawn_shot_child(&[OsStr::new("--editor"), OsStr::new("--"), path.as_os_str()]);
+    }
+}
+
+/// Opens the standalone Image Editor without a pre-selected file (`easilith-editor.exe`), loading
+/// from clipboard, file picker, or blank canvas according to `AppConfig::image_editor_launch_mode`.
 pub fn spawn_editor_standalone(cfg: &AppConfig) {
     if !cfg.enable_image_editor_module {
         return;
     }
-    spawn_shot_child(&[OsStr::new("--editor")]);
+    if !try_spawn_editor_sibling(None, true) {
+        spawn_shot_child(&[OsStr::new("--editor")]);
+    }
 }
 
 /// Spawns an isolated ephemeral pinned screenshot window (`--shot-pin <path>`) so any number of
 /// screenshots can be pinned on screen concurrently and release 100% RAM individually on close.
 pub fn spawn_pin_for_file(path: PathBuf) {
-    spawn_shot_child(&[OsStr::new("--shot-pin"), path.as_os_str()]);
+    spawn_shot_child(&[OsStr::new("--shot-pin"), OsStr::new("--"), path.as_os_str()]);
 }
 
 /// Raw tightly-packed top-down 32-bit BGRA frame stored exclusively in CPU RAM.

@@ -7,10 +7,12 @@ Easilith is a native Windows 10/11 desktop utility written in pure Rust against 
 ## 1. Platform & Stack Lock
 - **100% Native Rust + Win32:** Never introduce Electron, Tauri, WebView2, HTML/CSS/JS, Qt, egui, wgpu, or async runtimes (`tokio`, `async-std`).
 - **Minimal Dependencies:** Only add Win32 feature flags to `windows = "0.58"` in `Cargo.toml` when actually required. Avoid heavy external crates.
-- **Single Binary, Ephemeral UI Processes:**
-  - `easilith.exe` — resident background daemon (target 3–6 MB working set, `0.0%` idle CPU; `--autostart` applies silent startup behavior).
-  - `easilith.exe --settings` — ephemeral Win32 Settings GUI process communicating with the daemon over a single-instance Named Pipe (`src/ipc.rs`). When `--settings` closes, 100% of UI memory and GDI/USER handles are reclaimed by Windows.
-  - Heavy / on-demand tool windows run in dedicated ephemeral child processes (`--history`, `--viewer` / `--shot-viewer`, `--editor` / `--shot-editor`, `--shot-region`, `--shot-screen`, `--shot-window`, `--shot-pin`, `--shot-ocr`, `--shot-scroll`, `--color-picker`, `--kill-pick`, `--toast`) so closing them immediately releases all decoded frames, GDI/DIB buffers, and handles back to Windows.
+- **Shared Core DLL + 3 Thin Launchers, Ephemeral UI Processes:**
+  - `easilith_core.dll` — shared native Win32 runtime library built from root crate (`src/lib.rs`, exported entry points `easilith_run_app`, `easilith_run_editor`, `easilith_run_viewer`).
+  - `easilith.exe` — thin launcher for the resident background daemon (target 3–6 MB working set, `0.0%` idle CPU; `--autostart`), ephemeral `--settings` UI, and capture/utility child processes (`--history`, `--shot-region`, `--shot-screen`, `--shot-window`, `--shot-pin`, `--shot-ocr`, `--shot-scroll`, `--color-picker`, `--kill-pick`, `--toast`).
+  - `easilith-editor.exe` — thin launcher with its own PE icon (ID `1`) and `FileDescription` for the Image/Annotation Editor (standalone or file path).
+  - `easilith-viewer.exe` — thin launcher with its own PE icon (ID `1`) and `FileDescription` for the Image Viewer (standalone or file path; also used by `HKCU` image associations).
+  - Legacy `--editor` / `--shot-editor` / `--viewer` / `--shot-viewer` flags passed to `easilith.exe` forward to the matching sibling launcher when present.
 
 ---
 
@@ -62,6 +64,6 @@ When adding or modifying a module, follow the dedicated skill at `.agents/skills
 ---
 
 ## 5. Release & Versioning
-- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump `Cargo.toml` (`version = "X.Y.Z"`), `build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`), and the version badge in `README.md` together.
+- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump root `Cargo.toml`, `bins/{app,editor,viewer}/Cargo.toml` (`version = "X.Y.Z"`), `bins/common_build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`), and the version badge in `README.md` together.
 - Follow `.agents/skills/easilith-release-version/SKILL.md` for SemVer bumps and release checklist verification.
 

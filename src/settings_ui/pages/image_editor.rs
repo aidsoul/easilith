@@ -104,13 +104,13 @@ pub(in crate::settings_ui) fn tooltip_at(
     }
     if pt_in_rect(lay.btn_editor_shortcut_start, x, y) {
         return out(
-            "Создаёт, обновляет или удаляет ярлык «Редактор изображений Easilith» (--editor) в меню «Пуск».",
+            "Создаёт, обновляет или удаляет ярлык «Редактор изображений Easilith» в меню «Пуск».",
             lay.btn_editor_shortcut_start,
         );
     }
     if pt_in_rect(lay.btn_editor_shortcut_desktop, x, y) {
         return out(
-            "Создаёт, обновляет или удаляет ярлык «Редактор изображений Easilith» (--editor) на Рабочем столе.",
+            "Создаёт, обновляет или удаляет ярлык «Редактор изображений Easilith» на Рабочем столе.",
             lay.btn_editor_shortcut_desktop,
         );
     }

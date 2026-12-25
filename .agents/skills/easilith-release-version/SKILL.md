@@ -19,20 +19,20 @@ Never reuse a previously published GitHub Release tag (`vX.Y.Z`). `env!("CARGO_P
 ---
 
 ## 2. Files That MUST Stay Synchronized
-Update all three places in the same commit:
+Update all of these places in the same commit:
 
-1. **`Cargo.toml`:**
-   - `version = "X.Y.Z"`
-2. **`build.rs`:**
-   - Manifest: `<assemblyIdentity version="X.Y.Z.0" processorArchitecture="*" name="Easilith" type="win32"/>`
+1. **Root `Cargo.toml` and `bins/{app,editor,viewer}/Cargo.toml`:**
+   - `version = "X.Y.Z"` (must match identically across all 4 crates)
+2. **`bins/common_build.rs`:**
+   - Manifest: `<assemblyIdentity version="X.Y.Z.0" processorArchitecture="*" name="{identity_name}" type="win32"/>`
+   - Keep `<description>` in `RT_MANIFEST` **pure ASCII** (avoid `rc.exe` / SxS `os error 14001` corruption); localized Russian descriptions belong in `VERSIONINFO` `FileDescription` only.
    - Verify Windows PE `VS_VERSION_INFO` strings remain intact:
      - `res.set_language(0x0419);` (Russian — Russia)
      - `ProductName` = `"Easilith"`
-     - `FileDescription` = `"Easilith"`
+     - `FileDescription` = localized per launcher (`"Easilith"`, `"Редактор изображений Easilith"`, `"Просмотр изображений Easilith"`)
      - `CompanyName` = `"AidSoul"`
      - `LegalCopyright` = `"Copyright (C) 2026 AidSoul"` (keep ASCII to avoid `rc.exe` codepage corruption)
-     - `InternalName` = `"Easilith"`
-     - `OriginalFilename` = `"easilith.exe"`
+     - `InternalName` / `OriginalFilename` = per launcher in `bins/{app,editor,viewer}/build.rs`
 3. **`README.md`:**
    - Top version badge: `version-X.Y.Z`
 
@@ -49,11 +49,12 @@ Before tagging a release, verify that any changes since the last tag are reflect
 ---
 
 ## 4. Release Verification Checklist
-- [ ] `cargo test` passes with zero failures.
-- [ ] `cargo build --release` completes with **zero compiler warnings** on `x86_64-pc-windows-msvc`.
-- [ ] Windows File Properties (`easilith.exe` → **Подробно**) show:
+- [ ] `cargo test --workspace --all-targets` passes with zero failures.
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly.
+- [ ] `cargo build --workspace --release --target x86_64-pc-windows-msvc` completes with **zero compiler warnings**.
+- [ ] Windows File Properties (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe` → **Подробно**) show:
   - File/Product version `X.Y.Z.0` / `X.Y.Z`
   - Copyright (`Авторские права`): `Copyright (C) 2026 AidSoul`
   - Language (`Язык`): `Русский (Россия)`
 - [ ] Daemon starts cleanly, stays at 3–6 MB RAM and `0.0%` idle CPU, and `--settings` opens and closes cleanly.
-- [ ] Publish GitHub Release `vX.Y.Z` with `easilith.exe` and matching `SHA256SUMS.txt` (or `.sha256`) for `src/updater.rs` verification.
+- [ ] Publish GitHub Release `vX.Y.Z` with `Easilith-Portable-X.Y.Z.zip` (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe`, `easilith_core.dll`) and `Easilith-Portable-X.Y.Z.zip.sha256` for `src/updater.rs` verification.

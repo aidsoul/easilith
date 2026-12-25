@@ -224,7 +224,7 @@ impl TrayController {
 /// Spawns a fresh ephemeral `Easilith.exe --settings` (optionally `--system`) child process.
 /// Call outside any `RefCell` borrow on `DAEMON_RUNTIME`.
 pub fn spawn_settings_process(open_system: bool) {
-    if let Ok(exe_path) = std::env::current_exe() {
+    if let Ok(exe_path) = crate::ui_common::resolve_app_exe() {
         let mut cmd = Command::new(exe_path);
         cmd.arg("--settings");
         if open_system {

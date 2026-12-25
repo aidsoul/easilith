@@ -32,10 +32,17 @@ pub const WM_APP_UPDATE_APPLY_NOW: u32 = 0x8019;
 const MAX_API_JSON_BYTES: usize = 512 * 1024;
 const MAX_SHA256_FILE_BYTES: usize = 64 * 1024;
 const MIN_EXE_BYTES: u64 = 256 * 1024;
+const MIN_BUNDLE_PE_BYTES: u64 = 16 * 1024;
 const MAX_EXE_BYTES: u64 = 128 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_REDIRECTS: usize = 6;
+const BUNDLE_FILES: &[&str] = &[
+    "easilith.exe",
+    "easilith-editor.exe",
+    "easilith-viewer.exe",
+    "easilith_core.dll",
+];
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -497,16 +504,17 @@ pub fn should_run_daily_check(auto_check: bool, last_check_unix: u64, now_unix: 
 
 /// Cleans up leftover `.old` / staging update artifacts from previous updates on daemon startup.
 pub fn cleanup_stale_update_artifacts() {
-    if let Ok(exe_path) = std::env::current_exe() {
-        let old_path = make_old_backup_path(&exe_path);
-        if fs::symlink_metadata(&old_path).is_ok()
-            && reject_symlink_path(&old_path, "Refusing symlink cleanup").is_ok()
-        {
-            let _ = fs::remove_file(&old_path);
-        }
+    if let Ok(exe_path) = crate::ui_common::resolve_app_exe() {
         if let Some(dir) = exe_path.parent() {
-            if let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) {
-                let old_prefix = format!("{}.old.", exe_name);
+            for &name in BUNDLE_FILES {
+                let target = dir.join(name);
+                let old_path = make_old_backup_path(&target);
+                if fs::symlink_metadata(&old_path).is_ok()
+                    && reject_symlink_path(&old_path, "Refusing symlink cleanup").is_ok()
+                {
+                    let _ = fs::remove_file(&old_path);
+                }
+                let old_prefix = format!("{}.old.", name);
                 cleanup_temp_files_in_dir_ci(dir, &old_prefix);
             }
             cleanup_temp_files_in_dir(dir, ".easilith_new_");
@@ -515,6 +523,26 @@ pub fn cleanup_stale_update_artifacts() {
     if let Some(stage_dir) = resolve_update_staging_dir() {
         if reject_symlink_path(&stage_dir, "Refusing symlink cleanup").is_ok() {
             cleanup_temp_files_in_dir(&stage_dir, "easilith_update_");
+            cleanup_temp_dirs_in_dir(&stage_dir, "easilith_extract_");
+        }
+    }
+}
+
+fn cleanup_temp_dirs_in_dir(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&path);
+            }
         }
     }
 }
@@ -802,6 +830,23 @@ fn is_legacy_staged_self(path: &Path) -> bool {
     parent_is_updates && grandparent_is_easilith
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedKind {
+    RawExe,
+    PortableZip,
+}
+
+fn classify_staged_path(path: &Path) -> Option<StagedKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext == "zip" {
+        return Some(StagedKind::PortableZip);
+    }
+    if ext == "exe" {
+        return Some(StagedKind::RawExe);
+    }
+    None
+}
+
 fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     let (staged_exe, expected_sha256, is_self_staged) =
         match (&args.staged_exe, &args.expected_sha256) {
@@ -830,13 +875,10 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         };
 
     let target_exe = &args.target_exe;
-    if !staged_exe.is_absolute()
-        || !staged_exe
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return Err("Путь к загруженному файлу обновления должен быть абсолютным путём к .exe.".into());
-    }
+    let Some(staged_kind) = classify_staged_path(&staged_exe).filter(|_| staged_exe.is_absolute())
+    else {
+        return Err("Путь к загруженному файлу обновления должен быть абсолютным путём к .exe или .zip.".into());
+    };
     if !target_exe.is_absolute()
         || !target_exe
             .extension()
@@ -866,6 +908,236 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     wait_for_mutex_release("Local\\EasilithSingleInstanceMutex", Duration::from_secs(3));
     wait_for_mutex_release("Local\\EasilithSettingsInstanceMutex", Duration::from_secs(2));
 
+    let relaunch_arg = if args.relaunch_settings {
+        "--post-update-settings"
+    } else {
+        "--post-update"
+    };
+
+    match staged_kind {
+        StagedKind::PortableZip => {
+            apply_portable_zip_update(
+                &staged_exe,
+                target_dir,
+                target_exe,
+                expected_sha256,
+                relaunch_arg,
+                args.de_elevate_relaunch,
+            )?;
+        }
+        StagedKind::RawExe => {
+            apply_raw_exe_update(
+                &staged_exe,
+                target_dir,
+                target_exe,
+                expected_sha256,
+                is_self_staged,
+                relaunch_arg,
+                args.de_elevate_relaunch,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_portable_zip_update(
+    staged_zip: &Path,
+    target_dir: &Path,
+    target_exe: &Path,
+    expected_sha256: Option<&str>,
+    relaunch_arg: &str,
+    de_elevate_relaunch: bool,
+) -> Result<(), String> {
+    let stage_dir = staged_zip
+        .parent()
+        .ok_or_else(|| "Некорректный каталог staged-архива.".to_string())?;
+    let verified_zip = stage_dir.join(format!("easilith_update_verified_{}.zip", std::process::id()));
+    let extract_dir = stage_dir.join(format!("easilith_extract_{}", std::process::id()));
+    reject_symlink_path(&verified_zip, "Отклонён временный архив через символическую ссылку")
+        .map_err(|e| e.to_string())?;
+    reject_symlink_path(&extract_dir, "Отклонена папка распаковки через символическую ссылку")
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&verified_zip);
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    if let Err(err) = copy_and_verify_staged_file(
+        staged_zip,
+        &verified_zip,
+        expected_sha256,
+        false,
+        StagedKind::PortableZip,
+        MIN_EXE_BYTES,
+    ) {
+        let _ = fs::remove_file(&verified_zip);
+        return Err(err);
+    }
+
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Не удалось создать папку распаковки обновления: {}", e))?;
+    if let Err(e) = reject_symlink_path(&extract_dir, "Небезопасный путь распаковки") {
+        let _ = fs::remove_file(&verified_zip);
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err(e.to_string());
+    }
+
+    let tar_exe = crate::config::system32_directory().join("tar.exe");
+    let mut cmd = Command::new(&tar_exe);
+    cmd.arg("-xf")
+        .arg(&verified_zip)
+        .arg("-C")
+        .arg(&extract_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output();
+    let _ = fs::remove_file(&verified_zip);
+    let output = match out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(format!("Не удалось распаковать архив обновления (tar.exe): {}", e));
+        }
+    };
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err("Архив обновления повреждён или не удалось его распаковать.".into());
+    }
+
+    // Copy and PE64-verify every bundle binary into `target_dir/.easilith_new_*` before swapping.
+    let mut staged_pairs: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(BUNDLE_FILES.len());
+    for &name in BUNDLE_FILES {
+        let src = extract_dir.join(name);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(_) => {
+                cleanup_staged_pairs(&staged_pairs);
+                let _ = fs::remove_dir_all(&extract_dir);
+                return Err(format!("В архиве обновления отсутствует обязательный файл {}.", name));
+            }
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            cleanup_staged_pairs(&staged_pairs);
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(format!("Небезопасная запись {} в архиве обновления.", name));
+        }
+        let temp_new = target_dir.join(format!(".easilith_new_{}_{}.tmp", std::process::id(), name));
+        if let Err(e) = reject_symlink_path(&temp_new, "Отклонён временный путь через символическую ссылку") {
+            cleanup_staged_pairs(&staged_pairs);
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(e.to_string());
+        }
+        let _ = fs::remove_file(&temp_new);
+        if let Err(err) = copy_and_verify_staged_file(
+            &src,
+            &temp_new,
+            None,
+            false,
+            StagedKind::RawExe,
+            MIN_BUNDLE_PE_BYTES,
+        ) {
+            let _ = fs::remove_file(&temp_new);
+            cleanup_staged_pairs(&staged_pairs);
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(format!("Проверка {} не пройдена: {}", name, err));
+        }
+        staged_pairs.push((name.to_string(), temp_new, target_dir.join(name)));
+    }
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    // Atomically swap all 4 files with backup & rollback on failure.
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged_pairs.len());
+    let mut remaining = staged_pairs.into_iter();
+    while let Some((name, temp_new, target_path)) = remaining.next() {
+        let abort_swap = |temp_new: PathBuf,
+                          remaining: std::vec::IntoIter<(String, PathBuf, PathBuf)>,
+                          swapped: &[(PathBuf, Option<PathBuf>)]| {
+            let _ = fs::remove_file(temp_new);
+            for (_, leftover, _) in remaining {
+                let _ = fs::remove_file(leftover);
+            }
+            rollback_swapped_files(swapped);
+        };
+
+        if let Err(e) = reject_symlink_path(&target_path, "Отклонена замена через символическую ссылку") {
+            abort_swap(temp_new, remaining, &swapped);
+            return Err(e.to_string());
+        }
+        let mut backup_old = make_old_backup_path(&target_path);
+        if let Err(e) = reject_symlink_path(&backup_old, "Отклонён резервный путь .old") {
+            abort_swap(temp_new, remaining, &swapped);
+            return Err(e.to_string());
+        }
+        if fs::symlink_metadata(&backup_old).is_ok() && fs::remove_file(&backup_old).is_err() {
+            backup_old = make_unique_old_backup_path(&target_path);
+            if let Err(e) = reject_symlink_path(&backup_old, "Отклонён резервный путь .old") {
+                abort_swap(temp_new, remaining, &swapped);
+                return Err(e.to_string());
+            }
+            if fs::symlink_metadata(&backup_old).is_ok() {
+                let _ = fs::remove_file(&backup_old);
+            }
+        }
+        let existed = fs::symlink_metadata(&target_path).is_ok();
+        if existed {
+            if let Err(err) = move_file_replace_with_retry(&target_path, &backup_old) {
+                abort_swap(temp_new, remaining, &swapped);
+                return Err(format!("Не удалось освободить {}: {}", name, err));
+            }
+        }
+        if let Err(err) = move_file_replace_with_retry(&temp_new, &target_path) {
+            if existed && fs::symlink_metadata(&backup_old).is_ok() {
+                let _ = move_file_replace_with_retry(&backup_old, &target_path);
+            }
+            abort_swap(temp_new, remaining, &swapped);
+            return Err(format!("Не удалось записать новый {}: {}", name, err));
+        }
+        swapped.push((target_path, existed.then_some(backup_old)));
+    }
+
+    #[cfg(windows)]
+    if de_elevate_relaunch && crate::ipc::is_process_elevated() {
+        for (_, backup_opt) in &swapped {
+            if let Some(backup) = backup_opt {
+                schedule_delete_on_reboot(backup);
+            }
+        }
+    }
+    if reject_symlink_path(staged_zip, "symlink").is_ok() {
+        let _ = fs::remove_file(staged_zip);
+    }
+    relaunch_updated_exe(target_exe, relaunch_arg, de_elevate_relaunch)
+}
+
+fn cleanup_staged_pairs(pairs: &[(String, PathBuf, PathBuf)]) {
+    for (_, temp_new, _) in pairs {
+        let _ = fs::remove_file(temp_new);
+    }
+}
+
+fn rollback_swapped_files(swapped: &[(PathBuf, Option<PathBuf>)]) {
+    for (target_path, backup_opt) in swapped.iter().rev() {
+        if let Some(backup_old) = backup_opt {
+            if fs::symlink_metadata(backup_old).is_ok() {
+                let _ = move_file_replace_with_retry(backup_old, target_path);
+            }
+        } else if reject_symlink_path(target_path, "symlink").is_ok() {
+            let _ = fs::remove_file(target_path);
+        }
+    }
+}
+
+fn apply_raw_exe_update(
+    staged_exe: &Path,
+    target_dir: &Path,
+    target_exe: &Path,
+    expected_sha256: Option<&str>,
+    is_self_staged: bool,
+    relaunch_arg: &str,
+    de_elevate_relaunch: bool,
+) -> Result<(), String> {
     // Stream from a deny-write handle into `target_dir/.easilith_new_*.tmp` while computing
     // SHA-256 (when provided in v2) and validating the PE64 header in one pass.
     let temp_new = target_dir.join(format!(".easilith_new_{}.tmp", std::process::id()));
@@ -875,10 +1147,12 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         let _ = fs::remove_file(&temp_new);
     }
     if let Err(err) = copy_and_verify_staged_file(
-        &staged_exe,
+        staged_exe,
         &temp_new,
         expected_sha256,
         is_self_staged,
+        StagedKind::RawExe,
+        MIN_EXE_BYTES,
     ) {
         let _ = fs::remove_file(&temp_new);
         return Err(err);
@@ -888,7 +1162,6 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
     reject_symlink_path(&backup_old, "Отклонён резервный путь .old через символическую ссылку")
         .map_err(|e| e.to_string())?;
     if fs::symlink_metadata(&backup_old).is_ok() && fs::remove_file(&backup_old).is_err() {
-        // If a leftover `.old` is locked (e.g. antivirus or prior image), use a unique backup name.
         backup_old = make_unique_old_backup_path(target_exe);
         reject_symlink_path(&backup_old, "Отклонён резервный путь .old через символическую ссылку")
             .map_err(|e| e.to_string())?;
@@ -897,8 +1170,6 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         }
     }
 
-    // On Windows NTFS, a running `.exe` (this `--apply-update` process in v2 mode) can be renamed
-    // on the same volume even while its image is mapped; the new daemon cleans up `.old*` on startup.
     let target_exists = fs::symlink_metadata(target_exe).is_ok();
     if target_exists {
         if let Err(err) = move_file_replace_with_retry(target_exe, &backup_old) {
@@ -915,28 +1186,16 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
         return Err(format!("Не удалось записать новый easilith.exe: {}", err));
     }
 
-    // When elevated in a read-only directory (e.g. Program Files) and de-elevating back to a
-    // standard user, the restarted daemon cannot delete `.old` — schedule OS cleanup on reboot.
     #[cfg(windows)]
-    if target_exists && args.de_elevate_relaunch && crate::ipc::is_process_elevated() {
+    if target_exists && de_elevate_relaunch && crate::ipc::is_process_elevated() {
         schedule_delete_on_reboot(&backup_old);
     }
 
-    // Best-effort cleanup of the staged file in `%LOCALAPPDATA%\Easilith\updates` (skipped in
-    // legacy self-staged mode where Windows keeps the running image locked until exit; the
-    // restarted daemon removes `easilith_update_*` on startup).
-    if !is_self_staged && reject_symlink_path(&staged_exe, "symlink").is_ok() {
-        let _ = fs::remove_file(&staged_exe);
+    if !is_self_staged && reject_symlink_path(staged_exe, "symlink").is_ok() {
+        let _ = fs::remove_file(staged_exe);
     }
 
-    let relaunch_arg = if args.relaunch_settings {
-        "--post-update-settings"
-    } else {
-        "--post-update"
-    };
-    relaunch_updated_exe(target_exe, relaunch_arg, args.de_elevate_relaunch)?;
-
-    Ok(())
+    relaunch_updated_exe(target_exe, relaunch_arg, de_elevate_relaunch)
 }
 
 #[cfg(windows)]
@@ -1149,6 +1408,8 @@ fn copy_and_verify_staged_file(
     dst: &Path,
     expected_sha256: Option<&str>,
     allow_delete_share: bool,
+    kind: StagedKind,
+    min_bytes: u64,
 ) -> Result<(), String> {
     reject_symlink_path(src, "Небезопасный исходный путь").map_err(|e| e.to_string())?;
     reject_symlink_path(dst, "Небезопасный целевой путь").map_err(|e| e.to_string())?;
@@ -1182,7 +1443,7 @@ fn copy_and_verify_staged_file(
     if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err("Отклонён staged-файл с атрибутом reparse point / символической ссылки.".into());
     }
-    if meta.len() < MIN_EXE_BYTES || meta.len() > MAX_EXE_BYTES {
+    if meta.len() < min_bytes || meta.len() > MAX_EXE_BYTES {
         return Err("Размер staged-файла обновления вне допустимых пределов.".into());
     }
 
@@ -1227,11 +1488,18 @@ fn copy_and_verify_staged_file(
             .map_err(|e| format!("Ошибка записи обновления: {}", e))?;
     }
 
-    if total_bytes < MIN_EXE_BYTES {
+    if total_bytes < min_bytes {
         return Err("Файл обновления слишком мал и повреждён.".into());
     }
-    if !is_valid_pe64_bytes(&header_buf) {
-        return Err("Файл обновления повреждён (неверный заголовок PE64).".into());
+    let header_ok = match kind {
+        StagedKind::RawExe => is_valid_pe64_bytes(&header_buf),
+        StagedKind::PortableZip => is_valid_zip_bytes(&header_buf),
+    };
+    if !header_ok {
+        return Err(match kind {
+            StagedKind::PortableZip => "Файл обновления повреждён (неверный заголовок ZIP).".into(),
+            StagedKind::RawExe => "Файл обновления повреждён (неверный заголовок PE64).".into(),
+        });
     }
 
     if let (Some(expected_hex), Some(h)) = (expected_sha256, hasher) {
@@ -1371,13 +1639,27 @@ fn download_and_verify_release(
     let sha_bytes = winhttp_get_bytes(sha_url, MAX_SHA256_FILE_BYTES, false)?;
     let sha_text = decode_checksum_text(&sha_bytes)?;
     let expected_sha256 = parse_sha256_for_asset(&sha_text, &rel.exe_name)
-        .ok_or_else(|| "Не удалось найти хеш SHA-256 для скачиваемого .exe.".to_string())?;
+        .ok_or_else(|| "Не удалось найти хеш SHA-256 для скачиваемого файла обновления.".to_string())?;
 
-    let staged_path = stage_dir.join(format!(
-        "easilith_update_{}_{}.exe",
-        std::process::id(),
-        unix_secs_now()
-    ));
+    let asset_lower = rel.exe_name.to_ascii_lowercase();
+    let staged_kind = if is_portable_zip_asset_name(&asset_lower) {
+        StagedKind::PortableZip
+    } else {
+        StagedKind::RawExe
+    };
+    let staged_name = match staged_kind {
+        StagedKind::PortableZip => format!(
+            "easilith_update_portable_{}_{}.zip",
+            std::process::id(),
+            unix_secs_now()
+        ),
+        StagedKind::RawExe => format!(
+            "easilith_update_{}_{}.exe",
+            std::process::id(),
+            unix_secs_now()
+        ),
+    };
+    let staged_path = stage_dir.join(staged_name);
     let _ = fs::remove_file(&staged_path);
 
     let mut hasher = Sha256Hasher::new()?;
@@ -1414,16 +1696,19 @@ fn download_and_verify_release(
         ));
     }
 
-    let is_pe64 = match verify_pe64_file(&staged_path) {
+    let header_ok = match verify_staged_file_header(&staged_path, staged_kind) {
         Ok(ok) => ok,
         Err(err) => {
             let _ = fs::remove_file(&staged_path);
             return Err(err);
         }
     };
-    if !is_pe64 {
+    if !header_ok {
         let _ = fs::remove_file(&staged_path);
-        return Err("Скачанный файл не является корректным 64-битным приложением Windows.".into());
+        return Err(match staged_kind {
+            StagedKind::PortableZip => "Скачанный файл не является корректным ZIP-архивом.".into(),
+            StagedKind::RawExe => "Скачанный файл не является корректным 64-битным приложением Windows.".into(),
+        });
     }
 
     Ok((staged_path, expected_sha256))
@@ -2125,7 +2410,16 @@ pub(crate) fn is_valid_pe64_bytes(header: &[u8]) -> bool {
     machine == 0x8664 // IMAGE_FILE_MACHINE_AMD64
 }
 
-fn verify_pe64_file(path: &Path) -> Result<bool, String> {
+pub(crate) fn is_valid_zip_bytes(header: &[u8]) -> bool {
+    header.len() >= 4 && header[..4] == [0x50, 0x4B, 0x03, 0x04]
+}
+
+pub(crate) fn is_portable_zip_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("easilith") && lower.contains("portable") && lower.ends_with(".zip")
+}
+
+fn verify_staged_file_header(path: &Path, kind: StagedKind) -> Result<bool, String> {
     let mut file = File::open(path)
         .map_err(|e| format!("Не удалось открыть файл для проверки заголовка: {}", e))?;
     let meta = file
@@ -2139,7 +2433,10 @@ fn verify_pe64_file(path: &Path) -> Result<bool, String> {
         .read(&mut header)
         .map_err(|e| format!("Ошибка чтения заголовка файла: {}", e))?;
     header.truncate(n);
-    Ok(is_valid_pe64_bytes(&header))
+    Ok(match kind {
+        StagedKind::RawExe => is_valid_pe64_bytes(&header),
+        StagedKind::PortableZip => is_valid_zip_bytes(&header),
+    })
 }
 
 pub(crate) fn normalize_version_str(raw: &str) -> String {
@@ -2182,25 +2479,28 @@ pub(crate) fn is_newer_version(remote: &str, current: &str) -> bool {
 pub(crate) fn select_release_assets(
     assets: &[ReleaseAsset],
 ) -> Option<(&ReleaseAsset, Option<&ReleaseAsset>)> {
-    let exe_candidates: Vec<&ReleaseAsset> = assets
+    let pkg_candidates: Vec<&ReleaseAsset> = assets
         .iter()
         .filter(|a| {
             let lower = a.name.to_ascii_lowercase();
-            lower.ends_with(".exe") && a.size >= MIN_EXE_BYTES && a.size <= MAX_EXE_BYTES
+            let valid_ext = lower.ends_with(".exe") || is_portable_zip_asset_name(&lower);
+            valid_ext && a.size >= MIN_EXE_BYTES && a.size <= MAX_EXE_BYTES
         })
         .collect();
 
-    if exe_candidates.is_empty() {
+    if pkg_candidates.is_empty() {
         return None;
     }
 
-    let exe = exe_candidates
+    let pkg = pkg_candidates
         .iter()
         .copied()
         .max_by_key(|a| {
             let lower = a.name.to_ascii_lowercase();
             let mut score = 0i32;
-            if lower == "easilith.exe" {
+            if is_portable_zip_asset_name(&lower) {
+                score += 300;
+            } else if lower == "easilith.exe" {
                 score += 100;
             } else if lower.starts_with("easilith") {
                 score += 50;
@@ -2214,13 +2514,16 @@ pub(crate) fn select_release_assets(
             score
         })?;
 
-    let exe_lower = exe.name.to_ascii_lowercase();
-    let exe_stem = exe_lower.strip_suffix(".exe").unwrap_or(&exe_lower);
-    let exact_sha = format!("{}.sha256", exe_lower);
-    let exact_sha_txt = format!("{}.sha256.txt", exe_lower);
-    let stem_sha = format!("{}.sha256", exe_stem);
-    let stem_sha_txt = format!("{}.sha256.txt", exe_stem);
-    let single_exe_in_release = exe_candidates.len() == 1;
+    let pkg_lower = pkg.name.to_ascii_lowercase();
+    let pkg_stem = pkg_lower
+        .strip_suffix(".exe")
+        .or_else(|| pkg_lower.strip_suffix(".zip"))
+        .unwrap_or(&pkg_lower);
+    let exact_sha = format!("{}.sha256", pkg_lower);
+    let exact_sha_txt = format!("{}.sha256.txt", pkg_lower);
+    let stem_sha = format!("{}.sha256", pkg_stem);
+    let stem_sha_txt = format!("{}.sha256.txt", pkg_stem);
+    let single_pkg_in_release = pkg_candidates.len() == 1;
     let is_manifest_name = |lower: &str| {
         matches!(
             lower,
@@ -2250,7 +2553,7 @@ pub(crate) fn select_release_assets(
                 || lower == stem_sha
                 || lower == stem_sha_txt
                 || is_manifest_name(&lower)
-                || (single_exe_in_release && all_sha_candidates.len() == 1)
+                || (single_pkg_in_release && all_sha_candidates.len() == 1)
         })
         .max_by_key(|a| {
             let lower = a.name.to_ascii_lowercase();
@@ -2265,7 +2568,7 @@ pub(crate) fn select_release_assets(
             }
         });
 
-    Some((exe, sha_asset))
+    Some((pkg, sha_asset))
 }
 
 pub(crate) fn decode_checksum_text(bytes: &[u8]) -> Result<String, String> {
@@ -2420,7 +2723,7 @@ pub(crate) fn parse_github_release_json(json_str: &str) -> Result<ReleaseInfo, S
     }
 
     let (exe, sha) = select_release_assets(&assets).ok_or_else(|| {
-        "В последнем релизе GitHub не найден подходящий .exe-файл.".to_string()
+        "В последнем релизе GitHub не найден подходящий файл обновления (.zip / .exe).".to_string()
     })?;
 
     Ok(ReleaseInfo {
@@ -2969,5 +3272,42 @@ mod tests {
         pe[0x85] = 0x86;
         assert!(is_valid_pe64_bytes(&pe));
         assert!(!is_valid_pe64_bytes(b"<html>404</html>"));
+        assert!(is_valid_zip_bytes(b"PK\x03\x04\x14\x00"));
+        assert!(!is_valid_zip_bytes(b"MZ\x90\x00"));
+    }
+
+    #[test]
+    fn select_portable_zip_preferred_over_exe() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "easilith.exe".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.3.0/easilith.exe".into(),
+                size: 3_000_000,
+            },
+            ReleaseAsset {
+                name: "easilith.exe.sha256".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.3.0/easilith.exe.sha256".into(),
+                size: 85,
+            },
+            ReleaseAsset {
+                name: "Easilith-Portable-1.3.0.zip".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.3.0/Easilith-Portable-1.3.0.zip".into(),
+                size: 2_500_000,
+            },
+            ReleaseAsset {
+                name: "Easilith-Portable-1.3.0.zip.sha256".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.3.0/Easilith-Portable-1.3.0.zip.sha256".into(),
+                size: 98,
+            },
+        ];
+
+        let (port, port_sha) = select_release_assets(&assets).expect("must pick portable zip");
+        assert_eq!(port.name, "Easilith-Portable-1.3.0.zip");
+        assert_eq!(
+            port_sha.map(|s| s.name.as_str()),
+            Some("Easilith-Portable-1.3.0.zip.sha256")
+        );
+        assert!(is_portable_zip_asset_name("Easilith-Portable-1.3.0.zip"));
+        assert!(!is_portable_zip_asset_name("source.zip"));
     }
 }

@@ -73,6 +73,8 @@ static PICKER_CLASSES_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// (checked strictly before any `OpenProcess(PROCESS_TERMINATE)` call).
 const BUILT_IN_PROTECTED_EXES: &[&str] = &[
     "easilith.exe",
+    "easilith-editor.exe",
+    "easilith-viewer.exe",
     "explorer.exe",
     "dwm.exe",
     "csrss.exe",

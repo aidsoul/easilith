@@ -1105,7 +1105,7 @@ fn confirm_power_dialog(title: &str, body: &str) -> bool {
 fn spawn_easilith_tool(arg: &'static str, delay_ms: u64) -> Result<(), &'static str> {
     use std::process::{Command, Stdio};
 
-    let exe = std::env::current_exe().map_err(|_| "Не удалось найти easilith.exe")?;
+    let exe = crate::ui_common::resolve_app_exe().map_err(|_| "Не удалось найти easilith.exe")?;
     let log = crate::diag_log::is_file_logging_enabled();
     if delay_ms == 0 {
         let mut cmd = Command::new(exe);

@@ -244,7 +244,7 @@ pub fn close_active_toast() {
 /// Spawns an isolated ephemeral `--toast` child process from the daemon so zero UI/GDI
 /// pages are allocated in the resident background process.
 pub fn notify_background_toast(spec: &ToastSpec) {
-    let Ok(exe_path) = std::env::current_exe() else {
+    let Ok(exe_path) = crate::ui_common::resolve_app_exe() else {
         return;
     };
     let title = sanitize_arg_text(&spec.title, 120, false);
@@ -1210,7 +1210,7 @@ pub fn run_toast_blocking(mut spec: ToastSpec) {
             }
         };
         if !focused_existing {
-            if let Ok(exe_path) = std::env::current_exe() {
+            if let Ok(exe_path) = crate::ui_common::resolve_app_exe() {
                 let mut cmd = Command::new(exe_path);
                 cmd.arg("--settings");
                 if open_updates {

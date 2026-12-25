@@ -132,6 +132,8 @@ pub fn list_running_window_exes() -> Vec<String> {
     let self_exe = crate::process_killer::current_exe_filename();
     exes.sort_by_key(|s| {
         let is_self = s.eq_ignore_ascii_case("easilith.exe")
+            || s.eq_ignore_ascii_case("easilith-editor.exe")
+            || s.eq_ignore_ascii_case("easilith-viewer.exe")
             || self_exe.is_some_and(|cur| s.eq_ignore_ascii_case(cur));
         (is_self, s.to_ascii_lowercase())
     });

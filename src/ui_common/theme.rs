@@ -268,14 +268,93 @@ pub fn unpack_lparam_coords(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-/// Loads the shared Win32 `.exe` icon resource for `kind` (`1` = Main, `2` = Editor, `3` = Viewer)
-/// at `size x size`. Returned handle is shared (`LR_SHARED`) and must NOT be destroyed via `DestroyIcon`.
+pub const APP_EXE_NAME: &str = "easilith.exe";
+pub const EDITOR_EXE_NAME: &str = "easilith-editor.exe";
+pub const VIEWER_EXE_NAME: &str = "easilith-viewer.exe";
+
+/// Resolves a sibling executable (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe`)
+/// inside the same directory as the currently running process executable, verifying the target
+/// is not a symlink or reparse point. Falls back to `std::env::current_exe()` only when resolving
+/// `APP_EXE_NAME` fails to locate the sibling.
+pub fn resolve_sibling_exe(file_name: &str) -> std::io::Result<std::path::PathBuf> {
+    let cur = std::env::current_exe()?;
+    let cur_is_same = cur
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(file_name));
+    if cur_is_same {
+        crate::config::reject_symlink_path(&cur, "Исполняемый файл является символической ссылкой")?;
+        return Ok(cur);
+    }
+    if let Some(dir) = cur.parent() {
+        let candidate = dir.join(file_name);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            crate::config::reject_symlink_path(
+                &candidate,
+                "Исполняемый файл является символической ссылкой",
+            )?;
+            return Ok(candidate);
+        }
+    }
+    if file_name.eq_ignore_ascii_case(APP_EXE_NAME) {
+        let is_other_sibling = cur
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case(EDITOR_EXE_NAME) || n.eq_ignore_ascii_case(VIEWER_EXE_NAME)
+            });
+        if !is_other_sibling {
+            crate::config::reject_symlink_path(
+                &cur,
+                "Исполняемый файл является символической ссылкой",
+            )?;
+            return Ok(cur);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("Не найден файл {} рядом с программой", file_name),
+    ))
+}
+
+pub fn resolve_app_exe() -> std::io::Result<std::path::PathBuf> {
+    resolve_sibling_exe(APP_EXE_NAME)
+}
+
+pub fn resolve_editor_exe() -> std::io::Result<std::path::PathBuf> {
+    resolve_sibling_exe(EDITOR_EXE_NAME)
+}
+
+pub fn resolve_viewer_exe() -> std::io::Result<std::path::PathBuf> {
+    resolve_sibling_exe(VIEWER_EXE_NAME)
+}
+
+/// Maps `kind` to the PE `RT_GROUP_ICON` resource ID embedded in the currently running binary:
+/// - `easilith-editor.exe`: ID `1` is `AppIconKind::Editor`
+/// - `easilith-viewer.exe`: ID `1` is `AppIconKind::Viewer`
+/// - `easilith.exe`: ID `1` = Main, `2` = Editor, `3` = Viewer
+pub fn process_icon_resource_id(kind: AppIconKind) -> u16 {
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
+            if name.eq_ignore_ascii_case(EDITOR_EXE_NAME) && kind == AppIconKind::Editor {
+                return 1;
+            }
+            if name.eq_ignore_ascii_case(VIEWER_EXE_NAME) && kind == AppIconKind::Viewer {
+                return 1;
+            }
+        }
+    }
+    kind.resource_id()
+}
+
+/// Loads the shared Win32 `.exe` icon resource for `kind` at `size x size`.
+/// Returned handle is shared (`LR_SHARED`) and must NOT be destroyed via `DestroyIcon`.
 pub unsafe fn load_shared_module_hicon(
     hinstance: HINSTANCE,
     kind: AppIconKind,
     size: i32,
 ) -> HICON {
-    let res_id = kind.resource_id() as usize;
+    let res_id = process_icon_resource_id(kind) as usize;
     if let Ok(handle) = LoadImageW(
         hinstance,
         PCWSTR(res_id as *const u16),

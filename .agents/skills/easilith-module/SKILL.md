@@ -58,7 +58,7 @@ Every Easilith module MUST touch these layers in order:
    - Implement `draw_<module>_shapes(...)` and `draw_<module>_text(...)`, wire them into `paint_inline_module(...)`, add hit-testing in `InlineModuleView::hit_test(...)` (and hover tooltips in `InlineModuleView::tooltip_at(...)` if needed), and handle clicks in `InlineModuleView::handle_click(...)` (plus `WM_MOUSEWHEEL` / `WM_KEYDOWN` / modal dialogs in `src/settings_ui/mod.rs` if needed).
    - The common chrome in `paint_inline_module` automatically renders the `"Назад"` button, title/subtitle header, master enable toggle with live RAM/status badge, status line, and the `"По умолчанию"` footer button.
    - Every control change applies immediately via `core.apply_config_immediately(...)`; UI updates repaint via `invalidate_all_windows(&core)`.
-   - If the module also needs a heavy standalone viewer/browser/editor/capture window (like `--history`, `--viewer`, `--editor` / `--shot-editor`, `--shot-*`, `--color-picker`, `--kill-pick`), run it as a separate ephemeral child process via `src/main.rs`.
+   - If the module also needs a heavy standalone viewer/browser/editor/capture window (like `--history`, `--viewer`, `--editor` / `--shot-editor`, `--shot-*`, `--color-picker`, `--kill-pick`), run it as a separate ephemeral child process via `src/lib.rs` (or its dedicated thin launcher under `bins/`).
 
 4. **`src/settings_ui/tabs/{sidebar,category,system}.rs`:**
    - Because category views iterate over `MODULE_REGISTRY` filtered by `ModuleCategory` and sidebar search query, the new module automatically appears in the sidebar counts and category list (`name + live status dot & subtitle + master switch + chevron`).
