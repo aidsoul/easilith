@@ -2,7 +2,7 @@
 ; Built by .github/workflows/release.yml via: iscc /DMyAppVersion=X.Y.Z installer/easilith.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.1"
+  #define MyAppVersion "1.5.0"
 #endif
 
 #define MyAppName "Easilith"
@@ -74,9 +74,23 @@ english.LaunchApp=Launch Easilith after installation
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--post-update"; Flags: nowait runasoriginaluser; Check: ShouldPostUpdate
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--post-update-settings"; Flags: nowait runasoriginaluser; Check: ShouldPostUpdateSettings
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.old"
 Type: files; Name: "{app}\*.old.*"
 Type: files; Name: "{app}\.easilith_new_*.tmp"
+Type: files; Name: "{app}\.easilith_setup_*.exe"
 Type: files; Name: "{app}\easilith.log"
+
+[Code]
+function ShouldPostUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:EASILITH_POST_UPDATE|0}') = '1';
+end;
+
+function ShouldPostUpdateSettings: Boolean;
+begin
+  Result := ExpandConstant('{param:EASILITH_POST_UPDATE|0}') = 'settings';
+end;

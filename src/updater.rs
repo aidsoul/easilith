@@ -518,6 +518,7 @@ pub fn cleanup_stale_update_artifacts() {
                 cleanup_temp_files_in_dir_ci(dir, &old_prefix);
             }
             cleanup_temp_files_in_dir(dir, ".easilith_new_");
+            cleanup_temp_files_in_dir(dir, ".easilith_setup_");
         }
     }
     if let Some(stage_dir) = resolve_update_staging_dir() {
@@ -834,6 +835,7 @@ fn is_legacy_staged_self(path: &Path) -> bool {
 enum StagedKind {
     RawExe,
     PortableZip,
+    InstallerExe,
 }
 
 fn classify_staged_path(path: &Path) -> Option<StagedKind> {
@@ -842,9 +844,39 @@ fn classify_staged_path(path: &Path) -> Option<StagedKind> {
         return Some(StagedKind::PortableZip);
     }
     if ext == "exe" {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.starts_with("easilith_update_setup_")
+            || name.contains("setup")
+            || name.contains("installer")
+        {
+            return Some(StagedKind::InstallerExe);
+        }
         return Some(StagedKind::RawExe);
     }
     None
+}
+
+fn is_installed_via_inno(dir: &Path) -> bool {
+    let unins_exe = dir.join("unins000.exe");
+    let unins_dat = dir.join("unins000.dat");
+    let is_regular_non_symlink = |p: &Path| -> bool {
+        reject_symlink_path(p, "symlink").is_ok()
+            && fs::symlink_metadata(p)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+    };
+    is_regular_non_symlink(&unins_exe) && is_regular_non_symlink(&unins_dat)
+}
+
+fn is_current_install_inno() -> bool {
+    crate::ui_common::resolve_app_exe()
+        .ok()
+        .and_then(|p| p.parent().map(is_installed_via_inno))
+        .unwrap_or(false)
 }
 
 fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
@@ -920,6 +952,15 @@ fn apply_update_inner(args: &ApplyUpdateArgs) -> Result<(), String> {
                 &staged_exe,
                 target_dir,
                 target_exe,
+                expected_sha256,
+                relaunch_arg,
+                args.de_elevate_relaunch,
+            )?;
+        }
+        StagedKind::InstallerExe => {
+            apply_installer_update(
+                &staged_exe,
+                target_dir,
                 expected_sha256,
                 relaunch_arg,
                 args.de_elevate_relaunch,
@@ -1127,6 +1168,101 @@ fn rollback_swapped_files(swapped: &[(PathBuf, Option<PathBuf>)]) {
             let _ = fs::remove_file(target_path);
         }
     }
+}
+
+fn apply_installer_update(
+    staged_setup: &Path,
+    target_dir: &Path,
+    expected_sha256: Option<&str>,
+    relaunch_arg: &str,
+    de_elevate_relaunch: bool,
+) -> Result<(), String> {
+    let stage_dir = staged_setup
+        .parent()
+        .ok_or_else(|| "Некорректный каталог staged-установщика.".to_string())?;
+    reject_symlink_path(target_dir, "Отклонён каталог установки через символическую ссылку")
+        .map_err(|e| e.to_string())?;
+
+    // When elevated (e.g. Program Files), stage the verified copy inside the admin-protected
+    // `target_dir` to close the pre-exec TOCTOU swap window against non-elevated processes.
+    #[cfg(windows)]
+    let elevated_protected = de_elevate_relaunch && crate::ipc::is_process_elevated();
+    #[cfg(not(windows))]
+    let elevated_protected = {
+        let _ = de_elevate_relaunch;
+        false
+    };
+
+    let verified_setup = if elevated_protected {
+        target_dir.join(format!(".easilith_setup_{}.exe", std::process::id()))
+    } else {
+        stage_dir.join(format!(
+            "easilith_update_verified_setup_{}.exe",
+            std::process::id()
+        ))
+    };
+    reject_symlink_path(&verified_setup, "Отклонён временный установщик через ссылку")
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&verified_setup);
+
+    if let Err(err) = copy_and_verify_staged_file(
+        staged_setup,
+        &verified_setup,
+        expected_sha256,
+        false,
+        StagedKind::InstallerExe,
+        MIN_EXE_BYTES,
+    ) {
+        let _ = fs::remove_file(&verified_setup);
+        return Err(err);
+    }
+
+    let post_update_param = if relaunch_arg == "--post-update-settings" {
+        "/EASILITH_POST_UPDATE=settings"
+    } else {
+        "/EASILITH_POST_UPDATE=1"
+    };
+
+    // Hand off relaunch to Inno Setup (`[Run]` with `runasoriginaluser`) and exit immediately
+    // without waiting so this process does not lock `{app}\easilith.exe` or get killed by
+    // Restart Manager (`/CLOSEAPPLICATIONS`) before relaunching the updated app.
+    let mut cmd = Command::new(&verified_setup);
+    cmd.current_dir(stage_dir)
+        .arg("/VERYSILENT")
+        .arg("/SUPPRESSMSGBOXES")
+        .arg("/NORESTART")
+        .arg("/CLOSEAPPLICATIONS")
+        .arg(post_update_param);
+    #[cfg(windows)]
+    {
+        let dir_str = target_dir.to_string_lossy();
+        let dir_trimmed = dir_str.trim_end_matches(['\\', '/']);
+        cmd.raw_arg(format!("/DIR=\"{}\"", dir_trimmed));
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    cmd.arg(format!("/DIR={}", target_dir.display()));
+
+    if let Err(e) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if reject_symlink_path(&verified_setup, "symlink").is_ok() {
+            let _ = fs::remove_file(&verified_setup);
+        }
+        return Err(format!("Не удалось запустить установщик обновления: {}", e));
+    }
+
+    #[cfg(windows)]
+    if elevated_protected {
+        schedule_delete_on_reboot(&verified_setup);
+    }
+    if reject_symlink_path(staged_setup, "symlink").is_ok() {
+        let _ = fs::remove_file(staged_setup);
+    }
+    Ok(())
 }
 
 fn apply_raw_exe_update(
@@ -1493,11 +1629,15 @@ fn copy_and_verify_staged_file(
     }
     let header_ok = match kind {
         StagedKind::RawExe => is_valid_pe64_bytes(&header_buf),
+        StagedKind::InstallerExe => is_valid_pe_bytes(&header_buf),
         StagedKind::PortableZip => is_valid_zip_bytes(&header_buf),
     };
     if !header_ok {
         return Err(match kind {
             StagedKind::PortableZip => "Файл обновления повреждён (неверный заголовок ZIP).".into(),
+            StagedKind::InstallerExe => {
+                "Файл установщика обновления повреждён (неверный заголовок PE).".into()
+            }
             StagedKind::RawExe => "Файл обновления повреждён (неверный заголовок PE64).".into(),
         });
     }
@@ -1644,12 +1784,19 @@ fn download_and_verify_release(
     let asset_lower = rel.exe_name.to_ascii_lowercase();
     let staged_kind = if is_portable_zip_asset_name(&asset_lower) {
         StagedKind::PortableZip
+    } else if is_installer_asset_name(&asset_lower) {
+        StagedKind::InstallerExe
     } else {
         StagedKind::RawExe
     };
     let staged_name = match staged_kind {
         StagedKind::PortableZip => format!(
             "easilith_update_portable_{}_{}.zip",
+            std::process::id(),
+            unix_secs_now()
+        ),
+        StagedKind::InstallerExe => format!(
+            "easilith_update_setup_{}_{}.exe",
             std::process::id(),
             unix_secs_now()
         ),
@@ -1707,6 +1854,9 @@ fn download_and_verify_release(
         let _ = fs::remove_file(&staged_path);
         return Err(match staged_kind {
             StagedKind::PortableZip => "Скачанный файл не является корректным ZIP-архивом.".into(),
+            StagedKind::InstallerExe => {
+                "Скачанный файл не является корректным установщиком Windows.".into()
+            }
             StagedKind::RawExe => "Скачанный файл не является корректным 64-битным приложением Windows.".into(),
         });
     }
@@ -2410,6 +2560,22 @@ pub(crate) fn is_valid_pe64_bytes(header: &[u8]) -> bool {
     machine == 0x8664 // IMAGE_FILE_MACHINE_AMD64
 }
 
+pub(crate) fn is_valid_pe_bytes(header: &[u8]) -> bool {
+    if header.len() < 0x100 || header[0] != b'M' || header[1] != b'Z' {
+        return false;
+    }
+    let lfanew = u32::from_le_bytes([header[0x3C], header[0x3D], header[0x3E], header[0x3F]]) as usize;
+    if lfanew < 0x40 || lfanew.saturating_add(6) > header.len() {
+        return false;
+    }
+    if &header[lfanew..lfanew + 4] != b"PE\0\0" {
+        return false;
+    }
+    let machine = u16::from_le_bytes([header[lfanew + 4], header[lfanew + 5]]);
+    // Accept AMD64 (0x8664) and x86/I386 (0x014C, used by Inno Setup 6 stubs).
+    matches!(machine, 0x8664 | 0x014C)
+}
+
 pub(crate) fn is_valid_zip_bytes(header: &[u8]) -> bool {
     header.len() >= 4 && header[..4] == [0x50, 0x4B, 0x03, 0x04]
 }
@@ -2417,6 +2583,13 @@ pub(crate) fn is_valid_zip_bytes(header: &[u8]) -> bool {
 pub(crate) fn is_portable_zip_asset_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("easilith") && lower.contains("portable") && lower.ends_with(".zip")
+}
+
+pub(crate) fn is_installer_asset_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("easilith")
+        && lower.ends_with(".exe")
+        && (lower.contains("setup") || lower.contains("installer"))
 }
 
 fn verify_staged_file_header(path: &Path, kind: StagedKind) -> Result<bool, String> {
@@ -2435,6 +2608,7 @@ fn verify_staged_file_header(path: &Path, kind: StagedKind) -> Result<bool, Stri
     header.truncate(n);
     Ok(match kind {
         StagedKind::RawExe => is_valid_pe64_bytes(&header),
+        StagedKind::InstallerExe => is_valid_pe_bytes(&header),
         StagedKind::PortableZip => is_valid_zip_bytes(&header),
     })
 }
@@ -2476,17 +2650,27 @@ pub(crate) fn is_newer_version(remote: &str, current: &str) -> bool {
     r > c
 }
 
+#[cfg(test)]
 pub(crate) fn select_release_assets(
     assets: &[ReleaseAsset],
+) -> Option<(&ReleaseAsset, Option<&ReleaseAsset>)> {
+    select_release_assets_for(assets, false)
+}
+
+pub(crate) fn select_release_assets_for(
+    assets: &[ReleaseAsset],
+    prefer_installer: bool,
 ) -> Option<(&ReleaseAsset, Option<&ReleaseAsset>)> {
     let pkg_candidates: Vec<&ReleaseAsset> = assets
         .iter()
         .filter(|a| {
             let lower = a.name.to_ascii_lowercase();
-            let is_installer_exe =
+            let is_named_installer = is_installer_asset_name(&lower);
+            let is_generic_setup_exe =
                 lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"));
-            let valid_ext =
-                (lower.ends_with(".exe") && !is_installer_exe) || is_portable_zip_asset_name(&lower);
+            let valid_ext = is_portable_zip_asset_name(&lower)
+                || (prefer_installer && is_named_installer)
+                || (lower.ends_with(".exe") && !is_generic_setup_exe);
             valid_ext && a.size >= MIN_EXE_BYTES && a.size <= MAX_EXE_BYTES
         })
         .collect();
@@ -2501,7 +2685,9 @@ pub(crate) fn select_release_assets(
         .max_by_key(|a| {
             let lower = a.name.to_ascii_lowercase();
             let mut score = 0i32;
-            if is_portable_zip_asset_name(&lower) {
+            if prefer_installer && is_installer_asset_name(&lower) {
+                score += 400;
+            } else if is_portable_zip_asset_name(&lower) {
                 score += 300;
             } else if lower == "easilith.exe" {
                 score += 100;
@@ -2725,9 +2911,11 @@ pub(crate) fn parse_github_release_json(json_str: &str) -> Result<ReleaseInfo, S
         }
     }
 
-    let (exe, sha) = select_release_assets(&assets).ok_or_else(|| {
-        "В последнем релизе GitHub не найден подходящий файл обновления (.zip / .exe).".to_string()
-    })?;
+    let (exe, sha) =
+        select_release_assets_for(&assets, is_current_install_inno()).ok_or_else(|| {
+            "В последнем релизе GitHub не найден подходящий файл обновления (.zip / .exe)."
+                .to_string()
+        })?;
 
     Ok(ReleaseInfo {
         tag_name,
@@ -3319,5 +3507,57 @@ mod tests {
             size: 3_200_000,
         }];
         assert!(select_release_assets(&setup_only).is_none());
+    }
+
+    #[test]
+    fn select_installer_when_inno_installed_and_pe32_valid() {
+        let mut pe32 = vec![0u8; 0x120];
+        pe32[0] = b'M';
+        pe32[1] = b'Z';
+        pe32[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe32[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe32[0x84] = 0x4C;
+        pe32[0x85] = 0x01; // I386 (Inno Setup 6 stub)
+        assert!(is_valid_pe_bytes(&pe32));
+        assert!(!is_valid_pe64_bytes(&pe32));
+
+        let assets = vec![
+            ReleaseAsset {
+                name: "Easilith-Portable-1.4.1.zip".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.4.1/Easilith-Portable-1.4.1.zip".into(),
+                size: 2_500_000,
+            },
+            ReleaseAsset {
+                name: "Easilith-Portable-1.4.1.zip.sha256".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.4.1/Easilith-Portable-1.4.1.zip.sha256".into(),
+                size: 98,
+            },
+            ReleaseAsset {
+                name: "Easilith-Setup-1.4.1.exe".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.4.1/Easilith-Setup-1.4.1.exe".into(),
+                size: 3_200_000,
+            },
+            ReleaseAsset {
+                name: "Easilith-Setup-1.4.1.exe.sha256".into(),
+                download_url: "https://github.com/aidsoul/easilith/releases/download/v1.4.1/Easilith-Setup-1.4.1.exe.sha256".into(),
+                size: 95,
+            },
+        ];
+
+        let (setup, setup_sha) =
+            select_release_assets_for(&assets, true).expect("must pick setup exe for inno install");
+        assert_eq!(setup.name, "Easilith-Setup-1.4.1.exe");
+        assert_eq!(
+            setup_sha.map(|s| s.name.as_str()),
+            Some("Easilith-Setup-1.4.1.exe.sha256")
+        );
+
+        let (port, port_sha) =
+            select_release_assets_for(&assets, false).expect("must pick portable zip");
+        assert_eq!(port.name, "Easilith-Portable-1.4.1.zip");
+        assert_eq!(
+            port_sha.map(|s| s.name.as_str()),
+            Some("Easilith-Portable-1.4.1.zip.sha256")
+        );
     }
 }
