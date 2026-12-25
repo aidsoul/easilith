@@ -74,7 +74,7 @@ fn build_manifest(identity_name: &str, description: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.4.0.0" processorArchitecture="*" name="{identity_name}" type="win32"/>
+  <assemblyIdentity version="1.4.1.0" processorArchitecture="*" name="{identity_name}" type="win32"/>
   <description>{description}</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

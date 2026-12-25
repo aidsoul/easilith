@@ -2483,7 +2483,10 @@ pub(crate) fn select_release_assets(
         .iter()
         .filter(|a| {
             let lower = a.name.to_ascii_lowercase();
-            let valid_ext = lower.ends_with(".exe") || is_portable_zip_asset_name(&lower);
+            let is_installer_exe =
+                lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"));
+            let valid_ext =
+                (lower.ends_with(".exe") && !is_installer_exe) || is_portable_zip_asset_name(&lower);
             valid_ext && a.size >= MIN_EXE_BYTES && a.size <= MAX_EXE_BYTES
         })
         .collect();
@@ -3309,5 +3312,12 @@ mod tests {
         );
         assert!(is_portable_zip_asset_name("Easilith-Portable-1.3.0.zip"));
         assert!(!is_portable_zip_asset_name("source.zip"));
+
+        let setup_only = vec![ReleaseAsset {
+            name: "Easilith-Setup-1.4.0.exe".into(),
+            download_url: "https://github.com/aidsoul/easilith/releases/download/v1.4.0/Easilith-Setup-1.4.0.exe".into(),
+            size: 3_200_000,
+        }];
+        assert!(select_release_assets(&setup_only).is_none());
     }
 }

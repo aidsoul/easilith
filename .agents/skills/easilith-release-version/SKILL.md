@@ -57,4 +57,4 @@ Before tagging a release, verify that any changes since the last tag are reflect
   - Copyright (`Авторские права`): `Copyright (C) 2026 AidSoul`
   - Language (`Язык`): `Русский (Россия)`
 - [ ] Daemon starts cleanly, stays at 3–6 MB RAM and `0.0%` idle CPU, and `--settings` opens and closes cleanly.
-- [ ] Publish GitHub Release `vX.Y.Z` with `Easilith-Portable-X.Y.Z.zip` (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe`, `easilith_core.dll`) and `Easilith-Portable-X.Y.Z.zip.sha256` for `src/updater.rs` verification.
+- [ ] Publish GitHub Release `vX.Y.Z` with `Easilith-Portable-X.Y.Z.zip` (`easilith.exe`, `easilith-editor.exe`, `easilith-viewer.exe`, `easilith_core.dll`), `Easilith-Setup-X.Y.Z.exe` (built from `installer/easilith.iss`), and their `.sha256` files for `src/updater.rs` verification.
