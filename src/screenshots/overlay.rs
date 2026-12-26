@@ -22,18 +22,52 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HCURSOR,
-    HWND_TOPMOST, IDC_CROSS, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA,
+    HCURSOR, HWND_TOPMOST, IDC_CROSS, MSG, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
+
+#[link(name = "user32")]
+extern "system" {
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+}
+
+unsafe fn force_overlay_foreground(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    if SetForegroundWindow(hwnd).as_bool() {
+        let _ = SetFocus(hwnd);
+        return;
+    }
+
+    let fg = GetForegroundWindow();
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let attached =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+
+    if attached {
+        let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+    }
+}
 
 #[inline]
 const fn colorref_to_argb(c: COLORREF) -> u32 {
@@ -62,6 +96,8 @@ const LOUPE_GRID_ROWS: i32 = 11; // odd count so exact center pixel is highlight
 const LOUPE_HALF_COLS: i32 = LOUPE_GRID_COLS / 2;
 const LOUPE_HALF_ROWS: i32 = LOUPE_GRID_ROWS / 2;
 const LOUPE_CARD_ALPHA: u32 = 246;
+const TIMER_COPIED_FEEDBACK: usize = 1;
+const COPIED_FEEDBACK_MS: u64 = 1600;
 
 static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -977,7 +1013,7 @@ pub(crate) fn run_selection_overlay(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
             PCWSTR::null(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             x,
             y,
             w,
@@ -992,19 +1028,7 @@ pub(crate) fn run_selection_overlay(
         };
 
         set_active_overlay_hwnd(hwnd.0 as isize);
-
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(hwnd);
+        force_overlay_foreground(hwnd, x, y, w, h);
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();
@@ -1071,7 +1095,7 @@ pub(crate) fn run_color_picker_overlay(frozen_frame: CapturedFrame) -> Option<St
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class_name,
             PCWSTR::null(),
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP,
             x,
             y,
             w,
@@ -1086,19 +1110,7 @@ pub(crate) fn run_color_picker_overlay(frozen_frame: CapturedFrame) -> Option<St
         };
 
         set_active_overlay_hwnd(hwnd.0 as isize);
-
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(hwnd);
+        force_overlay_foreground(hwnd, x, y, w, h);
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();
@@ -1226,7 +1238,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let pick_and_close = if let Ok(mut state) = state_cell.try_borrow_mut() {
+            let (copy_text, should_capture) = if let Ok(mut state) = state_cell.try_borrow_mut() {
                 let (mx, my) = unpack_lparam_coords(lparam);
                 state.mouse_x = mx.clamp(0, state.width.saturating_sub(1));
                 state.mouse_y = my.clamp(0, state.height.saturating_sub(1));
@@ -1239,30 +1251,38 @@ unsafe extern "system" fn overlay_wnd_proc(
                     } else {
                         format!("#{:02X}{:02X}{:02X}", r, g, b)
                     };
-                    if io::copy_text_to_clipboard(&text) {
-                        state.picked_color = Some(text);
-                        state.cancelled = false;
-                    }
-                    true
+                    (Some(text), false)
                 } else {
                     state.press_x = state.mouse_x;
                     state.press_y = state.mouse_y;
                     state.lmb_down = true;
                     state.dragging = false;
-                    false
+                    (None, true)
                 }
             } else {
-                false
+                (None, false)
             };
-            if pick_and_close {
+            if let Some(text) = copy_text {
+                if io::copy_text_to_clipboard(&text) {
+                    let ptr_now =
+                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverlayState>;
+                    if !ptr_now.is_null() {
+                        if let Ok(mut state) = (*ptr_now).try_borrow_mut() {
+                            state.picked_color = Some(text);
+                            state.cancelled = false;
+                        }
+                    }
+                }
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
-            SetCapture(hwnd);
+            if should_capture {
+                SetCapture(hwnd);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let release_capture = state_cell
+            let had_press = state_cell
                 .try_borrow_mut()
                 .ok()
                 .map(|mut state| {
@@ -1274,9 +1294,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 })
                 .unwrap_or(false);
-            if release_capture {
-                let _ = ReleaseCapture();
+            if !had_press {
+                return LRESULT(0);
             }
+            let _ = ReleaseCapture();
 
             let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverlayState>;
             if ptr_now.is_null() {
@@ -1284,6 +1305,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             let (should_destroy, need_repaint) =
                 if let Ok(mut state) = (*ptr_now).try_borrow_mut() {
+                    if state.color_picker_only {
+                        (false, false)
+                    } else {
                     let (mx, my) = unpack_lparam_coords(lparam);
                     state.mouse_x = mx.clamp(0, state.width.saturating_sub(1));
                     state.mouse_y = my.clamp(0, state.height.saturating_sub(1));
@@ -1367,6 +1391,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             (false, false)
                         }
                     }
+                    }
                 } else {
                     (false, false)
                 };
@@ -1419,8 +1444,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
-            let (should_destroy, need_repaint) = if let Ok(mut state) = state_cell.try_borrow_mut()
-            {
+            let mut copy_req: Option<(String, bool)> = None;
+            let need_repaint = if let Ok(mut state) = state_cell.try_borrow_mut() {
+                let is_repeat = (lparam.0 & (1 << 30)) != 0;
                 if vk == b'C' as u16 || (state.color_picker_only && vk == 0x0D /* VK_RETURN */) {
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let (r, g, b) = state.sample_rgb(state.mouse_x, state.mouse_y);
@@ -1430,42 +1456,107 @@ unsafe extern "system" fn overlay_wnd_proc(
                     } else {
                         format!("#{:02X}{:02X}{:02X}", r, g, b)
                     };
-                    if io::copy_text_to_clipboard(&text) {
-                        if state.color_picker_only {
-                            state.picked_color = Some(text);
-                            state.cancelled = false;
-                            (true, false)
-                        } else {
-                            state.color_copied_feedback =
-                                Some((text, Instant::now() + Duration::from_millis(1600)));
-                            state.show_loupe = true;
-                            (false, true)
-                        }
-                    } else {
-                        (false, false)
-                    }
-                } else if vk == VK_TAB.0 {
+                    copy_req = Some((text, state.color_picker_only));
+                    false
+                } else if vk == VK_TAB.0 && !is_repeat {
                     state.prefer_rgb_format = !state.prefer_rgb_format;
-                    (false, true)
-                } else if vk == b'L' as u16 && !state.color_picker_only {
+                    true
+                } else if vk == b'L' as u16 && !state.color_picker_only && !is_repeat {
                     state.show_loupe = !state.show_loupe;
-                    (false, true)
+                    true
                 } else {
-                    (false, false)
+                    false
                 }
             } else {
-                (false, false)
+                false
             };
-            if should_destroy {
-                let _ = DestroyWindow(hwnd);
+
+            if let Some((text, picker_only)) = copy_req {
+                if io::copy_text_to_clipboard(&text) {
+                    let ptr_now =
+                        GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverlayState>;
+                    if !ptr_now.is_null() {
+                        let (should_destroy, repaint_after) =
+                            if let Ok(mut state) = (*ptr_now).try_borrow_mut() {
+                                if picker_only {
+                                    state.picked_color = Some(text);
+                                    state.cancelled = false;
+                                    (true, false)
+                                } else {
+                                    state.color_copied_feedback = Some((
+                                        text,
+                                        Instant::now() + Duration::from_millis(COPIED_FEEDBACK_MS),
+                                    ));
+                                    state.show_loupe = true;
+                                    (false, true)
+                                }
+                            } else {
+                                (false, false)
+                            };
+                        if should_destroy {
+                            let _ = DestroyWindow(hwnd);
+                        } else if repaint_after {
+                            let _ = SetTimer(
+                                hwnd,
+                                TIMER_COPIED_FEEDBACK,
+                                (COPIED_FEEDBACK_MS as u32) + 50,
+                                None,
+                            );
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
             } else if need_repaint {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TIMER_COPIED_FEEDBACK {
+                let _ = KillTimer(hwnd, TIMER_COPIED_FEEDBACK);
+                let dirty = if let Ok(mut state) = state_cell.try_borrow_mut() {
+                    if state.color_copied_feedback.is_some() {
+                        state.color_copied_feedback = None;
+                        Some(state.last_loupe_rect.map(|r| RECT {
+                            left: (r.left - 1).clamp(0, state.width),
+                            top: (r.top - 1).clamp(0, state.height),
+                            right: (r.right + 1).clamp(0, state.width),
+                            bottom: (r.bottom + 1).clamp(0, state.height),
+                        }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(opt_r) = dirty {
+                    match opt_r {
+                        Some(r) => {
+                            let _ = InvalidateRect(hwnd, Some(&r), false);
+                        }
+                        None => {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED => {
-            if let Ok(mut state) = state_cell.try_borrow_mut() {
-                state.lmb_down = false;
+            let need_repaint = if let Ok(mut state) = state_cell.try_borrow_mut() {
+                if state.lmb_down {
+                    state.lmb_down = false;
+                    let was_dragging = state.dragging;
+                    state.dragging = false;
+                    was_dragging
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if need_repaint {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1477,6 +1568,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_COPIED_FEEDBACK);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);
             LRESULT(0)

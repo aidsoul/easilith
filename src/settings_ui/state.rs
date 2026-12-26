@@ -193,7 +193,7 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         category: ModuleCategory::Graphics,
         name: "Скриншоты",
         subtitle: "Снимки экрана, окон и области без нагрузки в простое",
-        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка прокрутка scrolling длинный склейка",
+        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка прокрутка scrolling длинный склейка qr код кьюар ссылка",
         actions: &HOTKEYS_GROUP_SCREENSHOTS,
     },
     ModuleMeta {
@@ -1121,6 +1121,7 @@ impl SharedSettingsCore {
                 self.draft_cfg.screenshots_preview_duration_sec =
                     def.screenshots_preview_duration_sec;
                 self.draft_cfg.screenshots_delay_sec = def.screenshots_delay_sec;
+                self.draft_cfg.screenshots_auto_qr_mode = def.screenshots_auto_qr_mode;
                 self.draft_cfg
                     .reset_hotkeys_for_actions(&HOTKEYS_GROUP_SCREENSHOTS);
             }

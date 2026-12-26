@@ -8,6 +8,7 @@ mod overlay;
 mod pin;
 pub use pin::{query_pins_status, set_all_pins_click_through};
 mod preview;
+mod qr;
 mod scrolling;
 mod window_map;
 
@@ -52,6 +53,7 @@ pub enum ShotCommand {
     CapturePin,
     PinFile { path: PathBuf },
     CaptureOcr,
+    CaptureQr,
     CaptureScrolling,
     ColorPicker,
     OpenEditor { path: Option<PathBuf>, force_open: bool },
@@ -398,6 +400,9 @@ pub fn spawn_one_shot_capture(action: CommandAction, cfg: AppConfig) {
         CommandAction::CaptureOcr => {
             spawn_shot_child(&[OsStr::new("--shot-ocr")]);
         }
+        CommandAction::CaptureQr => {
+            spawn_shot_child(&[OsStr::new("--shot-qr")]);
+        }
         CommandAction::CaptureScrolling => {
             spawn_shot_child(&[OsStr::new("--shot-scroll")]);
         }
@@ -414,6 +419,7 @@ struct PendingPreview {
     path: PathBuf,
     monitor_work_rect: RECT,
     monitor_dpi: i32,
+    qr_input: Option<qr::QrGrayInput>,
 }
 
 enum CaptureOutcome {
@@ -463,6 +469,7 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
                         cfg,
                         prev.monitor_work_rect,
                         prev.monitor_dpi,
+                        prev.qr_input,
                     );
                 }
                 CaptureOutcome::SaveError(err_msg) => {
@@ -575,6 +582,79 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
             }
             Ok(())
         }
+        ShotCommand::CaptureQr => {
+            if !cfg.enable_screenshots_module {
+                return Ok(());
+            }
+            let Some(capture_guard) = ipc::SecuredMutexGuard::acquire(SHOT_CAPTURE_MUTEX) else {
+                return Ok(());
+            };
+            if close_windows_by_class(w!("EasilithScreenshotPreview")) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !countdown::run_capture_delay_countdown(cfg.screenshots_delay_sec) {
+                return Ok(());
+            }
+            let fg_hwnd = unsafe { GetForegroundWindow() };
+            let Some(frozen_frame) = capture::capture_virtual_desktop_one_shot() else {
+                return Ok(());
+            };
+            let windows = window_map::collect_visible_windows(frozen_frame.bounds);
+            let fallback_fg_stem = window_map::resolve_non_easilith_fg_stem(fg_hwnd);
+            let selection = overlay::run_selection_overlay(frozen_frame, windows, fallback_fg_stem);
+
+            let qr_result = match selection {
+                overlay::OverlayResult::Captured { frame, .. } => {
+                    let res = qr::recognize_frame_to_clipboard(&frame);
+                    drop(frame);
+                    Some(res)
+                }
+                overlay::OverlayResult::Cancelled => None,
+            };
+            drop(capture_guard);
+            ipc::trim_process_working_set();
+
+            if let Some(res) = qr_result {
+                match res {
+                    Ok(None) => {
+                        crate::ui_common::toast::run_toast_blocking(
+                            crate::ui_common::toast::toast_warning(
+                                "QR-код не найден",
+                                "В выбранной области не удалось обнаружить QR-код.",
+                            ),
+                        );
+                    }
+                    Ok(Some(outcome)) => {
+                        let toast = if let Some(url) = outcome.primary_url() {
+                            let url_preview = outcome.preview_text_with_limit(72);
+                            crate::ui_common::toast::toast_success(
+                                "QR-код скопирован",
+                                format!("{}\nНажмите, чтобы открыть ссылку", url_preview),
+                            )
+                            .with_click_url(url)
+                            .with_duration_ms(5500)
+                        } else {
+                            let title = if outcome.count() > 1 {
+                                format!("QR-коды скопированы ({})", outcome.count())
+                            } else {
+                                "QR-код скопирован".to_string()
+                            };
+                            crate::ui_common::toast::toast_success(title, outcome.preview_text())
+                        };
+                        crate::ui_common::toast::run_toast_blocking(toast);
+                    }
+                    Err(err_msg) => {
+                        crate::ui_common::toast::run_toast_blocking(
+                            crate::ui_common::toast::toast_error(
+                                "Ошибка распознавания QR",
+                                err_msg,
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
         ShotCommand::CaptureScrolling => {
             if !cfg.enable_screenshots_module {
                 return Ok(());
@@ -630,6 +710,7 @@ pub fn run_shot_process(cmd: ShotCommand) -> windows::core::Result<()> {
                         cfg,
                         prev.monitor_work_rect,
                         prev.monitor_dpi,
+                        prev.qr_input,
                     );
                 }
                 CaptureOutcome::SaveError(err_msg) => {
@@ -762,6 +843,7 @@ fn run_capture_command(cmd: ShotCommand, cfg: &AppConfig) -> CaptureOutcome {
         ShotCommand::CapturePin
         | ShotCommand::PinFile { .. }
         | ShotCommand::CaptureOcr
+        | ShotCommand::CaptureQr
         | ShotCommand::CaptureScrolling
         | ShotCommand::ColorPicker
         | ShotCommand::OpenEditor { .. } => CaptureOutcome::Aborted,
@@ -805,6 +887,14 @@ fn commit_captured_frame(
         let max_w = (264.0 * scale).round().clamp(160.0, 640.0) as u32;
         let max_h = (154.0 * scale).round().clamp(100.0, 380.0) as u32;
         io::downscale_bgra_aspect_fit(&frame, max_w, max_h)
+    } else {
+        None
+    };
+
+    let qr_input = if cfg.screenshots_preview_duration_sec > 0
+        && cfg.screenshots_auto_qr_mode != crate::config::ScreenshotAutoQrMode::Off
+    {
+        qr::prepare_bgra_qr_input(frame.width, frame.height, &frame.bgra)
     } else {
         None
     };
@@ -894,6 +984,7 @@ fn commit_captured_frame(
         path,
         monitor_work_rect,
         monitor_dpi: monitor_dpi.max(96),
+        qr_input,
     })
 }
 
@@ -995,10 +1086,13 @@ pub fn pick_multiple_folders_dialog(owner: HWND) -> Vec<String> {
                 continue;
             };
             let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.starts_with(r"\\") {
+            if trimmed.is_empty() {
                 continue;
             }
             let mut normalized = trimmed.replace('/', "\\");
+            if normalized.starts_with(r"\\") {
+                continue;
+            }
             while normalized.len() > 3 && normalized.ends_with('\\') {
                 normalized.pop();
             }

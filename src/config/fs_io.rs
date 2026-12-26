@@ -76,12 +76,15 @@ pub(super) fn sanitize_folder_list(list: &mut Vec<String>) {
         if trimmed.is_empty()
             || trimmed.len() > MAX_LAUNCHER_FOLDER_LEN
             || trimmed.chars().any(|c| c.is_control())
-            || trimmed.starts_with(r"\\")
         {
             continue;
         }
-        // Normalize trailing backslashes except for drive roots like `C:\`.
+        // Normalize separators before UNC check so `//server/share` and `/\server/share` cannot bypass it.
         let mut normalized = trimmed.replace('/', "\\");
+        if normalized.starts_with(r"\\") {
+            continue;
+        }
+        // Normalize trailing backslashes except for drive roots like `C:\`.
         while normalized.len() > 3 && normalized.ends_with('\\') {
             normalized.pop();
         }

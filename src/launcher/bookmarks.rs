@@ -355,6 +355,7 @@ impl<'a> JsonScanner<'a> {
                                     && self.bytes[self.pos] == b'\\'
                                     && self.bytes[self.pos + 1] == b'u'
                                 {
+                                    let saved_pos = self.pos;
                                     self.pos += 2;
                                     let low = self.parse_hex4()?;
                                     if (0xDC00..=0xDFFF).contains(&low) {
@@ -364,6 +365,8 @@ impl<'a> JsonScanner<'a> {
                                         if let Some(ch) = char::from_u32(cp) {
                                             out.push(ch);
                                         }
+                                    } else {
+                                        self.pos = saved_pos;
                                     }
                                 }
                             } else if let Some(ch) = char::from_u32(code as u32) {

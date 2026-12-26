@@ -1,7 +1,7 @@
 use super::super::layout::{
     shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, HOTKEYS_GROUP_SCREENSHOTS,
-    SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS, SCREENSHOT_FORMAT_PRESETS,
-    SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
+    SCREENSHOT_AUTO_QR_PRESETS, SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS,
+    SCREENSHOT_FORMAT_PRESETS, SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
@@ -26,6 +26,11 @@ pub(in crate::settings_ui) fn hit_test(
     let lay = &view.layout;
     if pt_in_rect(lay.row_shots_clipboard, x, y) {
         return Some(ModuleHitTarget::ToggleScreenshotsClipboard);
+    }
+    for (idx, r) in lay.btn_shots_auto_qrs.iter().enumerate() {
+        if pt_in_rect(*r, x, y) {
+            return Some(ModuleHitTarget::SelectScreenshotAutoQrMode(idx));
+        }
     }
     for (idx, r) in lay.btn_shots_previews.iter().enumerate() {
         if pt_in_rect(*r, x, y) {
@@ -93,6 +98,12 @@ pub(in crate::settings_ui) fn tooltip_at(
             lay.row_shots_preview,
         );
     }
+    if pt_in_rect(lay.row_shots_auto_qr, x, y) {
+        return out(
+            "Ищет QR-код в фоне миниатюры. «Кнопка» — показать плашку в превью. «Автокопировать» — сразу положить текст/ссылку в буфер (ссылка открывается только по клику).",
+            lay.row_shots_auto_qr,
+        );
+    }
     if pt_in_rect(lay.row_shots_delay, x, y) {
         return out(
             "Обратный отсчёт перед захватом без перехвата фокуса: позволяет открыть контекстные меню и подсказки. Отмена — Esc.",
@@ -117,6 +128,15 @@ pub(in crate::settings_ui) fn handle_click(
             core.draft_cfg.screenshots_copy_to_clipboard =
                 !core.draft_cfg.screenshots_copy_to_clipboard;
             core.apply_config_immediately("Сохранение...", None);
+            true
+        }
+        ModuleHitTarget::SelectScreenshotAutoQrMode(idx) => {
+            if let Some(&mode) = SCREENSHOT_AUTO_QR_PRESETS.get(idx) {
+                if core.draft_cfg.screenshots_auto_qr_mode != mode {
+                    core.draft_cfg.screenshots_auto_qr_mode = mode;
+                    core.apply_config_immediately("Сохранение...", None);
+                }
+            }
             true
         }
         ModuleHitTarget::SelectScreenshotPreview(idx) => {
@@ -233,6 +253,38 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(242), COL_DIVIDER);
 
+    let preview_active = shots_on && core.draft_cfg.screenshots_preview_duration_sec > 0;
+    canvas.draw_rounded_box(
+        sr(lay.shots_auto_qr_well),
+        sf(5.0),
+        COL_SEGMENT_WELL,
+        Some((COL_CARD_BORDER, border_w)),
+    );
+    for (idx, &mode) in SCREENSHOT_AUTO_QR_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_auto_qr_mode == mode;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotAutoQrMode(idx));
+        let pressed = view.pressed == Some(ModuleHitTarget::SelectScreenshotAutoQrMode(idx));
+        let btn = sr(lay.btn_shots_auto_qrs[idx]);
+        if selected {
+            canvas.draw_rounded_box(
+                btn,
+                sf(4.0),
+                if preview_active {
+                    COL_SEGMENT_ACTIVE
+                } else {
+                    COL_CARD
+                },
+                None,
+            );
+        } else if pressed {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_BTN_PRESS, None);
+        } else if hovered {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_CARD, None);
+        }
+    }
+
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(280), COL_DIVIDER);
+
     // Delayed capture timer segmented well
     canvas.draw_rounded_box(
         sr(lay.shots_delay_well),
@@ -263,7 +315,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(280), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(318), COL_DIVIDER);
 
     // Format segmented well
     canvas.draw_rounded_box(
@@ -327,7 +379,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(318), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(356), COL_DIVIDER);
 
     // Folder organization segmented well
     canvas.draw_rounded_box(
@@ -359,7 +411,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(356), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(394), COL_DIVIDER);
 
     // Save directory path well + Browse button
     canvas.draw_rounded_box(
@@ -377,7 +429,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         view.pressed == Some(ModuleHitTarget::BrowseScreenshotsDir),
     );
 
-    // Interactive hotkey bindings card for all 7 screenshot actions
+    // Interactive hotkey bindings card for all 9 screenshot actions
     draw_hotkey_rows_shapes(
         canvas,
         view,
@@ -472,6 +524,45 @@ pub(in crate::settings_ui) unsafe fn draw_text(
             },
             sr(lay.btn_shots_previews[idx]),
             &label,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
+    let row_qr = sr(lay.row_shots_auto_qr);
+    let well_qr = sr(lay.shots_auto_qr_well);
+    let preview_active = shots_on && core.draft_cfg.screenshots_preview_duration_sec > 0;
+    draw_text_line(
+        mem_dc,
+        fonts.body,
+        if preview_active {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_qr.top,
+            right: well_qr.left - s(8),
+            bottom: row_qr.bottom,
+        },
+        "Автопоиск QR в превью",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    for (idx, &mode) in SCREENSHOT_AUTO_QR_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_auto_qr_mode == mode;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotAutoQrMode(idx));
+        draw_text_line(
+            mem_dc,
+            if selected { fonts.keycap } else { fonts.small },
+            if !preview_active {
+                COL_TEXT_DIM
+            } else if selected || hovered {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
+            sr(lay.btn_shots_auto_qrs[idx]),
+            mode.display_name(),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
@@ -695,8 +786,8 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         lay,
         fonts,
         dy,
-        406,
-        424,
+        444,
+        462,
         "Горячие клавиши",
         Some(if shots_on {
             "Нажмите на комбинацию для смены"

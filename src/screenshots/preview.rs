@@ -6,7 +6,7 @@ use crate::ui_common::toast::{
 };
 use crate::ui_common::{
     color, create_ui_font, draw_close_x, draw_icon_copy, draw_icon_history, draw_icon_ocr,
-    draw_icon_pencil, draw_icon_pin, draw_text_line, pt_in_rect, ui_font_face,
+    draw_icon_pencil, draw_icon_pin, draw_icon_qr, draw_text_line, pt_in_rect, ui_font_face,
     unpack_lparam_coords, Canvas, OwnedFont, COL_ACCENT, COL_CARD, COL_MENU_BG, COL_MENU_BORDER,
     COL_SIDEBAR_BG, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
     COL_WARNING_TEXT,
@@ -14,6 +14,7 @@ use crate::ui_common::{
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -42,6 +43,7 @@ const TOOLTIP_DELAY_MS: u32 = 300;
 const MA_NOACTIVATE_VAL: isize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_PREVIEW_OCR_DONE: u32 = 0x8000 + 41;
+const WM_APP_PREVIEW_QR_DONE: u32 = 0x8000 + 42;
 
 const PREVIEW_CLASS: PCWSTR = w!("EasilithScreenshotPreview");
 
@@ -60,6 +62,7 @@ pub(crate) fn run_preview_blocking(
     cfg: AppConfig,
     monitor_work_rect: RECT,
     dpi: i32,
+    qr_input: Option<super::qr::QrGrayInput>,
 ) {
     if cfg.screenshots_preview_duration_sec == 0 || thumb_w == 0 || thumb_h == 0 {
         return;
@@ -75,6 +78,7 @@ pub(crate) fn run_preview_blocking(
         cfg,
         monitor_work_rect,
         dpi,
+        qr_input,
     );
 }
 
@@ -114,6 +118,8 @@ enum PreviewHover {
     Ocr,
     Edit,
     History,
+    QrPrimary,
+    QrCopy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +128,7 @@ enum PreviewCloseAction {
     OpenEditor,
     OpenHistory,
     PinToScreen,
+    OpenQrUrl,
 }
 
 struct PreviewState {
@@ -159,6 +166,16 @@ struct PreviewState {
     ocr_rect: RECT,
     edit_rect: RECT,
     history_rect: RECT,
+    qr_outcome: Option<super::qr::QrDecodeOutcome>,
+    qr_slot: Option<Arc<Mutex<Option<super::qr::QrDecodeOutcome>>>>,
+    qr_cancelled: Arc<AtomicBool>,
+    skip_auto_qr_copy: bool,
+    qr_tooltip: String,
+    qr_label: String,
+    qr_pill_rect: RECT,
+    qr_primary_rect: RECT,
+    qr_copy_rect: RECT,
+    pending_open_url: Option<String>,
     close_action: PreviewCloseAction,
     font_title: OwnedFont,
     font_sub: OwnedFont,
@@ -295,6 +312,16 @@ impl PreviewState {
             ocr_rect,
             edit_rect,
             history_rect,
+            qr_outcome: None,
+            qr_slot: None,
+            qr_cancelled: Arc::new(AtomicBool::new(false)),
+            skip_auto_qr_copy: false,
+            qr_tooltip: String::new(),
+            qr_label: String::new(),
+            qr_pill_rect: RECT::default(),
+            qr_primary_rect: RECT::default(),
+            qr_copy_rect: RECT::default(),
+            pending_open_url: None,
             close_action: PreviewCloseAction::None,
             font_title: OwnedFont(unsafe { create_ui_font(dpi, 9, 600, face) }),
             font_sub: OwnedFont(unsafe { create_ui_font(dpi, 8, 400, face) }),
@@ -303,11 +330,125 @@ impl PreviewState {
         }
     }
 
+    fn set_qr_outcome(&mut self, outcome: super::qr::QrDecodeOutcome, auto_copied: bool) {
+        let is_url = outcome.primary_url().is_some();
+        self.qr_label = if is_url {
+            "QR · Открыть".to_string()
+        } else if auto_copied {
+            if outcome.count() > 1 {
+                format!("QR ({}) · Скопировано", outcome.count())
+            } else {
+                "QR · Скопировано".to_string()
+            }
+        } else if outcome.count() > 1 {
+            format!("QR ({}) · Копировать", outcome.count())
+        } else {
+            "QR · Копировать".to_string()
+        };
+        self.qr_tooltip = if is_url {
+            if auto_copied {
+                format!(
+                    "Скопировано · {} — открыть ссылку",
+                    outcome.preview_text_with_limit(58)
+                )
+            } else {
+                format!("{} — открыть ссылку", outcome.preview_text_with_limit(68))
+            }
+        } else if auto_copied {
+            format!(
+                "Скопировано · {} — повторить",
+                outcome.preview_text_with_limit(58)
+            )
+        } else {
+            format!("{} — копировать", outcome.preview_text_with_limit(68))
+        };
+
+        let dpi = self.dpi;
+        // Fallback width until `present()` refines bounds with `DrawTextW(DT_CALCRECT)`.
+        let fallback_text_w = if is_url {
+            s(82, dpi)
+        } else if auto_copied {
+            if outcome.count() > 1 {
+                s(134, dpi)
+            } else {
+                s(110, dpi)
+            }
+        } else if outcome.count() > 1 {
+            s(122, dpi)
+        } else {
+            s(98, dpi)
+        };
+        self.update_qr_pill_rects(fallback_text_w, is_url);
+        self.qr_outcome = Some(outcome);
+    }
+
+    fn update_qr_pill_rects(&mut self, text_w: i32, is_url: bool) {
+        let dpi = self.dpi;
+        let pill_h = s(24, dpi);
+        let margin = s(6, dpi);
+        let icon_zone = s(23, dpi);
+        let text_right_pad = s(8, dpi);
+        let copy_zone = if is_url { s(24, dpi) } else { 0 };
+        let max_w = (self.well_rect.right - self.well_rect.left - margin * 2).max(s(80, dpi));
+        let pill_w = (icon_zone + text_w.max(s(32, dpi)) + text_right_pad + copy_zone).min(max_w);
+        let left = self.well_rect.left + margin;
+        let bottom = self.well_rect.bottom - margin;
+        let top = (bottom - pill_h).max(self.well_rect.top + margin);
+        let pill = RECT {
+            left,
+            top,
+            right: left + pill_w,
+            bottom,
+        };
+        self.qr_pill_rect = pill;
+        if is_url {
+            self.qr_copy_rect = RECT {
+                left: pill.right - copy_zone,
+                top: pill.top,
+                right: pill.right,
+                bottom: pill.bottom,
+            };
+            self.qr_primary_rect = RECT {
+                left: pill.left,
+                top: pill.top,
+                right: self.qr_copy_rect.left,
+                bottom: pill.bottom,
+            };
+        } else {
+            self.qr_primary_rect = pill;
+            self.qr_copy_rect = RECT::default();
+        }
+    }
+
+    fn copy_qr_to_clipboard(&mut self, outcome: &super::qr::QrDecodeOutcome) -> bool {
+        let joined = outcome.joined_text();
+        if super::io::copy_text_to_clipboard(&joined) {
+            let msg = if outcome.count() > 1 {
+                format!("QR скопированы ({})", outcome.count())
+            } else {
+                "QR-код скопирован".into()
+            };
+            self.status_feedback = Some((msg, COL_SUCCESS_TEXT));
+            self.elapsed_ms = 0;
+            true
+        } else {
+            self.status_feedback = Some(("Ошибка буфера обмена".into(), COL_WARNING_TEXT));
+            false
+        }
+    }
+
     fn hit_test(&self, mx: i32, my: i32) -> PreviewHover {
         if !pt_in_rect(self.card_rect, mx, my) {
             PreviewHover::Outside
         } else if pt_in_rect(self.close_rect, mx, my) {
             PreviewHover::Close
+        } else if self.qr_outcome.is_some()
+            && self.qr_copy_rect.right > self.qr_copy_rect.left
+            && pt_in_rect(self.qr_copy_rect, mx, my)
+        {
+            PreviewHover::QrCopy
+        } else if self.qr_outcome.is_some() && pt_in_rect(self.qr_primary_rect, mx, my) {
+            PreviewHover::QrPrimary
         } else if pt_in_rect(self.copy_rect, mx, my) {
             PreviewHover::Copy
         } else if pt_in_rect(self.pin_rect, mx, my) {
@@ -343,6 +484,12 @@ impl PreviewState {
                 Some(("Редактировать", self.edit_rect, true))
             }
             PreviewHover::History => Some(("История скриншотов", self.history_rect, true)),
+            PreviewHover::QrPrimary if self.qr_outcome.is_some() => {
+                Some((self.qr_tooltip.as_str(), self.qr_pill_rect, true))
+            }
+            PreviewHover::QrCopy if self.qr_outcome.is_some() => {
+                Some(("Скопировать ссылку из QR", self.qr_copy_rect, true))
+            }
             PreviewHover::Close => Some(("Закрыть", self.close_rect, false)),
             PreviewHover::Title => Some((self.file_name.as_str(), self.title_rect, false)),
             PreviewHover::Thumb => Some((self.file_name.as_str(), self.well_rect, true)),
@@ -455,6 +602,127 @@ impl PreviewState {
             draw_w,
             draw_h,
         );
+
+        // Floating QR detection pill pinned inside bottom-left of the thumbnail well.
+        // Measure the real label width via DrawTextW so hit-testing matches rendered pixels at any DPI.
+        let qr_is_url = self.qr_outcome.as_ref().map(|o| o.primary_url().is_some());
+        let qr_draw_layout = if let Some(is_url) = qr_is_url {
+            let mut mr = RECT::default();
+            let mut wide: Vec<u16> = self.qr_label.encode_utf16().collect();
+            let old_font = SelectObject(surface.mem_dc, self.font_sub.0);
+            let _ = DrawTextW(
+                surface.mem_dc,
+                &mut wide,
+                &mut mr,
+                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(surface.mem_dc, old_font);
+            let measured_w = (mr.right - mr.left).max(s(32, dpi));
+            self.update_qr_pill_rects(measured_w, is_url);
+
+            let pill = self.qr_pill_rect;
+            let shadow_off = s(2, dpi).max(1);
+            self.canvas.draw_rounded_box_alpha(
+                RECT {
+                    left: pill.left - s(1, dpi),
+                    top: pill.top + shadow_off - s(1, dpi),
+                    right: pill.right + s(1, dpi),
+                    bottom: pill.bottom + shadow_off,
+                },
+                s(6, dpi) as f32,
+                color(0, 0, 0),
+                0.42,
+            );
+            let pill_hov = matches!(
+                self.hover_target,
+                PreviewHover::QrPrimary | PreviewHover::QrCopy
+            );
+            let pill_border = if pill_hov {
+                blend_colorref(COL_MENU_BORDER, COL_ACCENT, 0.72)
+            } else {
+                blend_colorref(COL_MENU_BORDER, COL_ACCENT, 0.45)
+            };
+            self.canvas.draw_rounded_box(
+                pill,
+                s(5, dpi) as f32,
+                COL_MENU_BG,
+                Some((pill_border, border_w)),
+            );
+
+            // Highlight hovered segment inside the pill
+            if self.hover_target == PreviewHover::QrPrimary {
+                let alpha = if self.pressed_target == Some(PreviewHover::QrPrimary) {
+                    0.18
+                } else {
+                    0.11
+                };
+                self.canvas.draw_rounded_box_alpha(
+                    RECT {
+                        left: pill.left + 1,
+                        top: pill.top + 1,
+                        right: self.qr_primary_rect.right - 1,
+                        bottom: pill.bottom - 1,
+                    },
+                    s(4, dpi) as f32,
+                    COL_ACCENT,
+                    alpha,
+                );
+            } else if self.hover_target == PreviewHover::QrCopy
+                && self.qr_copy_rect.right > self.qr_copy_rect.left
+            {
+                let alpha = if self.pressed_target == Some(PreviewHover::QrCopy) {
+                    0.18
+                } else {
+                    0.10
+                };
+                self.canvas.draw_rounded_box_alpha(
+                    RECT {
+                        left: self.qr_copy_rect.left + 1,
+                        top: pill.top + 1,
+                        right: pill.right - 1,
+                        bottom: pill.bottom - 1,
+                    },
+                    s(4, dpi) as f32,
+                    color(255, 255, 255),
+                    alpha,
+                );
+            }
+
+            let qr_cx = (pill.left + s(13, dpi)) as f32;
+            let qr_cy = (pill.top + pill.bottom) as f32 * 0.5;
+            let qr_col = if self.hover_target == PreviewHover::QrPrimary {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_ACCENT
+            };
+            draw_icon_qr(&mut self.canvas, qr_cx, qr_cy, scale * 0.88, qr_col);
+
+            if self.qr_copy_rect.right > self.qr_copy_rect.left {
+                self.canvas.draw_vline(
+                    self.qr_copy_rect.left,
+                    pill.top + s(5, dpi),
+                    pill.bottom - s(5, dpi),
+                    COL_MENU_BORDER,
+                );
+                let ccx = (self.qr_copy_rect.left + self.qr_copy_rect.right) as f32 * 0.5;
+                let ccy = (self.qr_copy_rect.top + self.qr_copy_rect.bottom) as f32 * 0.5;
+                let ccol = if self.hover_target == PreviewHover::QrCopy {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                };
+                draw_icon_copy(&mut self.canvas, ccx, ccy, scale * 0.86, ccol);
+            }
+
+            Some(RECT {
+                left: pill.left + s(23, dpi),
+                top: pill.top,
+                right: self.qr_primary_rect.right - s(6, dpi),
+                bottom: pill.bottom,
+            })
+        } else {
+            None
+        };
 
         // Ghost action buttons on bottom bar: Copy, Pin, OCR, (Edit), History
         let action_buttons = [
@@ -653,6 +921,21 @@ impl PreviewState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
+        if let Some(qr_text_rect) = qr_draw_layout {
+            draw_text_line(
+                surface.mem_dc,
+                self.font_sub.0,
+                if self.hover_target == PreviewHover::QrPrimary {
+                    COL_TEXT_PRIMARY
+                } else {
+                    COL_TEXT_SECONDARY
+                },
+                qr_text_rect,
+                &self.qr_label,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
         if let Some((ref tip_text, _, text_rect)) = tooltip_layout {
             draw_text_line(
                 surface.mem_dc,
@@ -728,6 +1011,7 @@ fn run_preview_window(
     cfg: AppConfig,
     monitor_work_rect: RECT,
     dpi: i32,
+    qr_input: Option<super::qr::QrGrayInput>,
 ) {
     let dpi = dpi.max(96);
     let card_w = s(336, dpi);
@@ -830,6 +1114,41 @@ fn run_preview_window(
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
 
+        // Kick off ephemeral QR detection off the UI thread so preview appears with 0 ms delay.
+        if let Some(input) = qr_input {
+            let slot: Arc<Mutex<Option<super::qr::QrDecodeOutcome>>> =
+                Arc::new(Mutex::new(None));
+            let cancelled = Arc::clone(&(&*state_ptr).qr_cancelled);
+            (&mut *state_ptr).qr_slot = Some(Arc::clone(&slot));
+            let hwnd_raw = hwnd.0 as isize;
+            let _ = std::thread::Builder::new()
+                .name("easilith-preview-qr".into())
+                .spawn(move || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let found = super::qr::decode_qr_input(input);
+                    crate::ipc::trim_process_working_set();
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(outcome) = found {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = Some(outcome);
+                        }
+                        let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        if !cancelled.load(Ordering::Acquire) && IsWindow(target).as_bool() {
+                            let _ = PostMessageW(
+                                target,
+                                WM_APP_PREVIEW_QR_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+        }
+
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
@@ -864,6 +1183,14 @@ fn run_preview_window(
             drop(boxed);
             crate::ipc::trim_process_working_set();
             super::pin::run_pin_from_path(path);
+        }
+        PreviewCloseAction::OpenQrUrl => {
+            let url = boxed.pending_open_url.clone();
+            drop(boxed);
+            crate::ipc::trim_process_working_set();
+            if let Some(url) = url {
+                crate::ui_common::toast::open_safe_http_url(&url);
+            }
         }
         PreviewCloseAction::None => {
             drop(boxed);
@@ -975,6 +1302,8 @@ unsafe extern "system" fn preview_wnd_proc(
                             | PreviewHover::Ocr
                             | PreviewHover::Edit
                             | PreviewHover::History
+                            | PreviewHover::QrPrimary
+                            | PreviewHover::QrCopy
                     );
                     (h, was_tip || is_btn)
                 } else {
@@ -1028,12 +1357,41 @@ unsafe extern "system" fn preview_wnd_proc(
                         PreviewHover::Copy => {
                             let ok = history::copy_screenshot_file_to_clipboard(&state.file_path);
                             if ok {
+                                state.skip_auto_qr_copy = true;
                                 state.status_feedback =
                                     Some(("Скопировано в буфер".into(), COL_SUCCESS_TEXT));
                                 state.elapsed_ms = 0;
                             }
                             state.reset_tooltip();
                             (false, true)
+                        }
+                        PreviewHover::QrCopy => {
+                            if let Some(outcome) = state.qr_outcome.take() {
+                                state.skip_auto_qr_copy = true;
+                                let _ = state.copy_qr_to_clipboard(&outcome);
+                                state.qr_outcome = Some(outcome);
+                            }
+                            state.reset_tooltip();
+                            (false, true)
+                        }
+                        PreviewHover::QrPrimary => {
+                            let url_to_open = state
+                                .qr_outcome
+                                .as_ref()
+                                .and_then(|o| o.primary_url().map(str::to_string));
+                            if let Some(url) = url_to_open {
+                                state.pending_open_url = Some(url);
+                                state.close_action = PreviewCloseAction::OpenQrUrl;
+                                (true, false)
+                            } else if let Some(outcome) = state.qr_outcome.take() {
+                                state.skip_auto_qr_copy = true;
+                                let _ = state.copy_qr_to_clipboard(&outcome);
+                                state.qr_outcome = Some(outcome);
+                                state.reset_tooltip();
+                                (false, true)
+                            } else {
+                                (false, false)
+                            }
                         }
                         PreviewHover::Pin => {
                             state.close_action = PreviewCloseAction::PinToScreen;
@@ -1042,6 +1400,7 @@ unsafe extern "system" fn preview_wnd_proc(
                         PreviewHover::Ocr => {
                             if !state.ocr_in_progress {
                                 state.ocr_in_progress = true;
+                                state.skip_auto_qr_copy = true;
                                 state.status_feedback =
                                     Some(("Распознавание текста…".into(), COL_ACCENT));
                                 state.elapsed_ms = 0;
@@ -1142,6 +1501,35 @@ unsafe extern "system" fn preview_wnd_proc(
             (&mut *ptr).present(hwnd);
             LRESULT(0)
         }
+        WM_APP_PREVIEW_QR_DONE => {
+            let needs_present = {
+                let state = &mut *ptr;
+                let found = state
+                    .qr_slot
+                    .as_ref()
+                    .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()));
+                if let Some(outcome) = found {
+                    let allow_auto_copy = state.cfg.screenshots_auto_qr_mode
+                        == crate::config::ScreenshotAutoQrMode::AutoCopy
+                        && !state.ocr_in_progress
+                        && !state.skip_auto_qr_copy;
+                    let auto_copied = if allow_auto_copy {
+                        state.copy_qr_to_clipboard(&outcome)
+                    } else {
+                        false
+                    };
+                    state.set_qr_outcome(outcome, auto_copied);
+                    state.elapsed_ms = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if needs_present {
+                (&mut *ptr).present(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == PREVIEW_TIMER_ID {
                 let (should_destroy, needs_present) = {
@@ -1187,6 +1575,7 @@ unsafe extern "system" fn preview_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            (&*ptr).qr_cancelled.store(true, Ordering::Release);
             let _ = KillTimer(hwnd, PREVIEW_TIMER_ID);
             PostQuitMessage(0);
             LRESULT(0)

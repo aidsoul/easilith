@@ -42,6 +42,7 @@ pub enum CommandAction {
     CaptureRegion,
     CapturePin,
     CaptureOcr,
+    CaptureQr,
     CaptureScrolling,
     OpenScreenshotHistory,
     ToggleLauncher,
@@ -71,7 +72,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 39] = [
+    pub const ALL: [CommandAction; 40] = [
         CommandAction::ToggleFreeCursor,
         CommandAction::MoveToNextMonitor,
         CommandAction::MoveToPrevMonitor,
@@ -111,6 +112,7 @@ impl CommandAction {
         CommandAction::TogglePinClickThrough,
         CommandAction::KillActiveProcess,
         CommandAction::KillProcessByClick,
+        CommandAction::CaptureQr,
     ];
 
     pub const fn index(self) -> usize {
@@ -154,6 +156,7 @@ impl CommandAction {
             CommandAction::TogglePinClickThrough => 36,
             CommandAction::KillActiveProcess => 37,
             CommandAction::KillProcessByClick => 38,
+            CommandAction::CaptureQr => 39,
         }
     }
 
@@ -166,6 +169,7 @@ impl CommandAction {
                 | CommandAction::CaptureRegion
                 | CommandAction::CapturePin
                 | CommandAction::CaptureOcr
+                | CommandAction::CaptureQr
                 | CommandAction::CaptureScrolling
                 | CommandAction::OpenScreenshotHistory
                 | CommandAction::TogglePinClickThrough
@@ -228,7 +232,7 @@ impl CommandAction {
     }
 
     #[inline]
-    pub const fn screenshot_bit(self) -> Option<u8> {
+    pub const fn screenshot_bit(self) -> Option<u16> {
         match self {
             CommandAction::CaptureScreen => Some(1 << 0),
             CommandAction::CaptureActiveWindow => Some(1 << 1),
@@ -238,6 +242,7 @@ impl CommandAction {
             CommandAction::CaptureOcr => Some(1 << 5),
             CommandAction::CaptureScrolling => Some(1 << 6),
             CommandAction::TogglePinClickThrough => Some(1 << 7),
+            CommandAction::CaptureQr => Some(1 << 8),
             _ => None,
         }
     }
@@ -257,6 +262,7 @@ impl CommandAction {
             CommandAction::CaptureRegion => "Интерактивный захват (окно / область)",
             CommandAction::CapturePin => "Закрепить фрагмент на экране (Pin)",
             CommandAction::CaptureOcr => "Распознать текст с экрана (OCR)",
+            CommandAction::CaptureQr => "Распознать QR-код с экрана",
             CommandAction::CaptureScrolling => "Скриншот с прокруткой (Scrolling)",
             CommandAction::TogglePinClickThrough => "Сквозной режим закреплённых (Click-through)",
             CommandAction::OpenScreenshotHistory => "История скриншотов",
@@ -783,6 +789,7 @@ pub fn execute_command(
         | CommandAction::CaptureRegion
         | CommandAction::CapturePin
         | CommandAction::CaptureOcr
+        | CommandAction::CaptureQr
         | CommandAction::CaptureScrolling
         | CommandAction::TogglePinClickThrough
         | CommandAction::OpenScreenshotHistory

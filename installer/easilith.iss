@@ -1,8 +1,8 @@
-﻿; Inno Setup 6 installer script for Easilith
+; Inno Setup 6 installer script for Easilith
 ; Built by .github/workflows/release.yml via: iscc /DMyAppVersion=X.Y.Z installer/easilith.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+  #define MyAppVersion "1.6.0"
 #endif
 
 #define MyAppName "Easilith"
@@ -33,8 +33,9 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+SetupIconFile=easilith.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-AppMutex=Local\EasilithSingleInstanceMutex,Local\EasilithSettingsInstanceMutex
+AppMutex=Local\EasilithSingleInstanceMutex,Local\EasilithSettingsInstanceMutex,Local\EasilithHistoryInstanceMutex,Local\EasilithShotCaptureMutex,Local\EasilithShotEditorMutex,Local\EasilithImageViewerMutex
 CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no

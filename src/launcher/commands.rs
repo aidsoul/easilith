@@ -109,6 +109,13 @@ pub const SYSTEM_COMMANDS: &[SystemCommandDef] = &[
         aliases: &["shot ocr", "ocr", "text", "распознать", "текст", "скан текста"],
     },
     SystemCommandDef {
+        id: "shot_qr",
+        keyword: "shot qr",
+        title: "Распознать QR-код",
+        description: "Выделить область экрана и скопировать данные QR-кода",
+        aliases: &["shot qr", "qr", "qr code", "кьюар", "код", "скан qr"],
+    },
+    SystemCommandDef {
         id: "history",
         keyword: "history",
         title: "История скриншотов",
@@ -197,13 +204,10 @@ pub(crate) fn is_critical_process_name(raw: &str) -> bool {
     let base = trimmed
         .rsplit(['\\', '/'])
         .next()
-        .unwrap_or(trimmed);
-    let without_ext = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
-    let lower = without_ext.to_ascii_lowercase();
-    CRITICAL_SYSTEM_PROCESSES.iter().any(|&p| p == lower)
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    CRITICAL_SYSTEM_PROCESSES.iter().any(|&p| p == stem)
 }
 
 pub(crate) fn validate_kill_target(raw: &str) -> Result<String, &'static str> {
@@ -211,10 +215,13 @@ pub(crate) fn validate_kill_target(raw: &str) -> Result<String, &'static str> {
     if trimmed.is_empty() {
         return Err("Укажите имя процесса");
     }
-    let without_ext = trimmed
-        .strip_suffix(".exe")
-        .or_else(|| trimmed.strip_suffix(".EXE"))
-        .unwrap_or(trimmed);
+    let without_ext = if trimmed.len() >= 4
+        && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".exe")
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
     if without_ext.is_empty() || without_ext.len() > 64 {
         return Err("Недопустимая длина имени процесса");
     }
@@ -1293,6 +1300,7 @@ pub fn execute_system_command(cmd_id: &str) -> Result<(), &'static str> {
         "shot_screen" => spawn_easilith_tool("--shot-screen", 120),
         "shot_window" => spawn_easilith_tool("--shot-window", 120),
         "shot_ocr" => spawn_easilith_tool("--shot-ocr", 120),
+        "shot_qr" => spawn_easilith_tool("--shot-qr", 120),
         "color_picker" => spawn_easilith_tool("--color-picker", 120),
         "kill_pick" => spawn_easilith_tool("--kill-pick", 120),
         "restart_explorer" => {
@@ -1558,6 +1566,9 @@ mod tests {
 
         let ocr = match_system_commands("> ocr", 10).unwrap();
         assert_eq!(ocr[0].path_orig, "shot_ocr");
+
+        let qr = match_system_commands("> qr", 10).unwrap();
+        assert_eq!(qr[0].path_orig, "shot_qr");
 
         let play = match_system_commands("> play", 10).unwrap();
         assert_eq!(play[0].path_orig, "media_play");

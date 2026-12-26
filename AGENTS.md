@@ -64,6 +64,6 @@ When adding or modifying a module, follow the dedicated skill at `.agents/skills
 ---
 
 ## 5. Release & Versioning
-- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater.rs`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump root `Cargo.toml`, `bins/{app,editor,viewer}/Cargo.toml` (`version = "X.Y.Z"`), `bins/common_build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`), and the version badge in `README.md` together.
+- **Always Sync Versions Before Release:** `env!("CARGO_PKG_VERSION")` drives UI display and GitHub auto-update comparisons (`src/updater/`). Whenever preparing a release or shipping new functionality, verify the latest published GitHub release version and bump root `Cargo.toml`, `bins/{app,editor,viewer}/Cargo.toml` (`version = "X.Y.Z"`), `bins/common_build.rs` (`<assemblyIdentity version="X.Y.Z.0" .../>`), and the version badge in `README.md` together.
 - Follow `.agents/skills/easilith-release-version/SKILL.md` for SemVer bumps and release checklist verification.
 

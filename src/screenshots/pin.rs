@@ -5,7 +5,8 @@ use crate::monitors::{get_monitor_at_cursor, get_monitor_at_point, get_primary_m
 use crate::ui_common::{
     color, create_ui_font, draw_close_x, draw_text_line, pt_in_rect, show_dark_popup_menu,
     ui_font_face, unpack_lparam_coords, Canvas, OwnedFont, PopupMenuItem, COL_ACCENT, COL_CARD,
-    COL_CARD_BORDER, COL_SUCCESS_TEXT, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_CARD_BORDER, COL_ERROR_TEXT, COL_SUCCESS_TEXT, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
+    COL_WARNING_TEXT,
 };
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -22,8 +23,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EndPaint, InvalidateRect, SelectObject, SetBkMode, SetDIBitsToDevice, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BITMAPINFOHEADER, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -57,6 +58,7 @@ const PIN_MENU_ROTATE_CCW: u32 = 3;
 const PIN_MENU_FLIP_H: u32 = 4;
 const PIN_MENU_FLIP_V: u32 = 5;
 const PIN_MENU_RESET_1TO1: u32 = 6;
+const PIN_MENU_SCAN_QR: u32 = 9;
 const PIN_MENU_COPY: u32 = 7;
 const PIN_MENU_CLOSE: u32 = 8;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -246,7 +248,7 @@ struct PinState {
     tracking_mouse: bool,
     drag_mode: PinDragMode,
     close_rect: RECT,
-    copied_until: Option<Instant>,
+    feedback: Option<(String, COLORREF, Instant)>,
     scaled_cache: Vec<u32>,
     scaled_cache_w: i32,
     scaled_cache_h: i32,
@@ -272,7 +274,7 @@ impl PinState {
             tracking_mouse: false,
             drag_mode: PinDragMode::None,
             close_rect: RECT::default(),
-            copied_until: None,
+            feedback: None,
             scaled_cache: Vec::new(),
             scaled_cache_w: 0,
             scaled_cache_h: 0,
@@ -697,16 +699,19 @@ impl PinState {
             }
         }
 
-        let show_copied = self
-            .copied_until
-            .is_some_and(|until| Instant::now() < until);
-        if !show_copied {
-            self.copied_until = None;
+        let active_feedback = self
+            .feedback
+            .as_ref()
+            .filter(|(_, _, until)| Instant::now() < *until)
+            .map(|(text, col, _)| (text.clone(), *col));
+        if active_feedback.is_none() {
+            self.feedback = None;
         }
+        let show_feedback = active_feedback.is_some();
 
         let mut hud_pill: Option<(RECT, String, COLORREF)> = None;
         let show_ct_badge = self.click_through && w >= s(92, dpi) && h >= s(40, dpi);
-        if show_ct_badge && !self.hovered && !resizing && !show_copied {
+        if show_ct_badge && !self.hovered && !resizing && !show_feedback {
             let scale_f = dpi as f32 / 96.0;
             let label = "Сквозной".to_string();
             let pill_h = s(20, dpi);
@@ -725,7 +730,7 @@ impl PinState {
                 Some((color(56, 189, 248), 1.0)),
             );
             hud_pill = Some((pr, label, color(56, 189, 248)));
-        } else if self.hovered || resizing || show_copied {
+        } else if self.hovered || resizing || show_feedback {
             let scale_f = dpi as f32 / 96.0;
             // Close pill in top-right when window is large enough
             if w >= s(56, dpi) && h >= s(44, dpi) {
@@ -776,10 +781,12 @@ impl PinState {
                 }
             }
 
-            // Bottom-left compact status pill (live WxH while resizing, zoom % · opacity %, or copied feedback)
-            if w >= s(110, dpi) && h >= s(56, dpi) {
-                let (label, text_col) = if show_copied {
-                    ("Скопировано".to_string(), COL_SUCCESS_TEXT)
+            // Bottom-left compact status pill (live WxH while resizing, zoom % · opacity %, or copied/QR feedback)
+            if (w >= s(110, dpi) && h >= s(56, dpi))
+                || (show_feedback && w >= s(72, dpi) && h >= s(40, dpi))
+            {
+                let (label, text_col) = if let Some((fb_text, fb_col)) = active_feedback {
+                    (fb_text, fb_col)
                 } else if resizing {
                     let zoom_pct = (self.zoom * 100.0).round() as i32;
                     (format!("{} × {} ({}%)", w, h, zoom_pct), COL_TEXT_PRIMARY)
@@ -792,9 +799,11 @@ impl PinState {
                     (format!("{}% · {}%", zoom_pct, alpha_pct), COL_TEXT_SECONDARY)
                 };
                 let pill_h = s(20, dpi);
-                let pill_w = ((label.chars().count() as i32) * s(6, dpi) + s(16, dpi))
-                    .clamp(s(64, dpi), (w - s(24, dpi)).max(s(64, dpi)));
                 let pad = s(6, dpi);
+                let max_pill_w = (w - pad * 2).max(s(48, dpi));
+                let min_pill_w = s(64, dpi).min(max_pill_w);
+                let pill_w = ((label.chars().count() as i32) * s(6, dpi) + s(16, dpi))
+                    .clamp(min_pill_w, max_pill_w);
                 let pr = RECT {
                     left: pad,
                     top: (h - pad - pill_h).max(pad),
@@ -840,14 +849,21 @@ impl PinState {
                 );
 
                 if let Some((pr, ref label, col)) = hud_pill {
+                    let inset = s(4, dpi);
+                    let text_rc = RECT {
+                        left: (pr.left + inset).min(pr.right),
+                        top: pr.top,
+                        right: (pr.right - inset).max(pr.left),
+                        bottom: pr.bottom,
+                    };
                     SetBkMode(mem_dc, TRANSPARENT);
                     draw_text_line(
                         mem_dc,
                         self.font_hud.0,
                         col,
-                        pr,
+                        text_rc,
                         label,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     );
                 }
 
@@ -1038,6 +1054,61 @@ unsafe fn commit_pin_click_through(hwnd: HWND, enable: bool, update: Option<(boo
     }
 }
 
+unsafe fn handle_pin_scan_qr(hwnd: HWND, state_cell: &RefCell<PinState>) {
+    let outcome = state_cell
+        .try_borrow()
+        .ok()
+        .map(|s| super::qr::recognize_surface_to_clipboard(&s.surface));
+    let Some(res) = outcome else {
+        return;
+    };
+    ipc::trim_process_working_set();
+
+    let (pill_text, pill_color, toast) = match res {
+        Ok(Some(decoded)) => {
+            let pill = if decoded.count() > 1 {
+                format!("QR скопирован ({})", decoded.count())
+            } else {
+                "QR скопирован".to_string()
+            };
+            let title = if decoded.count() > 1 {
+                format!("QR-коды скопированы ({})", decoded.count())
+            } else {
+                "QR-код скопирован".to_string()
+            };
+            (
+                pill,
+                COL_SUCCESS_TEXT,
+                crate::ui_common::toast::toast_success(title, decoded.preview_text()),
+            )
+        }
+        Ok(None) => (
+            "QR не найден".to_string(),
+            COL_WARNING_TEXT,
+            crate::ui_common::toast::toast_warning(
+                "QR-код не найден",
+                "На закреплённом изображении не удалось обнаружить QR-код.",
+            ),
+        ),
+        Err(err_msg) => (
+            "Ошибка QR".to_string(),
+            COL_ERROR_TEXT,
+            crate::ui_common::toast::toast_error("Ошибка распознавания QR", err_msg),
+        ),
+    };
+
+    if let Ok(mut s) = state_cell.try_borrow_mut() {
+        s.feedback = Some((
+            pill_text,
+            pill_color,
+            Instant::now() + std::time::Duration::from_millis(2000),
+        ));
+    }
+    let _ = SetTimer(hwnd, PIN_COPY_TIMER_ID, 2050, None);
+    let _ = InvalidateRect(hwnd, None, false);
+    crate::ui_common::toast::notify_background_toast(&toast);
+}
+
 unsafe extern "system" fn pin_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1117,7 +1188,7 @@ unsafe extern "system" fn pin_wnd_proc(
             if wparam.0 == PIN_COPY_TIMER_ID {
                 let _ = KillTimer(hwnd, PIN_COPY_TIMER_ID);
                 if let Ok(mut state) = state_cell.try_borrow_mut() {
-                    state.copied_until = None;
+                    state.feedback = None;
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1354,6 +1425,11 @@ unsafe extern "system" fn pin_wnd_proc(
                     shortcut: "0",
                 },
                 PopupMenuItem {
+                    id: PIN_MENU_SCAN_QR,
+                    label: "Распознать QR-код",
+                    shortcut: "Q",
+                },
+                PopupMenuItem {
                     id: PIN_MENU_COPY,
                     label: "Копировать",
                     shortcut: "Ctrl+C",
@@ -1411,6 +1487,9 @@ unsafe extern "system" fn pin_wnd_proc(
                             .and_then(|mut s| s.prepare_reset_1to1(hwnd));
                         commit_pin_pos(hwnd, pos);
                     }
+                    Some(PIN_MENU_SCAN_QR) => {
+                        handle_pin_scan_qr(hwnd, fresh_cell);
+                    }
                     Some(PIN_MENU_COPY) => {
                         let copied = fresh_cell
                             .try_borrow_mut()
@@ -1418,9 +1497,11 @@ unsafe extern "system" fn pin_wnd_proc(
                             .map(|mut s| {
                                 if io::copy_surface_to_clipboard(&s.surface, Some((24, 24, 28)), None)
                                 {
-                                    s.copied_until = Some(
+                                    s.feedback = Some((
+                                        "Скопировано".to_string(),
+                                        COL_SUCCESS_TEXT,
                                         Instant::now() + std::time::Duration::from_millis(1500),
-                                    );
+                                    ));
                                     true
                                 } else {
                                     false
@@ -1569,14 +1650,19 @@ unsafe extern "system" fn pin_wnd_proc(
                     });
                     commit_pin_pos(hwnd, pos);
                 }
+            } else if !is_repeat && !ctrl && vk == b'Q' as u16 {
+                handle_pin_scan_qr(hwnd, state_cell);
             } else if ctrl && vk == b'C' as u16 {
                 let copied = state_cell
                     .try_borrow_mut()
                     .ok()
                     .map(|mut s| {
                         if io::copy_surface_to_clipboard(&s.surface, Some((24, 24, 28)), None) {
-                            s.copied_until =
-                                Some(Instant::now() + std::time::Duration::from_millis(1500));
+                            s.feedback = Some((
+                                "Скопировано".to_string(),
+                                COL_SUCCESS_TEXT,
+                                Instant::now() + std::time::Duration::from_millis(1500),
+                            ));
                             true
                         } else {
                             false

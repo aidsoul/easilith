@@ -138,6 +138,7 @@ fn is_known_cli_flag(s: &str) -> bool {
         || s.eq_ignore_ascii_case("--shot-window")
         || s.eq_ignore_ascii_case("--shot-pin")
         || s.eq_ignore_ascii_case("--shot-ocr")
+        || s.eq_ignore_ascii_case("--shot-qr")
         || s.eq_ignore_ascii_case("--shot-scroll")
         || s.eq_ignore_ascii_case("--color-picker")
         || s.eq_ignore_ascii_case("--editor")
@@ -276,6 +277,10 @@ fn parse_launch_mode() -> LaunchMode {
                         mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureOcr));
                         continue;
                     }
+                    if s.eq_ignore_ascii_case("--shot-qr") {
+                        mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureQr));
+                        continue;
+                    }
                     if s.eq_ignore_ascii_case("--shot-scroll") {
                         mode = Some(LaunchMode::Shot(screenshots::ShotCommand::CaptureScrolling));
                         continue;
@@ -350,6 +355,7 @@ fn parse_launch_mode() -> LaunchMode {
                             severity,
                             duration_ms,
                             action,
+                            click_url: None,
                         }));
                         continue;
                     }

@@ -597,13 +597,18 @@ pub(super) unsafe fn open_in_terminal(dir: &str) -> bool {
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
-    let ps_escaped = trimmed.replace('\'', "''");
-    let ps_params = format!("-NoExit -Command \"Set-Location -LiteralPath '{}'\"", ps_escaped);
-    shell_execute_path(
-        ps_exe.to_string_lossy().as_ref(),
-        Some("open"),
-        Some(&ps_params),
-    )
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    std::process::Command::new(&ps_exe)
+        .env("EASILITH_TERM_DIR", trimmed)
+        .args([
+            "-NoExit",
+            "-Command",
+            "Set-Location -LiteralPath $env:EASILITH_TERM_DIR",
+        ])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .is_ok()
 }
 
 pub(super) unsafe fn open_and_select_in_explorer(path: &str) -> bool {

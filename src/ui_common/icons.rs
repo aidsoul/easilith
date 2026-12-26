@@ -1,5 +1,5 @@
 use super::canvas::Canvas;
-use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Foundation::{COLORREF, RECT};
 
 pub fn draw_chevron_down(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
     let stroke = (1.3 * scale).max(1.1);
@@ -361,6 +361,40 @@ pub fn draw_icon_ocr(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COL
         col,
     );
     canvas.draw_segment(cx, cy - 1.7 * scale, cx, cy + 2.4 * scale, stroke, col);
+}
+
+/// Compact 3-finder QR glyph used for QR detection pills and actions.
+pub fn draw_icon_qr(canvas: &mut Canvas, cx: f32, cy: f32, scale: f32, col: COLORREF) {
+    let s = |v: f32| v * scale;
+    let stroke = (1.15 * scale).max(1.0);
+    let draw_box = |c: &mut Canvas, x0: f32, y0: f32, size: f32| {
+        c.draw_segment(x0, y0, x0 + size, y0, stroke, col);
+        c.draw_segment(x0 + size, y0, x0 + size, y0 + size, stroke, col);
+        c.draw_segment(x0 + size, y0 + size, x0, y0 + size, stroke, col);
+        c.draw_segment(x0, y0 + size, x0, y0, stroke, col);
+    };
+    let box_sz = s(3.6);
+    // Top-left, top-right, bottom-left finder squares
+    draw_box(canvas, cx - s(4.8), cy - s(4.8), box_sz);
+    draw_box(canvas, cx + s(1.2), cy - s(4.8), box_sz);
+    draw_box(canvas, cx - s(4.8), cy + s(1.2), box_sz);
+    // Bottom-right data dots
+    let dot = |c: &mut Canvas, dx: f32, dy: f32| {
+        let half = s(0.95).max(0.8);
+        c.fill_rect(
+            RECT {
+                left: (cx + s(dx) - half).round() as i32,
+                top: (cy + s(dy) - half).round() as i32,
+                right: (cx + s(dx) + half).round() as i32,
+                bottom: (cy + s(dy) + half).round() as i32,
+            },
+            col,
+        );
+    };
+    dot(canvas, 1.9, 1.9);
+    dot(canvas, 4.1, 1.9);
+    dot(canvas, 1.9, 4.1);
+    dot(canvas, 4.1, 4.1);
 }
 
 /// Upward download/update arrow over tray baseline used for app update notifications.

@@ -6,7 +6,7 @@
 
 Управление окнами, курсором, скриншотами, буфером обмена, панелями задач и быстрым поиском — без Electron, WebView2 и фоновой нагрузки.
 
-[![Version](https://img.shields.io/badge/version-1.5.0-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
+[![Version](https://img.shields.io/badge/version-1.6.0-5865F2?style=flat-square)](https://github.com/aidsoul/easilith/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white)](#требования)
 [![Rust](https://img.shields.io/badge/Rust-Win32%20API%200.58-DEA584?style=flat-square&logo=rust&logoColor=1a1a1a)](#архитектура)
 [![Footprint](https://img.shields.io/badge/daemon-3--6%20MB%20RAM%20%7C%200.0%25%20CPU-2EA043?style=flat-square)](#архитектура)
@@ -130,6 +130,7 @@
 | <kbd>Alt</kbd> + <kbd>PrintScreen</kbd> | `CaptureActiveWindow` | Снимок активного окна |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>PrintScreen</kbd> | `CapturePin` | Захват и закрепление фрагмента поверх окон |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>PrintScreen</kbd> | `CaptureOcr` | Захват области и распознавание текста (WinRT OCR) |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>Q</kbd> | `CaptureQr` | Захват области и распознавание QR-кода |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>PrintScreen</kbd> | `CaptureScrolling` | Длинный скриншот с прокруткой |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | `TogglePinClickThrough` | Сквозной режим для закреплённых фрагментов |
 | <kbd>Ctrl</kbd> + <kbd>PrintScreen</kbd> | `OpenScreenshotHistory` | Открыть историю скриншотов |
@@ -165,15 +166,11 @@
       <sub><b>Быстрый поиск (Win+F)</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/launcher-search-modes.png" alt="Режимы поиска" /><br />
-      <sub><b>Режимы и фильтры поиска</b></sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%">
       <img src="docs/screenshots/screenshot-history.png" alt="История скриншотов" /><br />
       <sub><b>История скриншотов</b></sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="33%">
       <img src="docs/screenshots/screenshot-editor.png" alt="Редактор аннотаций" /><br />
       <sub><b>Редактор изображений</b></sub>
@@ -182,6 +179,7 @@
       <img src="docs/screenshots/image-viewer.png" alt="Просмотрщик изображений" /><br />
       <sub><b>Просмотрщик изображений</b></sub>
     </td>
+    <td width="33%"></td>
   </tr>
 </table>
 
@@ -229,6 +227,7 @@ cargo build --workspace --release
 | `--shot-window [HWND]` | Снимок активного окна или окна по хэндлу |
 | `--shot-pin [путь]` | Захват и закрепление фрагмента; с путём — закрепить файл |
 | `--shot-ocr` | Захват области с распознаванием текста |
+| `--shot-qr` | Захват области с распознаванием QR-кода |
 | `--shot-scroll` | Длинный скриншот с прокруткой |
 | `--color-picker` | Запустить экранную пипетку |
 | `--editor [путь]` | Открыть редактор изображений (опционально с файлом) |
@@ -301,7 +300,7 @@ easilith/
     ├── ipc.rs               # защищённый Named Pipe, кадры, конверты, клиент
     ├── config/              # TOML, портативность, атомарная запись, санитизация, автозапуск
     ├── storage.rs           # windows.db (позиции окон, профили), квоты, TTL, восстановление
-    ├── updater.rs           # проверка и установка релизов GitHub с проверкой SHA-256
+    ├── updater/             # проверка и установка релизов GitHub с проверкой SHA-256 (mod, apply, network, verify, release, tests)
     ├── monitors.rs          # перечисление мониторов, DPI, топология
     ├── window_ops.rs        # DWM-границы, безрамочный режим, прозрачность, сетка, перемещение
     ├── window_snap.rs       # магнитное прилипание, модификатор мыши, меню, Roll
@@ -341,7 +340,7 @@ cargo test
 
 Юнит-тесты покрывают конфигурацию и санитизацию, парсинг и конфликты хоткеев, кадрирование IPC, миграцию и ограничения SQLite, индекс и вычисления быстрого поиска, операции редактора, историю буфера обмена, логику обновлений и WindowSnap.
 
-Текущие планы развития (выбор языка и превью OCR, лёгкая запись области в GIF/MP4 через Windows Media Foundation, локализация RU/EN) ведутся в [TODO.md](TODO.md).
+Текущие планы развития (Auto-Redact и оформление скриншотов, улучшения истории буфера обмена, экранная линейка, раскладки окон, QR-сканер, экспорт/импорт конфигурации) ведутся в [TODO.md](TODO.md).
 
 ---
 

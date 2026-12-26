@@ -22,6 +22,11 @@ const DB_CHANNEL_CAPACITY: usize = 512;
 const WRITE_DEBOUNCE_MS: u64 = 1500;
 const BATCH_FLUSH_THRESHOLD: usize = 256;
 
+#[inline]
+fn u64_to_sqlite_i64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
+
 #[derive(Debug, Clone)]
 pub enum LauncherDbCmd {
     UpsertItem(DbItemRow),
@@ -144,6 +149,14 @@ fn open_portable_or_appdata_launcher_db() -> rusqlite::Result<Connection> {
             return Err(rusqlite::Error::InvalidPath(app_dir.to_path_buf()));
         }
         if fs::create_dir_all(app_dir).is_err() {
+            return Err(rusqlite::Error::InvalidPath(app_dir.to_path_buf()));
+        }
+        if reject_symlink_path(
+            app_dir,
+            "Refusing to use AppData directory created through symlink",
+        )
+        .is_err()
+        {
             return Err(rusqlite::Error::InvalidPath(app_dir.to_path_buf()));
         }
     }
@@ -549,7 +562,7 @@ fn apply_user_assist_once(conn: &mut Connection) {
                 let _ = upd.execute(params![
                     run_count.min(10_000) as i64,
                     seed_score,
-                    last_unix as i64,
+                    u64_to_sqlite_i64(last_unix),
                     id
                 ]);
             }
@@ -749,7 +762,7 @@ impl PendingLauncherBatch {
                             item.kind.as_i64(),
                             item.source_root as i64,
                             item.target_path,
-                            item.mtime_unix as i64,
+                            u64_to_sqlite_i64(item.mtime_unix),
                             cur_gen,
                         ]);
                     }
@@ -761,7 +774,7 @@ impl PendingLauncherBatch {
                     if let Ok(mut stmt) =
                         tx.prepare_cached("UPDATE items SET mtime_unix = ?1 WHERE path_key = ?2")
                     {
-                        let _ = stmt.execute(params![mtime_unix as i64, path_key]);
+                        let _ = stmt.execute(params![u64_to_sqlite_i64(mtime_unix), path_key]);
                     }
                 }
                 PendingEvent::RemoveSubtree { path_key } => {
@@ -815,7 +828,11 @@ impl PendingLauncherBatch {
                                  last_launched = ?2
                              WHERE id = ?3",
                         ) {
-                            let _ = stmt.execute(params![new_score, now_secs as i64, id]);
+                            let _ = stmt.execute(params![
+                                new_score,
+                                u64_to_sqlite_i64(now_secs),
+                                id
+                            ]);
                         }
                         if let Some(q) = query_norm {
                             let trimmed = q.trim();
@@ -827,7 +844,11 @@ impl PendingLauncherBatch {
                                         select_count = select_count + 1,
                                         last_used = excluded.last_used",
                                 ) {
-                                    let _ = stmt.execute(params![trimmed, id, now_secs as i64]);
+                                    let _ = stmt.execute(params![
+                                        trimmed,
+                                        id,
+                                        u64_to_sqlite_i64(now_secs)
+                                    ]);
                                 }
                             }
                         }
@@ -970,7 +991,7 @@ fn commit_full_scan(
                 item.kind.as_i64(),
                 item.source_root as i64,
                 item.target_path,
-                item.mtime_unix as i64,
+                u64_to_sqlite_i64(item.mtime_unix),
                 next_gen,
             ]);
         }
@@ -1034,7 +1055,7 @@ fn commit_root_rescan(conn: &mut Connection, root_prefix_key: &str, items: Vec<D
                 item.kind.as_i64(),
                 item.source_root as i64,
                 item.target_path,
-                item.mtime_unix as i64,
+                u64_to_sqlite_i64(item.mtime_unix),
                 next_gen,
             ]);
         }

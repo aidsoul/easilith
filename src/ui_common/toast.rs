@@ -1,6 +1,6 @@
 use super::{
     draw_close_x, draw_icon_error, draw_icon_info, draw_icon_success, draw_icon_update,
-    draw_icon_warning, draw_text_line, measure_text_width, pt_in_rect, ui_font_face,
+    draw_icon_warning, draw_text_line, measure_text_width, pt_in_rect, to_wide, ui_font_face,
     unpack_lparam_coords, Canvas, OwnedFont, COL_ACCENT, COL_BTN_HOVER, COL_CARD, COL_CARD_BORDER,
     COL_ERROR_TEXT, COL_MENU_BORDER, COL_SUCCESS_TEXT, COL_TEXT_MUTED, COL_TEXT_PRIMARY,
     COL_WARNING_TEXT, DT_EDITCONTROL_FLAG,
@@ -22,6 +22,9 @@ use windows::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, HGDIOBJ,
     PAINTSTRUCT, TRANSPARENT,
 };
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -33,11 +36,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA,
     HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY,
-    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOWNORMAL, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
 
 pub const TOAST_CLASS: PCWSTR = w!("EasilithNotificationToast");
 pub const WM_APP_OPEN_SYSTEM_TAB: u32 = 0x8026;
@@ -123,6 +139,64 @@ impl ToastAction {
     }
 }
 
+/// Returns `true` only for well-formed `http://` or `https://` URLs with no whitespace,
+/// control characters, shell-ambiguous punctuation, or embedded userinfo (`@`).
+pub fn is_safe_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`')
+        })
+    {
+        return false;
+    }
+    let rest = if trimmed.len() > 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        &trimmed[8..]
+    } else if trimmed.len() > 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        &trimmed[7..]
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.starts_with(':')
+        && !host.contains('@')
+}
+
+pub(crate) fn open_safe_http_url(url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let op = to_wide("open");
+        let target = to_wide(url.trim());
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+                .is_ok();
+            let _ = ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL.0,
+            );
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastSpec {
     pub title: String,
@@ -130,11 +204,24 @@ pub struct ToastSpec {
     pub severity: ToastSeverity,
     pub duration_ms: u32,
     pub action: ToastAction,
+    /// Optional validated `http://` / `https://` URL opened when an in-process toast body is clicked.
+    /// Never populated from `--toast` CLI arguments.
+    pub click_url: Option<String>,
 }
 
 impl ToastSpec {
     pub fn with_action(mut self, action: ToastAction) -> Self {
         self.action = action;
+        self
+    }
+
+    /// Attaches a validated `http://` or `https://` URL to open when the in-process toast is clicked.
+    pub fn with_click_url(mut self, url: impl Into<String>) -> Self {
+        let candidate = url.into();
+        let trimmed = candidate.trim();
+        if is_safe_http_url(trimmed) {
+            self.click_url = Some(trimmed.to_string());
+        }
         self
     }
 
@@ -152,6 +239,7 @@ pub fn toast_error(title: impl Into<String>, message: impl Into<String>) -> Toas
         severity: ToastSeverity::Error,
         duration_ms: 4800,
         action: ToastAction::None,
+        click_url: None,
     }
 }
 
@@ -162,6 +250,7 @@ pub fn toast_warning(title: impl Into<String>, message: impl Into<String>) -> To
         severity: ToastSeverity::Warning,
         duration_ms: 4200,
         action: ToastAction::None,
+        click_url: None,
     }
 }
 
@@ -172,6 +261,7 @@ pub fn toast_success(title: impl Into<String>, message: impl Into<String>) -> To
         severity: ToastSeverity::Success,
         duration_ms: 3400,
         action: ToastAction::None,
+        click_url: None,
     }
 }
 
@@ -183,6 +273,7 @@ pub fn toast_info(title: impl Into<String>, message: impl Into<String>) -> Toast
         severity: ToastSeverity::Info,
         duration_ms: 3600,
         action: ToastAction::None,
+        click_url: None,
     }
 }
 
@@ -194,6 +285,7 @@ pub fn toast_update(version: &str, details: impl Into<String>) -> ToastSpec {
         severity: ToastSeverity::Update,
         duration_ms: 9500,
         action: ToastAction::OpenSettings,
+        click_url: None,
     }
 }
 
@@ -640,6 +732,7 @@ struct ToastState {
     body_is_multiline: bool,
     severity: ToastSeverity,
     action: ToastAction,
+    click_url: Option<String>,
     duration_ms: u32,
     elapsed_ms: u32,
     hovered: bool,
@@ -821,6 +914,7 @@ impl ToastState {
             body_is_multiline,
             severity: spec.severity,
             action: spec.action,
+            click_url: spec.click_url.filter(|u| is_safe_http_url(u)),
             duration_ms: spec.duration_ms.clamp(2000, 15_000),
             elapsed_ms: 0,
             hovered: false,
@@ -998,8 +1092,8 @@ impl ToastState {
 
         let _ = GdiFlush();
 
-        let card_border = if self.action != ToastAction::None && self.hover_target == ToastHit::Body
-        {
+        let has_click = self.action != ToastAction::None || self.click_url.is_some();
+        let card_border = if has_click && self.hover_target == ToastHit::Body {
             accent
         } else {
             COL_MENU_BORDER
@@ -1113,7 +1207,7 @@ pub fn run_toast_blocking(mut spec: ToastSpec) {
     boxed.win_x = win_x;
     boxed.win_y = win_y;
 
-    let action_to_run = unsafe {
+    let (action_to_run, url_to_open) = unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
             drop(boxed);
             return;
@@ -1177,16 +1271,21 @@ pub fn run_toast_blocking(mut spec: ToastSpec) {
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
-        let boxed = Box::from_raw(raw_state);
-        let action = if boxed.clicked_action {
-            boxed.action
+        let mut boxed = Box::from_raw(raw_state);
+        let result = if boxed.clicked_action {
+            (boxed.action, boxed.click_url.take())
         } else {
-            ToastAction::None
+            (ToastAction::None, None)
         };
         drop(boxed);
-        action
+        result
     };
     ipc::trim_process_working_set();
+
+    if let Some(url) = url_to_open {
+        open_safe_http_url(&url);
+        return;
+    }
 
     if matches!(
         action_to_run,
@@ -1261,7 +1360,7 @@ unsafe extern "system" fn toast_wnd_proc(
                 let state = &*ptr;
                 let hand = state.hover_target == ToastHit::Close
                     || (state.hover_target == ToastHit::Body
-                        && state.action != ToastAction::None);
+                        && (state.action != ToastAction::None || state.click_url.is_some()));
                 let cur_id = if hand { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cur) = LoadCursorW(HINSTANCE::default(), cur_id) {
                     SetCursor(cur);
@@ -1344,7 +1443,7 @@ unsafe extern "system" fn toast_wnd_proc(
                 if pressed == Some(ToastHit::Close) && released == ToastHit::Close {
                     true
                 } else if pressed == Some(ToastHit::Body) && released == ToastHit::Body {
-                    if state.action != ToastAction::None {
+                    if state.action != ToastAction::None || state.click_url.is_some() {
                         state.clicked_action = true;
                     }
                     true
@@ -1402,5 +1501,28 @@ unsafe extern "system" fn toast_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_http_url;
+
+    #[test]
+    fn validates_safe_http_urls_and_rejects_unsafe_inputs() {
+        assert!(is_safe_http_url("https://example.com"));
+        assert!(is_safe_http_url("http://localhost:8080/test?a=1&b=2#frag"));
+        assert!(is_safe_http_url("  https://rust-lang.org/learn  "));
+
+        assert!(!is_safe_http_url(""));
+        assert!(!is_safe_http_url("https://"));
+        assert!(!is_safe_http_url("https://.evil.com"));
+        assert!(!is_safe_http_url("https://google.com@evil.com/login"));
+        assert!(!is_safe_http_url("https://example.com\\path"));
+        assert!(!is_safe_http_url("https://example.com/\"foo\""));
+        assert!(!is_safe_http_url("javascript:void(0)"));
+        assert!(!is_safe_http_url("file:///C:/Temp/readme.txt"));
+        assert!(!is_safe_http_url("ftp://example.com/archive.zip"));
+        assert!(!is_safe_http_url("custom-scheme:open"));
     }
 }

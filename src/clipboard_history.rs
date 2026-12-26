@@ -3,7 +3,7 @@ use crate::launcher::index::{fold_lower, fuzzy_score, ItemKind, ResultSection, S
 use crate::storage::now_unix_secs;
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicIsize, AtomicU16, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -350,19 +350,21 @@ impl ClipboardHistoryController {
             cfg.clipboard_history_max_entry_bytes,
         ));
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<bool>(1);
 
         let t_store = Arc::clone(&store);
         let t_hwnd = Arc::clone(&hwnd_raw);
+        let t_cancelled = Arc::clone(&cancelled);
 
         let handle = thread::Builder::new()
             .name("easilith-clipboard-history".into())
             .spawn(move || {
                 #[cfg(windows)]
-                run_listener_thread(t_store, t_hwnd, ready_tx);
+                run_listener_thread(t_store, t_hwnd, t_cancelled, ready_tx);
                 #[cfg(not(windows))]
                 {
-                    let _ = (t_store, t_hwnd);
+                    let _ = (t_store, t_hwnd, t_cancelled);
                     let _ = ready_tx.send(true);
                 }
             })
@@ -372,6 +374,23 @@ impl ClipboardHistoryController {
             .recv_timeout(std::time::Duration::from_secs(3))
             .unwrap_or(false);
         if !ok {
+            cancelled.store(true, Ordering::SeqCst);
+            #[cfg(windows)]
+            {
+                let raw = hwnd_raw.swap(0, Ordering::SeqCst);
+                if raw != 0 {
+                    unsafe {
+                        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                        let _ = PostMessageW(
+                            HWND(raw as *mut _),
+                            WM_APP_CLIP_QUIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
             let _ = handle.join();
             return None;
         }
@@ -609,6 +628,7 @@ mod win32_listener {
     pub(super) fn run_listener_thread(
         store: Arc<ClipboardHistoryStore>,
         hwnd_out: Arc<AtomicIsize>,
+        cancelled: Arc<AtomicBool>,
         ready_tx: crossbeam_channel::Sender<bool>,
     ) {
         unsafe {
@@ -651,7 +671,17 @@ mod win32_listener {
                 *cell.borrow_mut() = Some(ListenerState { store, formats });
             });
 
-            hwnd_out.store(hwnd.0 as isize, Ordering::Release);
+            hwnd_out.store(hwnd.0 as isize, Ordering::SeqCst);
+            if cancelled.load(Ordering::SeqCst) {
+                hwnd_out.swap(0, Ordering::SeqCst);
+                LISTENER_STATE.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                let _ = RemoveClipboardFormatListener(hwnd);
+                let _ = DestroyWindow(hwnd);
+                let _ = ready_tx.send(false);
+                return;
+            }
             let _ = ready_tx.send(true);
 
             let mut msg = MSG::default();
@@ -663,7 +693,7 @@ mod win32_listener {
             LISTENER_STATE.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            hwnd_out.store(0, Ordering::Release);
+            hwnd_out.store(0, Ordering::SeqCst);
         }
     }
 }

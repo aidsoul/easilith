@@ -151,10 +151,11 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `screenshots_quality` | uint8 | 90 | Качество сжатия для WebP и JPEG, диапазон 50..100 |
 | `screenshots_preview_duration_sec` | uint8 | 5 | Время показа предпросмотра; 0 отключает |
 | `screenshots_delay_sec` | uint8 | 0 | Задержка захвата в секундах, максимум 10 |
+| `screenshots_auto_qr_mode` | перечисление | `Suggest` | Автопоиск QR-кодов в миниатюре превью |
 
 Схемы папок: `ByProcessAndMonth` создаёт `<корень>\<Процесс>\<ГГГГ-ММ>\`, `ByMonth` создаёт `<корень>\<Месяц.Год>\`. Если папка захвата недоступна для записи, используется резервная папка `Pictures\Screenshots` или `Documents\Screenshots`.
 
-Форматы: `WebP`, `Png`, `Jpeg`. Качество применяется только к сжимаемым форматам.
+Форматы: `WebP`, `Png`, `Jpeg`. Качество применяется только к сжимаемым форматам. Режимы автопоиска QR в превью: `Off` (выключен), `Suggest` (показать кнопку открытия ссылки или копирования), `AutoCopy` (автоматически копировать найденный текст/ссылку в буфер, ссылка открывается только по клику).
 
 ### 4.6 Жесты заголовка и свободный курсор
 
@@ -209,7 +210,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `chord_timeout_ms` | uint32 | 1500 | Таймаут ожидания второго шага аккорда, диапазон 500..5000 |
 | `excluded_classes` | массив строк | четыре системных класса | Окна и процессы, которые не участвуют в управлении |
 | `window_memory_exclusions` | массив строк | шесть системных процессов | Процессы, позиции которых не запоминаются |
-| `hotkeys` | таблица | 22 сочетания | Сопоставление комбинации и действия |
+| `hotkeys` | таблица | 23 сочетания | Сопоставление комбинации и действия |
 | `chord_bindings` | таблица | 12 сочетаний | Сопоставление второй клавиши аккорда и действия |
 
 Значения по умолчанию для `excluded_classes`: `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Progman`, `WorkerW`.
@@ -234,13 +235,13 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 
 ## 6. Хоткеи и аккорды
 
-`hotkeys` — таблица, где ключ является сочетанием клавиш, а значение — действием (`CommandAction`, всего 39 вариантов):
+`hotkeys` — таблица, где ключ является сочетанием клавиш, а значение — действием (`CommandAction`, всего 40 вариантов):
 
 - **Окна и курсор:** `ToggleFreeCursor`, `MoveToNextMonitor`, `MoveToPrevMonitor`, `SwapMonitorWindows`, `ToggleAlwaysOnTop`, `ToggleBorderlessFullscreen`, `ToggleCompactBorderless`, `MinimizeToTray`, `CenterWindow`, `LowerWindow`, `MinimizeOtherWindows`, `OpenWindowActionMenu`, `ToggleRollWindow`.
 - **Сетка окон:** `TileLeftHalf`, `TileRightHalf`, `TileTopHalf`, `TileBottomHalf`, `TileTopLeftQuarter`, `TileTopRightQuarter`, `TileBottomLeftQuarter`, `TileBottomRightQuarter`, `TileLeftThird`, `TileCenterThird`, `TileRightThird`, `TileLeftTwoThirds`, `TileRightTwoThirds`, `TileCyclePreset`.
-- **Скриншоты и инструменты:** `CaptureRegion`, `CaptureScreen`, `CaptureActiveWindow`, `CapturePin`, `CaptureOcr`, `CaptureScrolling`, `TogglePinClickThrough`, `OpenScreenshotHistory`, `ToggleLauncher`, `OpenImageEditor`, `KillActiveProcess`, `KillProcessByClick`.
+- **Скриншоты и инструменты:** `CaptureRegion`, `CaptureScreen`, `CaptureActiveWindow`, `CapturePin`, `CaptureOcr`, `CaptureQr`, `CaptureScrolling`, `TogglePinClickThrough`, `OpenScreenshotHistory`, `ToggleLauncher`, `OpenImageEditor`, `KillActiveProcess`, `KillProcessByClick`.
 
-По умолчанию в `[hotkeys]` назначены следующие 22 сочетания:
+По умолчанию в `[hotkeys]` назначены следующие 23 сочетания:
 
 | Сочетание | Действие |
 | --- | --- |
@@ -257,6 +258,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `Alt+PrintScreen` | `CaptureActiveWindow` |
 | `Ctrl+Shift+PrintScreen` | `CapturePin` |
 | `Alt+Shift+PrintScreen` | `CaptureOcr` |
+| `Ctrl+Alt+Shift+Q` | `CaptureQr` |
 | `Ctrl+Alt+PrintScreen` | `CaptureScrolling` |
 | `Ctrl+Alt+Shift+T` | `TogglePinClickThrough` |
 | `Ctrl+PrintScreen` | `OpenScreenshotHistory` |
@@ -282,6 +284,7 @@ enable_screenshots_module = true
 screenshots_format = "Png"
 screenshots_quality = 90
 screenshots_preview_duration_sec = 5
+screenshots_auto_qr_mode = "Suggest"
 
 enable_window_snap_module = true
 window_snap_modifier = "alt"

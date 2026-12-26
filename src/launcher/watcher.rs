@@ -225,7 +225,7 @@ extern "system" {
     fn SetEvent(h_event: isize) -> i32;
     fn ResetEvent(h_event: isize) -> i32;
     fn CloseHandle(h_object: isize) -> i32;
-    fn CancelIoEx(h_file: isize, lp_overlapped: *mut RawOverlapped) -> i32;
+    fn CancelIoEx(h_file: isize, lp_overlapped: *mut crate::ipc::Overlapped) -> i32;
     fn WaitForMultipleObjects(
         n_count: u32,
         lp_handles: *const isize,
@@ -234,7 +234,7 @@ extern "system" {
     ) -> u32;
     fn GetOverlappedResult(
         h_file: isize,
-        lp_overlapped: *mut RawOverlapped,
+        lp_overlapped: *mut crate::ipc::Overlapped,
         lp_number_of_bytes_transferred: *mut u32,
         b_wait: i32,
     ) -> i32;
@@ -254,21 +254,10 @@ extern "system" {
         b_watch_subtree: i32,
         dw_notify_filter: u32,
         lp_bytes_returned: *mut u32,
-        lp_overlapped: *mut RawOverlapped,
+        lp_overlapped: *mut crate::ipc::Overlapped,
         lp_completion_routine: *const std::ffi::c_void,
     ) -> i32;
     fn GetLastError() -> u32;
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct RawOverlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: isize,
 }
 
 #[cfg(windows)]
@@ -331,7 +320,7 @@ struct ActiveWatch {
     is_recent_dir: bool,
     dir_handle: isize,
     event_handle: isize,
-    overlapped: Box<RawOverlapped>,
+    overlapped: Box<crate::ipc::Overlapped>,
     buffer: Vec<u32>,
     armed: bool,
     overflow_rescan_at: Option<Instant>,
@@ -370,7 +359,7 @@ impl ActiveWatch {
                 is_recent_dir,
                 dir_handle,
                 event_handle,
-                overlapped: Box::new(RawOverlapped {
+                overlapped: Box::new(crate::ipc::Overlapped {
                     h_event: event_handle,
                     ..Default::default()
                 }),

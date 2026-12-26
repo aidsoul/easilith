@@ -348,6 +348,10 @@ fn default_screenshot_folder_mode() -> ScreenshotFolderMode {
     ScreenshotFolderMode::ByProcessAndMonth
 }
 
+fn default_screenshot_auto_qr_mode() -> ScreenshotAutoQrMode {
+    ScreenshotAutoQrMode::Suggest
+}
+
 fn default_screenshot_quality() -> u8 {
     90
 }
@@ -416,6 +420,7 @@ fn default_hotkeys() -> HashMap<String, CommandAction> {
         "Alt+Shift+PrintScreen".into(),
         CommandAction::CaptureOcr,
     );
+    hotkeys.insert("Ctrl+Alt+Shift+Q".into(), CommandAction::CaptureQr);
     hotkeys.insert(
         "Ctrl+Alt+PrintScreen".into(),
         CommandAction::CaptureScrolling,
@@ -490,6 +495,29 @@ pub enum ScreenshotFolderMode {
     ByProcessAndMonth,
     /// `<root>\<Месяц.Год>\<файл>`
     ByMonth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenshotAutoQrMode {
+    Off,
+    Suggest,
+    AutoCopy,
+}
+
+impl ScreenshotAutoQrMode {
+    pub const ALL: [ScreenshotAutoQrMode; 3] = [
+        ScreenshotAutoQrMode::Off,
+        ScreenshotAutoQrMode::Suggest,
+        ScreenshotAutoQrMode::AutoCopy,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ScreenshotAutoQrMode::Off => "Выкл",
+            ScreenshotAutoQrMode::Suggest => "Кнопка",
+            ScreenshotAutoQrMode::AutoCopy => "Автокопировать",
+        }
+    }
 }
 
 impl ScreenshotFolderMode {
@@ -817,6 +845,8 @@ pub struct AppConfig {
     pub screenshots_preview_duration_sec: u8,
     #[serde(default)]
     pub screenshots_delay_sec: u8,
+    #[serde(default = "default_screenshot_auto_qr_mode")]
+    pub screenshots_auto_qr_mode: ScreenshotAutoQrMode,
 
     #[serde(default = "default_true")]
     pub enable_middle_click_transfer: bool,
@@ -938,6 +968,7 @@ impl Default for AppConfig {
             screenshots_quality: default_screenshot_quality(),
             screenshots_preview_duration_sec: default_screenshots_preview_duration_sec(),
             screenshots_delay_sec: 0,
+            screenshots_auto_qr_mode: default_screenshot_auto_qr_mode(),
             enable_middle_click_transfer: true,
             enable_wheel_opacity: true,
             transfer_trigger: default_transfer_trigger(),
@@ -1232,7 +1263,7 @@ impl AppConfig {
 
     /// Returns `true` when at least one non-disabled hotkey action (or chord prefix) needs `WH_KEYBOARD_LL`
     /// (excluding screenshot hotkeys already registered via native Win32 `RegisterHotKey`).
-    pub fn has_active_hook_hotkeys(&self, native_screenshot_mask: u8) -> bool {
+    pub fn has_active_hook_hotkeys(&self, native_screenshot_mask: u16) -> bool {
         if self.has_active_chord_hotkeys() {
             return true;
         }
@@ -1273,7 +1304,7 @@ impl AppConfig {
 
     /// Returns `true` only when active hook-backed hotkeys, All-Monitors Alt+Tab,
     /// or keyboard titlebar triggers need `WH_KEYBOARD_LL`.
-    pub fn needs_keyboard_hook_for_mask(&self, native_screenshot_mask: u8) -> bool {
+    pub fn needs_keyboard_hook_for_mask(&self, native_screenshot_mask: u16) -> bool {
         self.has_active_hook_hotkeys(native_screenshot_mask)
             || self.effective_alt_tab_mode() == AltTabPositionMode::AllMonitors
             || self.titlebar_needs_keyboard_hook()

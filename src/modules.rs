@@ -46,10 +46,10 @@ const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 /// conflict so the daemon can surface a background warning toast once.
 struct ScreenshotHotkeysController {
     daemon_hwnd: HWND,
-    attempted: [(CommandAction, Option<u32>); 8],
+    attempted: [(CommandAction, Option<u32>); 9],
     registered: Vec<(i32, CommandAction, u32)>,
     conflicts: Vec<(CommandAction, HotkeyBinding)>,
-    native_mask: u8,
+    native_mask: u16,
 }
 
 impl ScreenshotHotkeysController {
@@ -60,6 +60,7 @@ impl ScreenshotHotkeysController {
             CommandAction::CaptureActiveWindow,
             CommandAction::CapturePin,
             CommandAction::CaptureOcr,
+            CommandAction::CaptureQr,
             CommandAction::CaptureScrolling,
             CommandAction::TogglePinClickThrough,
             CommandAction::OpenScreenshotHistory,
@@ -73,11 +74,12 @@ impl ScreenshotHotkeysController {
             (actions[5], cfg.hotkey_for_action(actions[5]).map(|b| b.pack())),
             (actions[6], cfg.hotkey_for_action(actions[6]).map(|b| b.pack())),
             (actions[7], cfg.hotkey_for_action(actions[7]).map(|b| b.pack())),
+            (actions[8], cfg.hotkey_for_action(actions[8]).map(|b| b.pack())),
         ];
         let mut ctrl = Self {
             daemon_hwnd,
             attempted,
-            registered: Vec::with_capacity(8),
+            registered: Vec::with_capacity(9),
             conflicts: Vec::new(),
             native_mask: 0,
         };

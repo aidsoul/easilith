@@ -132,6 +132,7 @@ static HOTKEY_TABLE: [AtomicU32; CommandAction::ALL.len()] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
     AtomicU32::new(0),
+    AtomicU32::new(0),
 ];
 /// 256-bit presence bitmap of active virtual-key codes in `HOTKEY_TABLE` for O(1) rejection on typing.
 static HOTKEY_VK_MASK: [AtomicU64; 4] = [
@@ -164,7 +165,7 @@ static CHORD_TABLE: [AtomicU32; CommandAction::ALL.len()] = [
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
     AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
-    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
+    AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0),
 ];
 /// Lock-free WindowSnap modifier + mouse button bindings and coalesced drag state.
 static SNAP_MODULE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -185,7 +186,7 @@ static CAPTURE_DAEMON_HWND: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_MODE: AtomicU8 = AtomicU8::new(CAPTURE_MODE_NONE);
 /// Bitmask of screenshot actions currently registered via native Win32 `RegisterHotKey`.
 /// Any screenshot action whose bit is 0 falls back cleanly to `WH_KEYBOARD_LL`.
-static SCREENSHOT_NATIVE_HOTKEY_MASK: AtomicU8 = AtomicU8::new(0);
+static SCREENSHOT_NATIVE_HOTKEY_MASK: AtomicU16 = AtomicU16::new(0);
 /// Desired hook installation state communicated to the dedicated `easilith-llhooks` pure-pump thread.
 static WANT_MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
 static WANT_KEYBOARD_HOOK: AtomicBool = AtomicBool::new(false);
@@ -253,12 +254,12 @@ pub fn abort_snap_drag() {
 }
 
 #[inline]
-pub fn set_screenshot_native_hotkey_mask(mask: u8) {
+pub fn set_screenshot_native_hotkey_mask(mask: u16) {
     SCREENSHOT_NATIVE_HOTKEY_MASK.store(mask, Ordering::Release);
 }
 
 #[inline]
-pub fn screenshot_native_hotkey_mask() -> u8 {
+pub fn screenshot_native_hotkey_mask() -> u16 {
     SCREENSHOT_NATIVE_HOTKEY_MASK.load(Ordering::Acquire)
 }
 

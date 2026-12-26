@@ -73,11 +73,11 @@ pub(crate) struct SecurityAttributes {
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: isize,
+    pub(crate) internal: usize,
+    pub(crate) internal_high: usize,
+    pub(crate) offset: u32,
+    pub(crate) offset_high: u32,
+    pub(crate) h_event: isize,
 }
 
 #[cfg(windows)]
@@ -2015,6 +2015,15 @@ mod tests {
             ..Default::default()
         };
 
+        let sample_profile = AppProfileRecord {
+            exe_name: "game.exe".into(),
+            force_borderless: true,
+            auto_free_cursor: true,
+            exclude_window_snap: false,
+            exclude_window_memory: false,
+            updated_at: 1_750_000_000,
+        };
+
         let requests = [
             IpcRequest::GetRuntimeState,
             IpcRequest::ApplyConfig(cfg.clone()),
@@ -2022,9 +2031,13 @@ mod tests {
             IpcRequest::BeginInputCapture(InputCaptureKind::Trigger),
             IpcRequest::CancelInputCapture,
             IpcRequest::ClearWindowMemory,
+            IpcRequest::ClearClipboardHistory,
             IpcRequest::RebuildLauncherIndex,
             IpcRequest::GetDiagLogs,
             IpcRequest::ClearDiagLogs,
+            IpcRequest::GetAppProfiles,
+            IpcRequest::UpsertAppProfile(sample_profile.clone()),
+            IpcRequest::DeleteAppProfile("game.exe".into()),
             IpcRequest::OpenScreenshotEditor(r"C:\shot.png".into()),
             IpcRequest::OpenScreenshotViewer(r"C:\shot.webp".into()),
             IpcRequest::OpenImageEditor(None),
@@ -2056,7 +2069,11 @@ mod tests {
                 modules: snap,
             },
             IpcResponse::WindowHistoryCleared { cleared_count: 7 },
+            IpcResponse::ClipboardHistoryCleared { cleared_count: 3 },
             IpcResponse::LauncherIndexRebuilt { indexed_count: 1234 },
+            IpcResponse::AppProfiles {
+                profiles: vec![sample_profile],
+            },
             IpcResponse::DiagLogs {
                 entries: vec![DiagLogEntryWire {
                     unix_secs: 1_700_000_000,

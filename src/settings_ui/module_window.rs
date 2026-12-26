@@ -61,6 +61,7 @@ pub(super) enum ModuleHitTarget {
     AddRunningExclusion(usize),
     RefreshRunningExes,
     ToggleScreenshotsClipboard,
+    SelectScreenshotAutoQrMode(usize),
     SelectScreenshotPreview(usize),
     SelectScreenshotDelay(usize),
     SelectScreenshotFormat(usize),

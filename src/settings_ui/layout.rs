@@ -1,7 +1,7 @@
 use super::state::{ModuleCategory, ModuleId};
 use crate::config::{
-    ImageEditorLaunchMode, ImageViewerWheelMode, ScreenshotFolderMode, ScreenshotFormat,
-    SnapModifier,
+    ImageEditorLaunchMode, ImageViewerWheelMode, ScreenshotAutoQrMode, ScreenshotFolderMode,
+    ScreenshotFormat, SnapModifier,
 };
 use crate::hotkeys::CommandAction;
 use windows::Win32::Foundation::RECT;
@@ -77,6 +77,8 @@ pub(super) const SCREENSHOT_FOLDER_MODE_PRESETS: [ScreenshotFolderMode; Screensh
     ScreenshotFolderMode::ALL;
 pub(super) const SCREENSHOT_QUALITY_PRESETS: [u8; 5] = [75, 85, 90, 95, 100];
 pub(super) const SCREENSHOT_PREVIEW_PRESETS: [u8; 5] = [0, 3, 5, 8, 10];
+pub(super) const SCREENSHOT_AUTO_QR_PRESETS: [ScreenshotAutoQrMode; ScreenshotAutoQrMode::ALL.len()] =
+    ScreenshotAutoQrMode::ALL;
 pub(super) const SCREENSHOT_DELAY_PRESETS: [u8; 3] = [0, 3, 5];
 pub(super) const IMAGE_VIEWER_WHEEL_PRESETS: [ImageViewerWheelMode; ImageViewerWheelMode::ALL.len()] =
     ImageViewerWheelMode::ALL;
@@ -138,12 +140,13 @@ pub(super) const HOTKEYS_GROUP_WINDOW_SNAP: [CommandAction; 5] = [
     CommandAction::MinimizeOtherWindows,
 ];
 pub(super) const HOTKEYS_GROUP_CURSOR: [CommandAction; 1] = [CommandAction::ToggleFreeCursor];
-pub(super) const HOTKEYS_GROUP_SCREENSHOTS: [CommandAction; 8] = [
+pub(super) const HOTKEYS_GROUP_SCREENSHOTS: [CommandAction; 9] = [
     CommandAction::CaptureRegion,
     CommandAction::CaptureScreen,
     CommandAction::CaptureActiveWindow,
     CommandAction::CapturePin,
     CommandAction::CaptureOcr,
+    CommandAction::CaptureQr,
     CommandAction::CaptureScrolling,
     CommandAction::TogglePinClickThrough,
     CommandAction::OpenScreenshotHistory,
@@ -521,6 +524,9 @@ pub(super) struct ModuleWindowLayout {
     pub(super) row_shots_preview: RECT,
     pub(super) shots_preview_well: RECT,
     pub(super) btn_shots_previews: [RECT; 5],
+    pub(super) row_shots_auto_qr: RECT,
+    pub(super) shots_auto_qr_well: RECT,
+    pub(super) btn_shots_auto_qrs: [RECT; 3],
     pub(super) row_shots_delay: RECT,
     pub(super) shots_delay_well: RECT,
     pub(super) btn_shots_delays: [RECT; 3],
@@ -697,7 +703,7 @@ impl ModuleWindowLayout {
             ModuleId::FreeCursor => 338,
             ModuleId::AltTab => 330,
             ModuleId::WindowMemory => 685,
-            ModuleId::Screenshots => 724,
+            ModuleId::Screenshots => 796,
             ModuleId::SecondaryTaskbar => 474,
             ModuleId::ImageViewer => 584,
             ModuleId::Launcher => 1184,
@@ -764,30 +770,36 @@ impl ModuleWindowLayout {
             btn_shots_previews[idx] = rect(x, 212, 51, 22); // ends 778 inside well 512..780
         }
 
+        let btn_shots_auto_qrs = [
+            rect(493, 250, 60, 22),  // Выкл
+            rect(555, 250, 84, 22),  // Кнопка
+            rect(641, 250, 136, 22), // Автокопировать (ends 777 inside well 490..780)
+        ];
+
         let mut btn_shots_delays = [RECT::default(); 3];
         for idx in 0..3 {
             let x = 619 + (idx as i32) * 53;
-            btn_shots_delays[idx] = rect(x, 250, 52, 22); // ends 777 inside well 616..780
+            btn_shots_delays[idx] = rect(x, 288, 52, 22); // ends 777 inside well 616..780
         }
 
         let mut btn_shots_formats = [RECT::default(); 3];
         for idx in 0..3 {
             let x = 437 + (idx as i32) * 47;
-            btn_shots_formats[idx] = rect(x, 288, 45, 22); // well 434..580
+            btn_shots_formats[idx] = rect(x, 326, 45, 22); // well 434..580
         }
 
         let mut btn_shots_qualities = [RECT::default(); 5];
         for idx in 0..5 {
             let x = 589 + (idx as i32) * 38;
-            btn_shots_qualities[idx] = rect(x, 288, 36, 22); // ends 777 inside well 586..780
+            btn_shots_qualities[idx] = rect(x, 326, 36, 22); // ends 777 inside well 586..780
         }
 
-        let btn_shots_folder_modes = [rect(495, 326, 150, 22), rect(647, 326, 130, 22)]; // well 492..780
+        let btn_shots_folder_modes = [rect(495, 364, 150, 22), rect(647, 364, 130, 22)]; // well 492..780
 
         let mut shots_hotkey_rows = [RECT::default(); HOTKEYS_GROUP_SCREENSHOTS.len()];
         let mut btn_shots_hotkeys = [RECT::default(); HOTKEYS_GROUP_SCREENSHOTS.len()];
         for idx in 0..HOTKEYS_GROUP_SCREENSHOTS.len() {
-            let y = 432 + (idx as i32) * 34;
+            let y = 470 + (idx as i32) * 34;
             shots_hotkey_rows[idx] = rect(MODULE_ROW_LEFT, y, 544, 34);
             btn_shots_hotkeys[idx] = rect(610, y + 4, 170, 26); // ends 780
         }
@@ -946,26 +958,29 @@ impl ModuleWindowLayout {
             ),
             btn_refresh_exes: rect(756, 464, 24, 24), // square icon button, ends 780
             // Screenshots
-            card_shots_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 226),
+            card_shots_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 264),
             row_shots_clipboard: rect(MODULE_ROW_LEFT, 168, 544, 34),
             row_shots_preview: rect(MODULE_ROW_LEFT, 206, 544, 34),
             shots_preview_well: rect(512, 210, 268, 26), // ends 780
             btn_shots_previews,
-            row_shots_delay: rect(MODULE_ROW_LEFT, 244, 544, 34),
-            shots_delay_well: rect(616, 248, 164, 26), // ends 780
+            row_shots_auto_qr: rect(MODULE_ROW_LEFT, 244, 544, 34),
+            shots_auto_qr_well: rect(490, 248, 290, 26), // ends 780
+            btn_shots_auto_qrs,
+            row_shots_delay: rect(MODULE_ROW_LEFT, 282, 544, 34),
+            shots_delay_well: rect(616, 286, 164, 26), // ends 780
             btn_shots_delays,
-            row_shots_format: rect(MODULE_ROW_LEFT, 282, 544, 34),
-            shots_format_well: rect(434, 286, 146, 26),
+            row_shots_format: rect(MODULE_ROW_LEFT, 320, 544, 34),
+            shots_format_well: rect(434, 324, 146, 26),
             btn_shots_formats,
-            shots_quality_well: rect(586, 286, 194, 26), // ends 780
+            shots_quality_well: rect(586, 324, 194, 26), // ends 780
             btn_shots_qualities,
-            row_shots_folder_mode: rect(MODULE_ROW_LEFT, 320, 544, 34),
-            shots_folder_mode_well: rect(492, 324, 288, 26), // ends 780
+            row_shots_folder_mode: rect(MODULE_ROW_LEFT, 358, 544, 34),
+            shots_folder_mode_well: rect(492, 362, 288, 26), // ends 780
             btn_shots_folder_modes,
-            row_shots_dir: rect(MODULE_ROW_LEFT, 358, 544, 30),
-            rect_shots_dir: rect(316, 360, 378, 26),
-            btn_shots_browse: rect(700, 360, 80, 26), // ends 780
-            card_shots_hotkeys: rect(CONTENT_LEFT, 428, CONTENT_W, 280),
+            row_shots_dir: rect(MODULE_ROW_LEFT, 396, 544, 30),
+            rect_shots_dir: rect(316, 398, 378, 26),
+            btn_shots_browse: rect(700, 398, 80, 26), // ends 780
+            card_shots_hotkeys: rect(CONTENT_LEFT, 466, CONTENT_W, 314),
             shots_hotkey_rows,
             btn_shots_hotkeys,
             btn_open_history: rect(378, footer_y, 154, 30),

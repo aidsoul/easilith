@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, BOOL, COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT,
     RECT, WIN32_ERROR, WPARAM,
@@ -24,22 +24,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE,
-    GWLP_USERDATA, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    TranslateMessage, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MAX_TRACKED_TASKBARS: usize = 8;
 const FADE_TICK_MS: u32 = 16;
 const FADE_DURATION_MS: f32 = 130.0;
-const VERIFY_STYLES_DELAY_MS: u32 = 250;
+const VERIFY_STYLES_DELAYS_MS: [u32; 4] = [250, 700, 1_500, 3_000];
 const INTERACTION_WATCH_MS: u32 = 250;
 
 const TIMER_FADE: usize = 100;
@@ -52,6 +53,7 @@ const WM_APP_CONFIG_UPDATED: u32 = 0x8202;
 const WM_APP_WIN_EVENT: u32 = 0x8203;
 const WM_APP_SHUTDOWN: u32 = 0x8204;
 const WM_APP_REFRESH_TOPOLOGY: u32 = 0x8205;
+const WM_APP_SHELL_TASKBAR_EVENT: u32 = 0x8206;
 
 const BUTTON_ACTION_NONE: isize = 0;
 const BUTTON_ACTION_DOWN: isize = 1;
@@ -69,12 +71,18 @@ const WM_THEMECHANGED_MSG: u32 = 0x031A;
 const WM_DWMCOMPOSITIONCHANGED_MSG: u32 = 0x031E;
 const WM_DWMCOLORIZATIONCOLORIZATIONCHANGE_MSG: u32 = 0x0320;
 
+const PBT_APMRESUMECRITICAL_PARAM: usize = 0x0006;
 const PBT_APMRESUMESUSPEND_PARAM: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC_PARAM: usize = 0x0012;
 
 const EVENT_SYSTEM_MENUPOPUPSTART_ID: u32 = 0x0006;
 const EVENT_SYSTEM_CAPTURESTART_ID: u32 = 0x0008;
 const EVENT_SYSTEM_CAPTUREEND_ID: u32 = 0x0009;
+const EVENT_SYSTEM_DESKTOPSWITCH_ID: u32 = 0x0020;
+const EVENT_OBJECT_DESTROY_ID: u32 = 0x8001;
+const EVENT_OBJECT_SHOW_ID: u32 = 0x8002;
+const OBJID_WINDOW_ID: i32 = 0;
+const CHILDID_SELF_ID: i32 = 0;
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 0x0000_0001;
 const VK_LBUTTON_CODE: i32 = 0x01;
@@ -130,10 +138,22 @@ static TASKBAR_RECTS: [[AtomicI32; 4]; MAX_TRACKED_TASKBARS] = [
     [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
     [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)],
 ];
+static TRACKED_HWNDS: [AtomicIsize; MAX_TRACKED_TASKBARS] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
 static LAST_HOVER_INDEX: AtomicI8 = AtomicI8::new(-1);
 static LAST_BUTTON_ENGAGED: AtomicBool = AtomicBool::new(false);
 static ANY_TASKBAR_ENGAGED_OR_VISIBLE: AtomicBool = AtomicBool::new(false);
 static WIN_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static SHELL_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+static WATCH_PRIMARY_CLASS: AtomicBool = AtomicBool::new(false);
 
 /// Returns `true` when the module is active and at least one matching taskbar is tracked.
 #[inline]
@@ -282,6 +302,11 @@ impl SecondaryTaskbarController {
         PRIMARY_TRACKED.store(false, Ordering::Release);
         ANY_TASKBAR_ENGAGED_OR_VISIBLE.store(false, Ordering::Release);
         WIN_EVENT_PENDING.store(false, Ordering::Release);
+        SHELL_EVENT_PENDING.store(false, Ordering::Release);
+        WATCH_PRIMARY_CLASS.store(
+            monitor_mode != TaskbarMonitorMode::AllSecondary,
+            Ordering::Release,
+        );
         TRACKING_ENABLED.store(true, Ordering::Release);
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<isize>(1);
@@ -377,6 +402,9 @@ impl Drop for SecondaryTaskbarController {
         LAST_BUTTON_ENGAGED.store(false, Ordering::Release);
         ANY_TASKBAR_ENGAGED_OR_VISIBLE.store(false, Ordering::Release);
         WIN_EVENT_PENDING.store(false, Ordering::Release);
+        SHELL_EVENT_PENDING.store(false, Ordering::Release);
+        WATCH_PRIMARY_CLASS.store(false, Ordering::Release);
+        clear_tracked_hwnds();
 
         let hwnd_raw = CONTROLLER_HWND.swap(0, Ordering::AcqRel);
         if hwnd_raw != 0 {
@@ -432,9 +460,13 @@ struct ControllerState {
     modified_taskbars: Vec<(HWND, bool)>,
     fg_hook: HWINEVENTHOOK,
     popup_hook: HWINEVENTHOOK,
+    shell_hook: HWINEVENTHOOK,
+    desktop_hook: HWINEVENTHOOK,
+    shell_hook_pid: u32,
     fade_timer_active: bool,
     interaction_watch_active: bool,
     pending_topology_verify: bool,
+    verify_step: u8,
     restored_on_shutdown: bool,
 }
 
@@ -452,19 +484,79 @@ impl ControllerState {
             modified_taskbars: Vec::with_capacity(4),
             fg_hook: HWINEVENTHOOK::default(),
             popup_hook: HWINEVENTHOOK::default(),
+            shell_hook: HWINEVENTHOOK::default(),
+            desktop_hook: HWINEVENTHOOK::default(),
+            shell_hook_pid: 0,
             fade_timer_active: false,
             interaction_watch_active: false,
             pending_topology_verify: false,
+            verify_step: 0,
             restored_on_shutdown: false,
         }
     }
 
+    unsafe fn resolve_shell_pid(&self) -> u32 {
+        for tb in &self.taskbars {
+            if IsWindow(tb.hwnd).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(tb.hwnd, Some(&mut pid));
+                if pid != 0 {
+                    return pid;
+                }
+            }
+        }
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.0.is_null() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(primary, Some(&mut pid));
+                if pid != 0 {
+                    return pid;
+                }
+            }
+        }
+        0
+    }
+
     unsafe fn sync_win_events(&mut self) {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        if self.desktop_hook.is_invalid() {
+            self.desktop_hook = SetWinEventHook(
+                EVENT_SYSTEM_DESKTOPSWITCH_ID,
+                EVENT_SYSTEM_DESKTOPSWITCH_ID,
+                HMODULE::default(),
+                Some(taskbar_desktop_win_event_proc),
+                0,
+                0,
+                flags,
+            );
+        }
+
+        let shell_pid = self.resolve_shell_pid();
+        if shell_pid != self.shell_hook_pid {
+            if !self.shell_hook.is_invalid() {
+                let _ = UnhookWinEvent(self.shell_hook);
+                self.shell_hook = HWINEVENTHOOK::default();
+            }
+            self.shell_hook_pid = shell_pid;
+        }
+        if shell_pid != 0 && self.shell_hook.is_invalid() {
+            // Track DESTROY and SHOW only (skip HIDE to avoid stripping WS_EX_LAYERED / flashing
+            // opaque during transient Explorer hide/show transitions).
+            self.shell_hook = SetWinEventHook(
+                EVENT_OBJECT_DESTROY_ID,
+                EVENT_OBJECT_SHOW_ID,
+                HMODULE::default(),
+                Some(taskbar_shell_win_event_proc),
+                shell_pid,
+                0,
+                flags,
+            );
+        }
+
         if self.taskbars.is_empty() {
-            self.unhook_win_events();
+            self.unhook_activity_win_events();
             return;
         }
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         if self.fg_hook.is_invalid() {
             self.fg_hook = SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -489,7 +581,7 @@ impl ControllerState {
         }
     }
 
-    unsafe fn unhook_win_events(&mut self) {
+    unsafe fn unhook_activity_win_events(&mut self) {
         if !self.fg_hook.is_invalid() {
             let _ = UnhookWinEvent(self.fg_hook);
             self.fg_hook = HWINEVENTHOOK::default();
@@ -500,7 +592,24 @@ impl ControllerState {
         }
     }
 
+    unsafe fn unhook_all_win_events(&mut self) {
+        self.unhook_activity_win_events();
+        if !self.shell_hook.is_invalid() {
+            let _ = UnhookWinEvent(self.shell_hook);
+            self.shell_hook = HWINEVENTHOOK::default();
+        }
+        self.shell_hook_pid = 0;
+        if !self.desktop_hook.is_invalid() {
+            let _ = UnhookWinEvent(self.desktop_hook);
+            self.desktop_hook = HWINEVENTHOOK::default();
+        }
+    }
+
     unsafe fn stop_all_timers(&mut self) {
+        self.stop_all_timers_inner(false);
+    }
+
+    unsafe fn stop_all_timers_inner(&mut self, preserve_verify_timer: bool) {
         if self.fade_timer_active {
             let _ = KillTimer(self.hwnd, TIMER_FADE);
             self.fade_timer_active = false;
@@ -509,14 +618,30 @@ impl ControllerState {
             let _ = KillTimer(self.hwnd, TIMER_INTERACTION_WATCH);
             self.interaction_watch_active = false;
         }
-        let _ = KillTimer(self.hwnd, TIMER_VERIFY_STYLES);
-        self.pending_topology_verify = false;
+        if !preserve_verify_timer {
+            let _ = KillTimer(self.hwnd, TIMER_VERIFY_STYLES);
+            self.pending_topology_verify = false;
+            self.verify_step = 0;
+        }
         for idx in 0..MAX_TRACKED_TASKBARS {
             let _ = KillTimer(self.hwnd, TIMER_LEAVE_BASE + idx);
         }
         for tb in &mut self.taskbars {
             tb.leave_timer_armed = false;
         }
+    }
+
+    unsafe fn schedule_verify_styles(&mut self, force_topology: bool) {
+        if force_topology {
+            self.pending_topology_verify = true;
+        }
+        self.verify_step = 0;
+        let _ = SetTimer(
+            self.hwnd,
+            TIMER_VERIFY_STYLES,
+            VERIFY_STYLES_DELAYS_MS[0],
+            None,
+        );
     }
 
     unsafe fn sync_timers_and_activity_flag(&mut self) {
@@ -556,12 +681,37 @@ impl ControllerState {
     }
 
     unsafe fn refresh_topology(&mut self, notify_daemon_if_changed: bool) {
-        let prev_count = self.taskbars.len();
-        self.stop_all_timers();
-        update_primary_monitor_atomic_rect();
-
         let discovered =
             discover_matching_taskbars(self.cfg.monitor_mode, &self.cfg.monitor_id);
+        self.refresh_topology_with_discovered(notify_daemon_if_changed, false, discovered);
+    }
+
+    fn matches_current_taskbars(
+        &self,
+        discovered: &[(HWND, HMONITOR, bool, RECT, RECT, RECT)],
+    ) -> bool {
+        self.taskbars.len() == discovered.len()
+            && self.taskbars.iter().all(|tb| {
+                discovered.iter().any(|&(hwnd, hmon, is_primary, _, _, _)| {
+                    tb.hwnd == hwnd && tb.hmon == hmon && tb.is_primary == is_primary
+                })
+            })
+    }
+
+    unsafe fn refresh_topology_with_discovered(
+        &mut self,
+        notify_daemon_if_changed: bool,
+        preserve_verify_timer: bool,
+        discovered: Vec<(HWND, HMONITOR, bool, RECT, RECT, RECT)>,
+    ) {
+        WATCH_PRIMARY_CLASS.store(
+            self.cfg.monitor_mode != TaskbarMonitorMode::AllSecondary,
+            Ordering::Release,
+        );
+        let prev_count = self.taskbars.len();
+        self.stop_all_timers_inner(preserve_verify_timer);
+        update_primary_monitor_atomic_rect();
+
         let mut next_list: Vec<TrackedTaskbar> = Vec::with_capacity(discovered.len());
         let cursor_pt = current_cursor_point();
         let mut initial_hover_idx: i8 = -1;
@@ -582,7 +732,8 @@ impl ControllerState {
             let mouse_engaged = existing
                 .map(|t| t.mouse_engaged && is_any_mouse_button_down())
                 .unwrap_or(false);
-            let interacting = is_taskbar_interaction_active(hwnd, hmon, mouse_engaged);
+            let (interacting, _reason) =
+                check_taskbar_interaction_active(hmon, is_primary, mouse_engaged, cursor_pt, false);
             let fullscreen = if is_hovered && !interacting {
                 is_monitor_fullscreen(hmon, monitor_rect, work_rect)
             } else {
@@ -644,6 +795,19 @@ impl ControllerState {
         self.sync_timers_and_activity_flag();
 
         let now_count = self.taskbars.len();
+        if crate::diag_log::is_file_logging_enabled() {
+            crate::diag_log::log_info(
+                "taskbar",
+                format!(
+                    "refresh count={} mode={:?} idle={} delay={}ms hover_idx={}",
+                    now_count,
+                    self.cfg.monitor_mode,
+                    self.cfg.idle_alpha,
+                    self.cfg.leave_delay_ms,
+                    initial_hover_idx
+                ),
+            );
+        }
         if notify_daemon_if_changed && prev_count != now_count {
             let daemon_raw = DAEMON_NOTIFY_HWND.load(Ordering::Acquire);
             if daemon_raw != 0 {
@@ -658,9 +822,25 @@ impl ControllerState {
     }
 
     unsafe fn handle_topology_event(&mut self) {
-        self.refresh_topology(true);
-        self.pending_topology_verify = true;
-        let _ = SetTimer(self.hwnd, TIMER_VERIFY_STYLES, VERIFY_STYLES_DELAY_MS, None);
+        if crate::diag_log::is_file_logging_enabled() {
+            crate::diag_log::log_info("taskbar", "topology_event");
+        }
+        crate::monitors::invalidate_hw_id_cache();
+        let discovered =
+            discover_matching_taskbars(self.cfg.monitor_mode, &self.cfg.monitor_id);
+        let any_dead = self
+            .taskbars
+            .iter()
+            .any(|tb| !IsWindow(tb.hwnd).as_bool());
+        if !self.taskbars.is_empty() && !any_dead && self.matches_current_taskbars(&discovered) {
+            if self.reverify_existing_styles_in_place() {
+                self.sync_win_events();
+                self.schedule_verify_styles(true);
+                return;
+            }
+        }
+        self.refresh_topology_with_discovered(true, false, discovered);
+        self.schedule_verify_styles(true);
     }
 
     unsafe fn handle_style_change_event(&mut self) {
@@ -673,15 +853,20 @@ impl ControllerState {
             self.handle_topology_event();
             return;
         }
-        self.reverify_existing_styles_in_place();
-        let _ = SetTimer(self.hwnd, TIMER_VERIFY_STYLES, VERIFY_STYLES_DELAY_MS, None);
+        if !self.reverify_existing_styles_in_place() {
+            self.handle_topology_event();
+            return;
+        }
+        self.schedule_verify_styles(false);
     }
 
-    unsafe fn reverify_existing_styles_in_place(&mut self) {
+    unsafe fn reverify_existing_styles_in_place(&mut self) -> bool {
         update_primary_monitor_atomic_rect();
         let mut rects_dirty = false;
+        let mut all_valid = true;
         for tb in &mut self.taskbars {
             if !IsWindow(tb.hwnd).as_bool() {
+                all_valid = false;
                 continue;
             }
             let mut mi = MONITORINFO {
@@ -702,21 +887,39 @@ impl ControllerState {
         if rects_dirty {
             publish_taskbar_rects(&self.taskbars);
         }
+        all_valid
     }
 
     unsafe fn handle_verify_styles_timer(&mut self) {
         let _ = KillTimer(self.hwnd, TIMER_VERIFY_STYLES);
-        if self.pending_topology_verify
-            || self.taskbars.is_empty()
-            || self
-                .taskbars
-                .iter()
-                .any(|tb| !IsWindow(tb.hwnd).as_bool())
-        {
-            self.pending_topology_verify = false;
-            self.refresh_topology(true);
+        let any_dead = self
+            .taskbars
+            .iter()
+            .any(|tb| !IsWindow(tb.hwnd).as_bool());
+        if self.pending_topology_verify || self.taskbars.is_empty() || any_dead {
+            let discovered =
+                discover_matching_taskbars(self.cfg.monitor_mode, &self.cfg.monitor_id);
+            if !self.taskbars.is_empty() && !any_dead && self.matches_current_taskbars(&discovered) {
+                if !self.reverify_existing_styles_in_place() {
+                    self.handle_topology_event();
+                    return;
+                }
+                self.sync_win_events();
+            } else {
+                self.refresh_topology_with_discovered(true, true, discovered);
+            }
+        } else if !self.reverify_existing_styles_in_place() {
+            self.handle_topology_event();
+            return;
+        }
+
+        let next_step = self.verify_step.saturating_add(1) as usize;
+        if let Some(&delay_ms) = VERIFY_STYLES_DELAYS_MS.get(next_step) {
+            self.verify_step = next_step as u8;
+            let _ = SetTimer(self.hwnd, TIMER_VERIFY_STYLES, delay_ms, None);
         } else {
-            self.reverify_existing_styles_in_place();
+            self.verify_step = 0;
+            self.pending_topology_verify = false;
         }
     }
 
@@ -724,9 +927,11 @@ impl ControllerState {
         let cursor_pt = current_cursor_point();
         let any_mouse_down = is_any_mouse_button_down();
         let mut rects_dirty = false;
+        let mut any_dead = false;
 
         for (idx, tb) in self.taskbars.iter_mut().enumerate() {
             if !IsWindow(tb.hwnd).as_bool() {
+                any_dead = true;
                 continue;
             }
             let mut fresh_rect = tb.rect;
@@ -735,13 +940,18 @@ impl ControllerState {
                 rects_dirty = true;
             }
 
-            let inside_now = cursor_pt
+            // WH_MOUSE_LL runs before Windows updates GetCursorPos(), so GetCursorPos() can lag
+            // by 1 event across taskbar edges (leaving tb.hovered=true while LAST_HOVER_INDEX=-1).
+            // Trust the hook snapshot for edge transitions; handle_leave_timer re-validates with
+            // up-to-date GetCursorPos() (also filtering unclamped bottom-edge overshoot like y=1080).
+            let inside_now = hovered_idx == idx as isize;
+            let cursor_inside = cursor_pt
                 .map(|pt| pt_in_rect(tb.rect, pt.x, pt.y))
-                .unwrap_or(hovered_idx == idx as isize);
+                .unwrap_or(false);
 
             match button_action {
                 BUTTON_ACTION_DOWN => {
-                    if inside_now || hovered_idx == idx as isize {
+                    if inside_now || cursor_inside {
                         tb.mouse_engaged = true;
                     }
                 }
@@ -756,32 +966,71 @@ impl ControllerState {
             }
 
             tb.hovered = inside_now;
-            Self::evaluate_taskbar_state(
+            let reason = Self::evaluate_taskbar_state(
                 self.hwnd,
                 idx,
                 tb,
                 self.cfg.idle_alpha,
                 self.cfg.leave_delay_ms,
                 false,
+                cursor_pt,
             );
+            if crate::diag_log::is_file_logging_enabled() {
+                crate::diag_log::log_info(
+                    "taskbar",
+                    format!(
+                        "hover idx={} h_idx={} btn={} cur={:?} rect=({},{},{},{}) inside={} engaged={} hold={} alpha={}->{} leave={} reason={}",
+                        idx,
+                        hovered_idx,
+                        button_action,
+                        cursor_pt.map(|p| (p.x, p.y)),
+                        tb.rect.left,
+                        tb.rect.top,
+                        tb.rect.right,
+                        tb.rect.bottom,
+                        inside_now,
+                        tb.mouse_engaged,
+                        tb.holding_for_interaction,
+                        tb.current_alpha,
+                        tb.target_alpha,
+                        tb.leave_timer_armed,
+                        reason.as_deref().unwrap_or("-")
+                    ),
+                );
+            }
         }
 
+        if any_dead {
+            self.handle_topology_event();
+            return;
+        }
         if rects_dirty {
             publish_taskbar_rects(&self.taskbars);
         }
         self.sync_timers_and_activity_flag();
     }
 
-    unsafe fn handle_win_event(&mut self) {
+    unsafe fn handle_win_event(&mut self, source: &'static str) {
         WIN_EVENT_PENDING.store(false, Ordering::Release);
+        let log_on = crate::diag_log::is_file_logging_enabled();
         let cursor_pt = current_cursor_point();
         let any_mouse_down = is_any_mouse_button_down();
         let mut live_hover_idx: i8 = -1;
+        let mut any_dead = false;
 
         for (idx, tb) in self.taskbars.iter_mut().enumerate() {
             if !IsWindow(tb.hwnd).as_bool() {
+                any_dead = true;
                 continue;
             }
+            let prev = (
+                tb.hovered,
+                tb.mouse_engaged,
+                tb.holding_for_interaction,
+                tb.leave_timer_armed,
+                tb.current_alpha,
+                tb.target_alpha,
+            );
             if !any_mouse_down {
                 tb.mouse_engaged = false;
             }
@@ -792,16 +1041,51 @@ impl ControllerState {
                 live_hover_idx = idx as i8;
             }
             tb.hovered = inside_now;
-            Self::evaluate_taskbar_state(
+            let reason = Self::evaluate_taskbar_state(
                 self.hwnd,
                 idx,
                 tb,
                 self.cfg.idle_alpha,
                 self.cfg.leave_delay_ms,
                 false,
+                cursor_pt,
             );
+            if log_on {
+                let now = (
+                    tb.hovered,
+                    tb.mouse_engaged,
+                    tb.holding_for_interaction,
+                    tb.leave_timer_armed,
+                    tb.current_alpha,
+                    tb.target_alpha,
+                );
+                if now != prev || (source == "win_event" && (tb.holding_for_interaction || tb.current_alpha != self.cfg.idle_alpha)) {
+                    let fg = GetForegroundWindow().0 as isize;
+                    crate::diag_log::log_info(
+                        "taskbar",
+                        format!(
+                            "{} idx={} cur={:?} inside={} engaged={} hold={} alpha={}->{} leave={} fg=0x{:x} reason={}",
+                            source,
+                            idx,
+                            cursor_pt.map(|p| (p.x, p.y)),
+                            inside_now,
+                            tb.mouse_engaged,
+                            tb.holding_for_interaction,
+                            tb.current_alpha,
+                            tb.target_alpha,
+                            tb.leave_timer_armed,
+                            fg,
+                            reason.as_deref().unwrap_or("-")
+                        ),
+                    );
+                }
+            }
         }
 
+        if any_dead {
+            self.handle_topology_event();
+            return;
+        }
         LAST_HOVER_INDEX.store(live_hover_idx, Ordering::Relaxed);
         self.sync_timers_and_activity_flag();
     }
@@ -813,8 +1097,16 @@ impl ControllerState {
         idle_alpha: u8,
         leave_delay_ms: u32,
         immediate_idle_update: bool,
-    ) {
-        let interacting = is_taskbar_interaction_active(tb.hwnd, tb.hmon, tb.mouse_engaged);
+        cursor_pt: Option<POINT>,
+    ) -> Option<String> {
+        let log_reason = crate::diag_log::is_file_logging_enabled();
+        let (interacting, reason) = check_taskbar_interaction_active(
+            tb.hmon,
+            tb.is_primary,
+            tb.mouse_engaged,
+            cursor_pt,
+            log_reason,
+        );
         tb.holding_for_interaction = interacting;
 
         if interacting {
@@ -823,7 +1115,7 @@ impl ControllerState {
                 tb.leave_timer_armed = false;
             }
             Self::begin_fade_to(tb, 255);
-            return;
+            return reason;
         }
 
         if tb.hovered {
@@ -840,12 +1132,23 @@ impl ControllerState {
                 }
                 Self::begin_fade_to(tb, 255);
             }
-            return;
+            return None;
         }
 
         if tb.target_alpha != idle_alpha || tb.current_alpha != idle_alpha {
-            if leave_delay_ms == 0
-                || immediate_idle_update
+            let cursor_still_inside = cursor_pt
+                .map(|pt| pt_in_rect(tb.rect, pt.x, pt.y))
+                .unwrap_or(false);
+            let deferred_delay_ms = if leave_delay_ms > 0 {
+                Some(leave_delay_ms)
+            } else if cursor_still_inside {
+                // One-shot guard against bottom-edge WH_MOUSE_LL overshoot when leave_delay_ms == 0.
+                Some(20)
+            } else {
+                None
+            };
+            if immediate_idle_update
+                || deferred_delay_ms.is_none()
                 || is_monitor_fullscreen(tb.hmon, tb.monitor_rect, tb.work_rect)
             {
                 if tb.leave_timer_armed {
@@ -854,13 +1157,22 @@ impl ControllerState {
                 }
                 Self::begin_fade_to(tb, idle_alpha);
             } else if !tb.leave_timer_armed && idx < MAX_TRACKED_TASKBARS {
-                if SetTimer(ctrl_hwnd, TIMER_LEAVE_BASE + idx, leave_delay_ms, None) != 0 {
+                let delay = deferred_delay_ms.unwrap_or(20);
+                if SetTimer(ctrl_hwnd, TIMER_LEAVE_BASE + idx, delay, None) != 0 {
                     tb.leave_timer_armed = true;
                 } else {
+                    crate::diag_log::log_warn(
+                        "taskbar",
+                        format!("SetTimer leave failed idx={} delay={}ms", idx, delay),
+                    );
                     Self::begin_fade_to(tb, idle_alpha);
                 }
             }
+        } else {
+            // Repair WS_EX_LAYERED / LWA_ALPHA immediately if Explorer stripped or reset it while idle.
+            ensure_layered_alpha(tb.hwnd, tb.current_alpha);
         }
+        None
     }
 
     unsafe fn begin_fade_to(tb: &mut TrackedTaskbar, target: u8) {
@@ -879,26 +1191,60 @@ impl ControllerState {
 
     unsafe fn handle_leave_timer(&mut self, idx: usize) {
         let _ = KillTimer(self.hwnd, TIMER_LEAVE_BASE + idx);
+        let Some(tb_hwnd) = self.taskbars.get(idx).map(|t| t.hwnd) else {
+            return;
+        };
+        if !IsWindow(tb_hwnd).as_bool() {
+            self.handle_topology_event();
+            return;
+        }
         let Some(tb) = self.taskbars.get_mut(idx) else {
             return;
         };
         tb.leave_timer_armed = false;
-        if !IsWindow(tb.hwnd).as_bool() {
-            return;
-        }
 
-        let _ = GetWindowRect(tb.hwnd, &mut tb.rect);
+        let mut fresh_rect = tb.rect;
+        let rect_changed =
+            GetWindowRect(tb.hwnd, &mut fresh_rect).is_ok() && fresh_rect != tb.rect;
+        if rect_changed {
+            tb.rect = fresh_rect;
+        }
         let cursor_pt = current_cursor_point();
         let inside_now = cursor_pt
             .map(|pt| pt_in_rect(tb.rect, pt.x, pt.y))
             .unwrap_or(false);
         tb.hovered = inside_now;
+        if idx < MAX_TRACKED_TASKBARS {
+            if inside_now {
+                let _ = LAST_HOVER_INDEX.compare_exchange(
+                    -1,
+                    idx as i8,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            } else {
+                let _ = LAST_HOVER_INDEX.compare_exchange(
+                    idx as i8,
+                    -1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        }
 
         if !is_any_mouse_button_down() {
             tb.mouse_engaged = false;
         }
 
-        if is_taskbar_interaction_active(tb.hwnd, tb.hmon, tb.mouse_engaged) {
+        let log_reason = crate::diag_log::is_file_logging_enabled();
+        let (interacting, reason) = check_taskbar_interaction_active(
+            tb.hmon,
+            tb.is_primary,
+            tb.mouse_engaged,
+            cursor_pt,
+            log_reason,
+        );
+        if interacting {
             tb.holding_for_interaction = true;
             Self::begin_fade_to(tb, 255);
         } else if inside_now && !is_monitor_fullscreen(tb.hmon, tb.monitor_rect, tb.work_rect) {
@@ -907,12 +1253,32 @@ impl ControllerState {
             tb.holding_for_interaction = false;
             Self::begin_fade_to(tb, self.cfg.idle_alpha);
         }
+        if log_reason {
+            crate::diag_log::log_info(
+                "taskbar",
+                format!(
+                    "leave_timer idx={} cur={:?} inside={} rect_chg={} hold={} alpha={}->{} reason={}",
+                    idx,
+                    cursor_pt.map(|p| (p.x, p.y)),
+                    inside_now,
+                    rect_changed,
+                    tb.holding_for_interaction,
+                    tb.current_alpha,
+                    tb.target_alpha,
+                    reason.as_deref().unwrap_or("-")
+                ),
+            );
+        }
+        if rect_changed {
+            publish_taskbar_rects(&self.taskbars);
+        }
         self.sync_timers_and_activity_flag();
     }
 
     unsafe fn step_fade_animation(&mut self) {
         let now = Instant::now();
         let mut any_still_animating = false;
+        let mut any_dead = false;
 
         for tb in &mut self.taskbars {
             if tb.current_alpha == tb.target_alpha {
@@ -922,6 +1288,7 @@ impl ControllerState {
             if !IsWindow(tb.hwnd).as_bool() {
                 tb.current_alpha = tb.target_alpha;
                 tb.anim_start = None;
+                any_dead = true;
                 continue;
             }
 
@@ -949,6 +1316,10 @@ impl ControllerState {
             }
         }
 
+        if any_dead {
+            self.handle_topology_event();
+            return;
+        }
         if !any_still_animating && self.fade_timer_active {
             let _ = KillTimer(self.hwnd, TIMER_FADE);
             self.fade_timer_active = false;
@@ -977,8 +1348,11 @@ impl ControllerState {
         }
 
         if alpha_changed || delay_changed {
+            let cursor_pt = current_cursor_point();
+            let mut any_dead = false;
             for (idx, tb) in self.taskbars.iter_mut().enumerate() {
                 if !IsWindow(tb.hwnd).as_bool() {
+                    any_dead = true;
                     continue;
                 }
                 if delay_changed && tb.leave_timer_armed && idx < MAX_TRACKED_TASKBARS {
@@ -994,14 +1368,19 @@ impl ControllerState {
                         );
                     }
                 }
-                Self::evaluate_taskbar_state(
+                let _ = Self::evaluate_taskbar_state(
                     self.hwnd,
                     idx,
                     tb,
                     self.cfg.idle_alpha,
                     self.cfg.leave_delay_ms,
                     alpha_changed && !tb.leave_timer_armed,
+                    cursor_pt,
                 );
+            }
+            if any_dead {
+                self.handle_topology_event();
+                return;
             }
             self.sync_timers_and_activity_flag();
         }
@@ -1013,7 +1392,7 @@ impl ControllerState {
         }
         self.restored_on_shutdown = true;
         self.stop_all_timers();
-        self.unhook_win_events();
+        self.unhook_all_win_events();
 
         for tb in &self.taskbars {
             if IsWindow(tb.hwnd).as_bool() {
@@ -1030,10 +1409,13 @@ impl ControllerState {
         self.modified_taskbars.clear();
         self.taskbars.clear();
         TASKBAR_COUNT.store(0, Ordering::Release);
+        clear_tracked_hwnds();
         PRIMARY_TRACKED.store(false, Ordering::Release);
         LAST_HOVER_INDEX.store(-1, Ordering::Release);
         ANY_TASKBAR_ENGAGED_OR_VISIBLE.store(false, Ordering::Release);
         WIN_EVENT_PENDING.store(false, Ordering::Release);
+        SHELL_EVENT_PENDING.store(false, Ordering::Release);
+        WATCH_PRIMARY_CLASS.store(false, Ordering::Release);
     }
 }
 
@@ -1083,6 +1465,7 @@ fn run_controller_thread(ready_tx: mpsc::SyncSender<isize>) {
 
         let mut state = ControllerState::new(hwnd, taskbar_created_msg);
         state.refresh_topology(false);
+        state.schedule_verify_styles(true);
 
         let state_ptr = Box::into_raw(Box::new(RefCell::new(state)));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -1165,14 +1548,22 @@ unsafe extern "system" fn controller_wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_WIN_EVENT => {
+                WIN_EVENT_PENDING.store(false, Ordering::Release);
                 if let Ok(mut st) = state_cell.try_borrow_mut() {
-                    st.handle_win_event();
+                    st.handle_win_event("win_event");
                 }
                 return LRESULT(0);
             }
             WM_APP_REFRESH_TOPOLOGY => {
                 if let Ok(mut st) = state_cell.try_borrow_mut() {
-                    st.refresh_topology(true);
+                    st.handle_topology_event();
+                }
+                return LRESULT(0);
+            }
+            WM_APP_SHELL_TASKBAR_EVENT => {
+                SHELL_EVENT_PENDING.store(false, Ordering::Release);
+                if let Ok(mut st) = state_cell.try_borrow_mut() {
+                    st.handle_topology_event();
                 }
                 return LRESULT(0);
             }
@@ -1183,7 +1574,9 @@ unsafe extern "system" fn controller_wnd_proc(
                 return LRESULT(0);
             }
             WM_POWERBROADCAST_MSG => {
-                if wparam.0 == PBT_APMRESUMESUSPEND_PARAM || wparam.0 == PBT_APMRESUMEAUTOMATIC_PARAM
+                if wparam.0 == PBT_APMRESUMECRITICAL_PARAM
+                    || wparam.0 == PBT_APMRESUMESUSPEND_PARAM
+                    || wparam.0 == PBT_APMRESUMEAUTOMATIC_PARAM
                 {
                     if let Ok(mut st) = state_cell.try_borrow_mut() {
                         st.handle_topology_event();
@@ -1215,7 +1608,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 if timer_id == TIMER_INTERACTION_WATCH {
                     if let Ok(mut st) = state_cell.try_borrow_mut() {
-                        st.handle_win_event();
+                        st.handle_win_event("watch_timer");
                     }
                     return LRESULT(0);
                 }
@@ -1305,6 +1698,92 @@ unsafe extern "system" fn taskbar_win_event_proc(
     }
 }
 
+unsafe extern "system" fn taskbar_shell_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if id_object != OBJID_WINDOW_ID || id_child != CHILDID_SELF_ID || hwnd.0.is_null() {
+        return;
+    }
+
+    let hwnd_raw = hwnd.0 as isize;
+    let relevant = if event == EVENT_OBJECT_SHOW_ID {
+        let mut class_buf = [0u16; 32];
+        let len = GetClassNameW(hwnd, &mut class_buf) as usize;
+        if len == 0 {
+            false
+        } else {
+            let cls = &class_buf[..len];
+            utf16_eq_ascii(cls, "Shell_SecondaryTrayWnd")
+                || (WATCH_PRIMARY_CLASS.load(Ordering::Relaxed)
+                    && utf16_eq_ascii(cls, "Shell_TrayWnd"))
+        }
+    } else {
+        is_tracked_hwnd(hwnd_raw)
+    };
+    if !relevant {
+        return;
+    }
+
+    post_shell_taskbar_event();
+}
+
+unsafe extern "system" fn taskbar_desktop_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    post_shell_taskbar_event();
+}
+
+#[inline]
+unsafe fn post_shell_taskbar_event() {
+    if SHELL_EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ctrl_raw = CONTROLLER_HWND.load(Ordering::Acquire);
+    if ctrl_raw != 0 {
+        if PostMessageW(
+            HWND(ctrl_raw as *mut _),
+            WM_APP_SHELL_TASKBAR_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_err()
+        {
+            SHELL_EVENT_PENDING.store(false, Ordering::Release);
+        }
+    } else {
+        SHELL_EVENT_PENDING.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn is_tracked_hwnd(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    TRACKED_HWNDS
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) == hwnd_raw)
+}
+
+#[inline]
+fn clear_tracked_hwnds() {
+    for slot in &TRACKED_HWNDS {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
 // ============================================================================
 // Win32 Helpers: Discovery, Layered Styles, Fullscreen & Interaction Checks
 // ============================================================================
@@ -1361,6 +1840,10 @@ fn publish_taskbar_rects(taskbars: &[TrackedTaskbar]) {
         TASKBAR_RECTS[idx][1].store(tb.rect.top, Ordering::Relaxed);
         TASKBAR_RECTS[idx][2].store(tb.rect.right, Ordering::Relaxed);
         TASKBAR_RECTS[idx][3].store(tb.rect.bottom, Ordering::Relaxed);
+        TRACKED_HWNDS[idx].store(tb.hwnd.0 as isize, Ordering::Relaxed);
+    }
+    for slot in TRACKED_HWNDS.iter().skip(count) {
+        slot.store(0, Ordering::Relaxed);
     }
     TASKBAR_COUNT.store(count, Ordering::Relaxed);
     RECT_SEQ.fetch_add(1, Ordering::Release);
@@ -1490,6 +1973,15 @@ unsafe fn ensure_layered_alpha(hwnd: HWND, alpha: u8) {
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let has_layered = (ex & (WS_EX_LAYERED.0 as isize)) != 0;
     if !has_layered {
+        if crate::diag_log::is_file_logging_enabled() {
+            crate::diag_log::log_info(
+                "taskbar",
+                format!(
+                    "reapply WS_EX_LAYERED hwnd=0x{:x} ex=0x{:x} alpha={}",
+                    hwnd.0 as isize, ex, alpha
+                ),
+            );
+        }
         SetLastError(WIN32_ERROR(0));
         // Never set WS_EX_TRANSPARENT so clicks and hover hit-testing remain intact.
         let desired_ex = (ex | (WS_EX_LAYERED.0 as isize)) & !(WS_EX_TRANSPARENT.0 as isize);
@@ -1709,35 +2201,65 @@ unsafe extern "system" fn fullscreen_enum_proc(hwnd: HWND, lparam: LPARAM) -> BO
     BOOL::from(true)
 }
 
+#[inline]
+fn pt_in_rect_margin(r: RECT, x: i32, y: i32, margin: i32) -> bool {
+    x >= r.left.saturating_sub(margin)
+        && x < r.right.saturating_add(margin)
+        && y >= r.top.saturating_sub(margin)
+        && y < r.bottom.saturating_add(margin)
+}
+
 struct InteractionSearch {
     hmon: HMONITOR,
     fg_hwnd: HWND,
+    is_primary: bool,
+    cursor_pt: Option<POINT>,
     active: bool,
+    log_reason: bool,
+    reason: Option<String>,
 }
 
-unsafe fn is_taskbar_interaction_active(
-    taskbar_hwnd: HWND,
+#[inline]
+unsafe fn is_shell_process_window(hwnd: HWND) -> bool {
+    query_window_exe_name(hwnd).is_some_and(|exe| {
+        exe.eq_ignore_ascii_case("explorer.exe")
+            || exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+            || exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
+            || exe.eq_ignore_ascii_case("ShellHost.exe")
+    })
+}
+
+unsafe fn check_taskbar_interaction_active(
     hmon: HMONITOR,
+    is_primary: bool,
     mouse_engaged: bool,
-) -> bool {
+    cursor_pt: Option<POINT>,
+    log_reason: bool,
+) -> (bool, Option<String>) {
     if mouse_engaged && is_any_mouse_button_down() {
-        return true;
+        let reason = if log_reason {
+            Some("mouse_engaged".to_string())
+        } else {
+            None
+        };
+        return (true, reason);
     }
     let fg_hwnd = GetForegroundWindow();
-    if fg_hwnd == taskbar_hwnd {
-        return true;
-    }
 
     let mut search = InteractionSearch {
         hmon,
         fg_hwnd,
+        is_primary,
+        cursor_pt,
         active: false,
+        log_reason,
+        reason: None,
     };
     let _ = EnumWindows(
         Some(interaction_enum_proc),
         LPARAM(&mut search as *mut InteractionSearch as isize),
     );
-    search.active
+    (search.active, search.reason)
 }
 
 unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1750,7 +2272,7 @@ unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> B
         return BOOL::from(true);
     }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    if is_zero_alpha_layered(hwnd, ex) {
+    if (ex & (WS_EX_TRANSPARENT.0 as isize)) != 0 || is_zero_alpha_layered(hwnd, ex) {
         return BOOL::from(true);
     }
 
@@ -1761,20 +2283,18 @@ unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> B
     }
     let cls = &class_buf[..len];
 
-    let is_popup_class = utf16_eq_ascii(cls, "#32768")
+    let is_thumbnail_popup = utf16_eq_ascii(cls, "TaskListThumbnailWnd");
+    let is_popup_class = is_thumbnail_popup
         || utf16_eq_ascii(cls, "NotifyIconOverflowWindow")
         || utf16_eq_ascii(cls, "TopLevelWindowForOverflowXamlIsland")
-        || utf16_eq_ascii(cls, "TaskListThumbnailWnd")
-        || utf16_eq_ascii(cls, "Shell_InputSwitchTopLevelWindow");
+        || utf16_eq_ascii(cls, "Shell_InputSwitchTopLevelWindow")
+        || (utf16_eq_ascii(cls, "#32768")
+            && (search.is_primary || is_shell_process_window(hwnd)));
 
+    let is_xaml_popup_class = utf16_eq_ascii(cls, "Xaml_WindowedPopupClass");
     let is_shell_xaml_popup = !is_popup_class
-        && (utf16_eq_ascii(cls, "Xaml_WindowedPopupClass") || utf16_eq_ascii(cls, "DV2ControlHost"))
-        && query_window_exe_name(hwnd).is_some_and(|exe| {
-            exe.eq_ignore_ascii_case("explorer.exe")
-                || exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
-                || exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
-                || exe.eq_ignore_ascii_case("ShellHost.exe")
-        });
+        && (is_xaml_popup_class || utf16_eq_ascii(cls, "DV2ControlHost"))
+        && is_shell_process_window(hwnd);
 
     let is_active_shell_flyout = !is_popup_class
         && !is_shell_xaml_popup
@@ -1801,7 +2321,42 @@ unsafe extern "system" fn interaction_enum_proc(hwnd: HWND, lparam: LPARAM) -> B
         return BOOL::from(true);
     }
 
+    if is_thumbnail_popup || is_xaml_popup_class {
+        // Windows 11 DirectComposition popups/tooltips can stay IsWindowVisible=TRUE with
+        // LWA_ALPHA=255 after dismissal; only hold taskbar visible while focused or hovered.
+        let margin = if is_thumbnail_popup { 12 } else { 8 };
+        let hovered_popup = search
+            .cursor_pt
+            .is_some_and(|pt| pt_in_rect_margin(wr, pt.x, pt.y, margin));
+        if hwnd != search.fg_hwnd && !hovered_popup {
+            return BOOL::from(true);
+        }
+    }
+
     if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == search.hmon && !is_window_cloaked(hwnd) {
+        if search.log_reason {
+            let kind = if is_popup_class {
+                "popup"
+            } else if is_shell_xaml_popup {
+                "xaml_popup"
+            } else {
+                "flyout"
+            };
+            let cls_name = String::from_utf16_lossy(cls);
+            let exe_name = query_window_exe_name(hwnd).unwrap_or_default();
+            search.reason = Some(format!(
+                "{}:{} hwnd=0x{:x} exe={} fg={} wr=({},{},{},{})",
+                kind,
+                cls_name,
+                hwnd.0 as isize,
+                exe_name,
+                hwnd == search.fg_hwnd,
+                wr.left,
+                wr.top,
+                wr.right,
+                wr.bottom
+            ));
+        }
         search.active = true;
         return BOOL::from(false);
     }
