@@ -312,7 +312,7 @@ impl SecondaryTaskbarController {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<isize>(1);
         let handle = thread::Builder::new()
             .name("easilith-taskbar".into())
-            .stack_size(64 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 run_controller_thread(ready_tx);
             })

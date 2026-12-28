@@ -193,7 +193,7 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         category: ModuleCategory::Graphics,
         name: "Скриншоты",
         subtitle: "Снимки экрана, окон и области без нагрузки в простое",
-        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка прокрутка scrolling длинный склейка qr код кьюар ссылка",
+        keywords: "скриншоты снимки экрана область окно история галерея буфер png webp jpeg сжатие компрессия compression dxgi wgc screenshots capture закрепить pin ocr текст лупа пипетка цвет таймер задержка прокрутка scrolling длинный склейка qr код кьюар ссылка",
         actions: &HOTKEYS_GROUP_SCREENSHOTS,
     },
     ModuleMeta {
@@ -1116,6 +1116,7 @@ impl SharedSettingsCore {
                 self.draft_cfg.screenshots_copy_to_clipboard = def.screenshots_copy_to_clipboard;
                 self.draft_cfg.screenshots_format = def.screenshots_format;
                 self.draft_cfg.screenshots_quality = def.screenshots_quality;
+                self.draft_cfg.screenshots_compression = def.screenshots_compression;
                 self.draft_cfg.screenshots_dir = def.screenshots_dir;
                 self.draft_cfg.screenshots_folder_mode = def.screenshots_folder_mode;
                 self.draft_cfg.screenshots_preview_duration_sec =
@@ -1397,7 +1398,10 @@ impl SharedSettingsCore {
                         self.draft_cfg.screenshots_quality
                     )
                 } else {
-                    "PNG".into()
+                    format!(
+                        "PNG ({})",
+                        self.draft_cfg.screenshots_compression.display_name()
+                    )
                 };
                 let clip = if self.draft_cfg.screenshots_copy_to_clipboard {
                     "Буфер"

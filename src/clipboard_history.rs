@@ -547,7 +547,17 @@ mod win32_listener {
             return;
         }
         let seq = GetClipboardSequenceNumber();
-        if OpenClipboard(hwnd).is_err() {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(hwnd).is_ok() {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !opened {
             return;
         }
 

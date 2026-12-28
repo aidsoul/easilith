@@ -373,11 +373,21 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
                 st.rotation_quarters,
                 default_fmt,
                 st.cfg.screenshots_quality.clamp(50, 100),
+                st.cfg.screenshots_compression,
             )
         })
     };
-    let Some((src_path, file_name, orig_w, orig_h, orig_bytes, rot_q, default_fmt, default_q)) =
-        args
+    let Some((
+        src_path,
+        file_name,
+        orig_w,
+        orig_h,
+        orig_bytes,
+        rot_q,
+        default_fmt,
+        default_q,
+        compression,
+    )) = args
     else {
         return;
     };
@@ -394,7 +404,8 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
         return;
     };
 
-    let outcome = convert::execute_quick_convert(hwnd, &src_path, rot_q, orig_bytes, &opts);
+    let outcome =
+        convert::execute_quick_convert(hwnd, &src_path, rot_q, orig_bytes, &opts, compression);
     let fresh_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
     if fresh_ptr.is_null() {
         return;

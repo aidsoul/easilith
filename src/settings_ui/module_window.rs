@@ -66,6 +66,7 @@ pub(super) enum ModuleHitTarget {
     SelectScreenshotDelay(usize),
     SelectScreenshotFormat(usize),
     SelectScreenshotQuality(usize),
+    SelectScreenshotCompression(usize),
     SelectScreenshotFolderMode(usize),
     BrowseScreenshotsDir,
     OpenScreenshotHistory,

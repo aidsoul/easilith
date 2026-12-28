@@ -1,7 +1,8 @@
 use super::super::layout::{
     shift_rect_y, CARD_INNER_LEFT, CARD_INNER_RIGHT, HOTKEYS_GROUP_SCREENSHOTS,
-    SCREENSHOT_AUTO_QR_PRESETS, SCREENSHOT_DELAY_PRESETS, SCREENSHOT_FOLDER_MODE_PRESETS,
-    SCREENSHOT_FORMAT_PRESETS, SCREENSHOT_PREVIEW_PRESETS, SCREENSHOT_QUALITY_PRESETS,
+    SCREENSHOT_AUTO_QR_PRESETS, SCREENSHOT_COMPRESSION_PRESETS, SCREENSHOT_DELAY_PRESETS,
+    SCREENSHOT_FOLDER_MODE_PRESETS, SCREENSHOT_FORMAT_PRESETS, SCREENSHOT_PREVIEW_PRESETS,
+    SCREENSHOT_QUALITY_PRESETS,
 };
 use super::super::module_window::{InlineModuleView, ModuleHitTarget};
 use super::super::state::{SharedSettingsCore, UiFonts};
@@ -52,6 +53,11 @@ pub(in crate::settings_ui) fn hit_test(
             if pt_in_rect(*r, x, y) {
                 return Some(ModuleHitTarget::SelectScreenshotQuality(idx));
             }
+        }
+    }
+    for (idx, r) in lay.btn_shots_compressions.iter().enumerate() {
+        if pt_in_rect(*r, x, y) {
+            return Some(ModuleHitTarget::SelectScreenshotCompression(idx));
         }
     }
     for (idx, r) in lay.btn_shots_folder_modes.iter().enumerate() {
@@ -108,6 +114,12 @@ pub(in crate::settings_ui) fn tooltip_at(
         return out(
             "Обратный отсчёт перед захватом без перехвата фокуса: позволяет открыть контекстные меню и подсказки. Отмена — Esc.",
             lay.row_shots_delay,
+        );
+    }
+    if pt_in_rect(lay.row_shots_compression, x, y) {
+        return out(
+            "Уровень сжатия файла без потери качества: адаптивные фильтры и палитра для PNG, метод сжатия и Sharp YUV для WebP, оптимизированные таблицы Хаффмана для JPEG.",
+            lay.row_shots_compression,
         );
     }
     if pt_in_rect(lay.btn_open_history, x, y) {
@@ -170,6 +182,15 @@ pub(in crate::settings_ui) fn handle_click(
             if let Some(&q) = SCREENSHOT_QUALITY_PRESETS.get(idx) {
                 if core.draft_cfg.screenshots_quality != q {
                     core.draft_cfg.screenshots_quality = q;
+                    core.apply_config_immediately("Сохранение...", None);
+                }
+            }
+            true
+        }
+        ModuleHitTarget::SelectScreenshotCompression(idx) => {
+            if let Some(&comp) = SCREENSHOT_COMPRESSION_PRESETS.get(idx) {
+                if core.draft_cfg.screenshots_compression != comp {
+                    core.draft_cfg.screenshots_compression = comp;
                     core.apply_config_immediately("Сохранение...", None);
                 }
             }
@@ -381,6 +402,38 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(356), COL_DIVIDER);
 
+    // Compression level segmented well
+    canvas.draw_rounded_box(
+        sr(lay.shots_compression_well),
+        sf(5.0),
+        COL_SEGMENT_WELL,
+        Some((COL_CARD_BORDER, border_w)),
+    );
+    for (idx, &comp) in SCREENSHOT_COMPRESSION_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_compression == comp;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotCompression(idx));
+        let pressed = view.pressed == Some(ModuleHitTarget::SelectScreenshotCompression(idx));
+        let btn = sr(lay.btn_shots_compressions[idx]);
+        if selected {
+            canvas.draw_rounded_box(
+                btn,
+                sf(4.0),
+                if shots_on {
+                    COL_SEGMENT_ACTIVE
+                } else {
+                    COL_CARD
+                },
+                None,
+            );
+        } else if pressed {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_BTN_PRESS, None);
+        } else if hovered {
+            canvas.draw_rounded_box(btn, sf(4.0), COL_CARD, None);
+        }
+    }
+
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(394), COL_DIVIDER);
+
     // Folder organization segmented well
     canvas.draw_rounded_box(
         sr(lay.shots_folder_mode_well),
@@ -411,7 +464,7 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(394), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(432), COL_DIVIDER);
 
     // Save directory path well + Browse button
     canvas.draw_rounded_box(
@@ -687,6 +740,45 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         );
     }
 
+    let row_comp = sr(lay.row_shots_compression);
+    let well_comp = sr(lay.shots_compression_well);
+    draw_text_line(
+        mem_dc,
+        fonts.body,
+        if shots_on {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_comp.top,
+            right: well_comp.left - s(8),
+            bottom: row_comp.bottom,
+        },
+        "Сжатие файла",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    for (idx, &comp) in SCREENSHOT_COMPRESSION_PRESETS.iter().enumerate() {
+        let selected = core.draft_cfg.screenshots_compression == comp;
+        let hovered = view.hovered == Some(ModuleHitTarget::SelectScreenshotCompression(idx));
+        draw_text_line(
+            mem_dc,
+            if selected { fonts.keycap } else { fonts.small },
+            if !shots_on {
+                COL_TEXT_DIM
+            } else if selected || hovered {
+                COL_TEXT_PRIMARY
+            } else {
+                COL_TEXT_MUTED
+            },
+            sr(lay.btn_shots_compressions[idx]),
+            comp.display_name(),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
     let row_fmode = sr(lay.row_shots_folder_mode);
     let well_fmode = sr(lay.shots_folder_mode_well);
     draw_text_line(
@@ -786,8 +878,8 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         lay,
         fonts,
         dy,
-        444,
-        462,
+        482,
+        500,
         "Горячие клавиши",
         Some(if shots_on {
             "Нажмите на комбинацию для смены"

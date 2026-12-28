@@ -55,6 +55,16 @@ pub const IGNORED_CLASSES: &[&str] = &[
     "EasilithLauncherOverlay",
     "EasilithPinnedScreenshot",
     "EasilithCaptureCountdown",
+    "EasilithChordHud",
+    "EasilithClipboardHistoryListener",
+    "EasilithTraySubmenu",
+    "EasilithDarkPopupMenu",
+    "EasilithQuickConvertDialog",
+    "EasilithScrollingCaptureHud",
+    "EasilithScrollingCaptureFrame",
+    "EasilithProcessKillerPicker",
+    "EasilithProcessKillerBorder",
+    "EasilithProcessKillerHud",
 ];
 
 /// Classes belonging to Windows 10/11 system Alt+Tab switcher overlays.
@@ -87,6 +97,17 @@ pub const IGNORED_SWITCHER_CLASSES: &[&str] = &[
     "EasilithLauncherOverlay",
     "EasilithPinnedScreenshot",
     "EasilithCaptureCountdown",
+    "EasilithModalDialog",
+    "EasilithChordHud",
+    "EasilithClipboardHistoryListener",
+    "EasilithTraySubmenu",
+    "EasilithDarkPopupMenu",
+    "EasilithQuickConvertDialog",
+    "EasilithScrollingCaptureHud",
+    "EasilithScrollingCaptureFrame",
+    "EasilithProcessKillerPicker",
+    "EasilithProcessKillerBorder",
+    "EasilithProcessKillerHud",
 ];
 
 /// Zero-allocation check whether `wide` UTF-16 class name matches any entry in `list`.

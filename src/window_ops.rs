@@ -1819,6 +1819,9 @@ pub fn adjust_window_opacity(hwnd: HWND, delta_alpha: i16) -> windows::core::Res
         let was_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
 
         if !was_layered {
+            if delta_alpha >= 0 {
+                return Ok(255);
+            }
             SetLastError(WIN32_ERROR(0));
             let prev = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_LAYERED.0 as isize));
             if prev == 0 && GetLastError() != WIN32_ERROR(0) {
@@ -1844,11 +1847,16 @@ pub fn adjust_window_opacity(hwnd: HWND, delta_alpha: i16) -> windows::core::Res
 
         let new_alpha = (current_alpha as i16 + delta_alpha).clamp(64, 255) as u8;
         if new_alpha == 255 && (flags.0 & LWA_COLORKEY.0) == 0 {
-            // Release DWM layered redirection surface once returned to full opacity.
             let _ = SetLayeredWindowAttributes(hwnd, color_key, 255, LWA_ALPHA);
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as isize));
-            if let Ok(mut map) = modified_opacity_registry().lock() {
-                map.remove(&(hwnd.0 as isize));
+            let saved = modified_opacity_registry()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(hwnd.0 as isize)));
+            let should_strip_layered = saved.map(|s| !s.was_layered).unwrap_or(!was_layered);
+            if should_strip_layered {
+                // Release DWM layered redirection surface once returned to full opacity.
+                let _ =
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as isize));
             }
             return Ok(255);
         }

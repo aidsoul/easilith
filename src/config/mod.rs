@@ -356,6 +356,10 @@ fn default_screenshot_quality() -> u8 {
     90
 }
 
+fn default_screenshot_compression() -> ScreenshotCompression {
+    ScreenshotCompression::Balanced
+}
+
 fn default_screenshots_preview_duration_sec() -> u8 {
     5
 }
@@ -487,6 +491,30 @@ pub enum ScreenshotFormat {
     WebP,
     Png,
     Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenshotCompression {
+    Fast,
+    Balanced,
+    Max,
+}
+
+impl ScreenshotCompression {
+    pub const ALL: [ScreenshotCompression; 3] = [
+        ScreenshotCompression::Fast,
+        ScreenshotCompression::Balanced,
+        ScreenshotCompression::Max,
+    ];
+
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            ScreenshotCompression::Fast => "Быстрое",
+            ScreenshotCompression::Balanced => "Баланс",
+            ScreenshotCompression::Max => "Макс.",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,6 +869,8 @@ pub struct AppConfig {
     pub screenshots_format: ScreenshotFormat,
     #[serde(default = "default_screenshot_quality")]
     pub screenshots_quality: u8,
+    #[serde(default = "default_screenshot_compression")]
+    pub screenshots_compression: ScreenshotCompression,
     #[serde(default = "default_screenshots_preview_duration_sec")]
     pub screenshots_preview_duration_sec: u8,
     #[serde(default)]
@@ -966,6 +996,7 @@ impl Default for AppConfig {
             screenshots_copy_to_clipboard: true,
             screenshots_format: default_screenshot_format(),
             screenshots_quality: default_screenshot_quality(),
+            screenshots_compression: default_screenshot_compression(),
             screenshots_preview_duration_sec: default_screenshots_preview_duration_sec(),
             screenshots_delay_sec: 0,
             screenshots_auto_qr_mode: default_screenshot_auto_qr_mode(),

@@ -1,7 +1,7 @@
 use super::state::{ModuleCategory, ModuleId};
 use crate::config::{
-    ImageEditorLaunchMode, ImageViewerWheelMode, ScreenshotAutoQrMode, ScreenshotFolderMode,
-    ScreenshotFormat, SnapModifier,
+    ImageEditorLaunchMode, ImageViewerWheelMode, ScreenshotAutoQrMode, ScreenshotCompression,
+    ScreenshotFolderMode, ScreenshotFormat, SnapModifier,
 };
 use crate::hotkeys::CommandAction;
 use windows::Win32::Foundation::RECT;
@@ -76,6 +76,8 @@ pub(super) const SCREENSHOT_FORMAT_PRESETS: [ScreenshotFormat; ScreenshotFormat:
 pub(super) const SCREENSHOT_FOLDER_MODE_PRESETS: [ScreenshotFolderMode; ScreenshotFolderMode::ALL.len()] =
     ScreenshotFolderMode::ALL;
 pub(super) const SCREENSHOT_QUALITY_PRESETS: [u8; 5] = [75, 85, 90, 95, 100];
+pub(super) const SCREENSHOT_COMPRESSION_PRESETS: [ScreenshotCompression;
+    ScreenshotCompression::ALL.len()] = ScreenshotCompression::ALL;
 pub(super) const SCREENSHOT_PREVIEW_PRESETS: [u8; 5] = [0, 3, 5, 8, 10];
 pub(super) const SCREENSHOT_AUTO_QR_PRESETS: [ScreenshotAutoQrMode; ScreenshotAutoQrMode::ALL.len()] =
     ScreenshotAutoQrMode::ALL;
@@ -535,6 +537,9 @@ pub(super) struct ModuleWindowLayout {
     pub(super) btn_shots_formats: [RECT; 3],
     pub(super) shots_quality_well: RECT,
     pub(super) btn_shots_qualities: [RECT; 5],
+    pub(super) row_shots_compression: RECT,
+    pub(super) shots_compression_well: RECT,
+    pub(super) btn_shots_compressions: [RECT; 3],
     pub(super) row_shots_folder_mode: RECT,
     pub(super) shots_folder_mode_well: RECT,
     pub(super) btn_shots_folder_modes: [RECT; 2],
@@ -703,7 +708,7 @@ impl ModuleWindowLayout {
             ModuleId::FreeCursor => 338,
             ModuleId::AltTab => 330,
             ModuleId::WindowMemory => 685,
-            ModuleId::Screenshots => 796,
+            ModuleId::Screenshots => 834,
             ModuleId::SecondaryTaskbar => 474,
             ModuleId::ImageViewer => 584,
             ModuleId::Launcher => 1184,
@@ -794,12 +799,18 @@ impl ModuleWindowLayout {
             btn_shots_qualities[idx] = rect(x, 326, 36, 22); // ends 777 inside well 586..780
         }
 
-        let btn_shots_folder_modes = [rect(495, 364, 150, 22), rect(647, 364, 130, 22)]; // well 492..780
+        let mut btn_shots_compressions = [RECT::default(); 3];
+        for idx in 0..3 {
+            let x = 539 + (idx as i32) * 80;
+            btn_shots_compressions[idx] = rect(x, 364, 78, 22); // ends 777 inside well 536..780
+        }
+
+        let btn_shots_folder_modes = [rect(495, 402, 150, 22), rect(647, 402, 130, 22)]; // well 492..780
 
         let mut shots_hotkey_rows = [RECT::default(); HOTKEYS_GROUP_SCREENSHOTS.len()];
         let mut btn_shots_hotkeys = [RECT::default(); HOTKEYS_GROUP_SCREENSHOTS.len()];
         for idx in 0..HOTKEYS_GROUP_SCREENSHOTS.len() {
-            let y = 470 + (idx as i32) * 34;
+            let y = 508 + (idx as i32) * 34;
             shots_hotkey_rows[idx] = rect(MODULE_ROW_LEFT, y, 544, 34);
             btn_shots_hotkeys[idx] = rect(610, y + 4, 170, 26); // ends 780
         }
@@ -958,7 +969,7 @@ impl ModuleWindowLayout {
             ),
             btn_refresh_exes: rect(756, 464, 24, 24), // square icon button, ends 780
             // Screenshots
-            card_shots_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 264),
+            card_shots_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 302),
             row_shots_clipboard: rect(MODULE_ROW_LEFT, 168, 544, 34),
             row_shots_preview: rect(MODULE_ROW_LEFT, 206, 544, 34),
             shots_preview_well: rect(512, 210, 268, 26), // ends 780
@@ -974,13 +985,16 @@ impl ModuleWindowLayout {
             btn_shots_formats,
             shots_quality_well: rect(586, 324, 194, 26), // ends 780
             btn_shots_qualities,
-            row_shots_folder_mode: rect(MODULE_ROW_LEFT, 358, 544, 34),
-            shots_folder_mode_well: rect(492, 362, 288, 26), // ends 780
+            row_shots_compression: rect(MODULE_ROW_LEFT, 358, 544, 34),
+            shots_compression_well: rect(536, 362, 244, 26), // ends 780
+            btn_shots_compressions,
+            row_shots_folder_mode: rect(MODULE_ROW_LEFT, 396, 544, 34),
+            shots_folder_mode_well: rect(492, 400, 288, 26), // ends 780
             btn_shots_folder_modes,
-            row_shots_dir: rect(MODULE_ROW_LEFT, 396, 544, 30),
-            rect_shots_dir: rect(316, 398, 378, 26),
-            btn_shots_browse: rect(700, 398, 80, 26), // ends 780
-            card_shots_hotkeys: rect(CONTENT_LEFT, 466, CONTENT_W, 314),
+            row_shots_dir: rect(MODULE_ROW_LEFT, 434, 544, 30),
+            rect_shots_dir: rect(316, 436, 378, 26),
+            btn_shots_browse: rect(700, 436, 80, 26), // ends 780
+            card_shots_hotkeys: rect(CONTENT_LEFT, 504, CONTENT_W, 314),
             shots_hotkey_rows,
             btn_shots_hotkeys,
             btn_open_history: rect(378, footer_y, 154, 30),

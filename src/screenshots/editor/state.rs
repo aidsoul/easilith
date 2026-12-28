@@ -2625,7 +2625,8 @@ impl EditorState {
         }
         let mut surface = self.render_flattened_surface();
         let quality = self.cfg.screenshots_quality.clamp(50, 100);
-        let Some(bytes) = io::encode_surface(&mut surface, fmt, quality) else {
+        let compression = self.cfg.screenshots_compression;
+        let Some(bytes) = io::encode_surface(&mut surface, fmt, quality, compression) else {
             drop(surface);
             ipc::trim_process_working_set();
             self.set_status(hwnd, "Ошибка кодирования изображения", false);

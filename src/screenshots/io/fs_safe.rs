@@ -184,16 +184,19 @@ pub(crate) fn save_screenshot_organized_atomic(
         let mut collided = false;
 
         for lock_retry in 0u32..6 {
-            let rename_res =
-                unsafe { MoveFileW(PCWSTR(tmp_wide.as_ptr()), PCWSTR(final_wide.as_ptr())) };
-            if rename_res.is_ok() {
-                return Ok(final_path);
-            }
-
-            #[cfg(windows)]
-            let err_code = unsafe { GetLastError() };
-            #[cfg(not(windows))]
-            let err_code = ERROR_ALREADY_EXISTS;
+            let err_code = match unsafe {
+                MoveFileW(PCWSTR(tmp_wide.as_ptr()), PCWSTR(final_wide.as_ptr()))
+            } {
+                Ok(()) => return Ok(final_path),
+                Err(err) => {
+                    let hr = err.code().0 as u32;
+                    if (hr >> 16) == 0x8007 {
+                        hr & 0xFFFF
+                    } else {
+                        hr
+                    }
+                }
+            };
 
             if err_code == ERROR_ALREADY_EXISTS || err_code == ERROR_FILE_EXISTS {
                 collided = true;
@@ -255,21 +258,23 @@ pub(crate) fn overwrite_screenshot_atomic(target_path: &Path, bytes: &[u8]) -> s
     let target_wide = to_wide(&target_path.to_string_lossy());
 
     for lock_retry in 0u32..8 {
-        let res = unsafe {
+        let err_code = match unsafe {
             MoveFileExW(
                 PCWSTR(tmp_wide.as_ptr()),
                 PCWSTR(target_wide.as_ptr()),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
+        } {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let hr = err.code().0 as u32;
+                if (hr >> 16) == 0x8007 {
+                    hr & 0xFFFF
+                } else {
+                    hr
+                }
+            }
         };
-        if res.is_ok() {
-            return Ok(());
-        }
-
-        #[cfg(windows)]
-        let err_code = unsafe { GetLastError() };
-        #[cfg(not(windows))]
-        let err_code = ERROR_ACCESS_DENIED;
 
         if matches!(
             err_code,

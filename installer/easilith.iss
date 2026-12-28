@@ -83,6 +83,8 @@ Type: files; Name: "{app}\*.old"
 Type: files; Name: "{app}\*.old.*"
 Type: files; Name: "{app}\.easilith_new_*.tmp"
 Type: files; Name: "{app}\.easilith_setup_*.exe"
+Type: files; Name: "{app}\.easilith_verified_*.zip"
+Type: filesandordirs; Name: "{app}\.easilith_extract_*"
 Type: files; Name: "{app}\easilith.log"
 
 [Code]

@@ -1,6 +1,6 @@
 use super::compare::format_delta_badge;
 use super::state::format_file_size;
-use crate::config::ScreenshotFormat;
+use crate::config::{ScreenshotCompression, ScreenshotFormat};
 use crate::icon::AppIconKind;
 use crate::ipc;
 use crate::monitors::get_primary_monitor;
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MSG,
-    SM_CXICON, SM_CXSMICON, SWP_NOMOVE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
+    SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE,
     WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
     WM_SETICON, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
@@ -151,6 +151,7 @@ pub(super) fn execute_quick_convert(
     rotation_quarters: u8,
     orig_bytes: u64,
     opts: &ConvertOptions,
+    compression: ScreenshotCompression,
 ) -> ConvertOutcome {
     let stem = src_path
         .file_stem()
@@ -182,7 +183,12 @@ pub(super) fn execute_quick_convert(
         surface = resized;
     }
 
-    let encoded = io::encode_surface(&mut surface, chosen_format, opts.quality.clamp(50, 100));
+    let encoded = io::encode_surface(
+        &mut surface,
+        chosen_format,
+        opts.quality.clamp(50, 100),
+        compression,
+    );
     drop(surface);
 
     let Some(bytes) = encoded else {
@@ -1190,7 +1196,7 @@ unsafe extern "system" fn convert_wnd_proc(
                     sug.top,
                     sug.right - sug.left,
                     sug.bottom - sug.top,
-                    SWP_NOMOVE | SWP_NOZORDER,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             let _ = InvalidateRect(hwnd, None, false);

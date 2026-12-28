@@ -28,6 +28,7 @@ free_cursor_interval_ms = 24
         cfg.launcher_folders.push(r"C:\Tools".into());
         cfg.launcher_excluded_patterns.push("*.tmp".into());
         cfg.screenshots_dir = r"D:\Shots".into();
+        cfg.screenshots_compression = ScreenshotCompression::Max;
         cfg.alt_tab_mode = AltTabPositionMode::SpecificMonitor;
         cfg.alt_tab_monitor_id = "DISPLAY1".into();
         cfg.secondary_taskbar_monitor_mode = TaskbarMonitorMode::SpecificMonitor;

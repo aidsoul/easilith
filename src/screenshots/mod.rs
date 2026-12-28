@@ -880,6 +880,7 @@ fn commit_captured_frame(
     let orig_h = frame.height;
     let mut effective_format = cfg.screenshots_format;
     let quality = cfg.screenshots_quality.clamp(50, 100);
+    let compression = cfg.screenshots_compression;
 
     // Prepare compact downscaled thumbnail for the floating preview early (~150 KB).
     let preview_thumb = if cfg.screenshots_preview_duration_sec > 0 {
@@ -899,11 +900,11 @@ fn commit_captured_frame(
         None
     };
 
-    let encoded_disk = match io::encode_frame(&frame, effective_format, quality) {
+    let encoded_disk = match io::encode_frame(&frame, effective_format, quality, compression) {
         Some(bytes) => Some(bytes),
         None if effective_format != crate::config::ScreenshotFormat::Png => {
             effective_format = crate::config::ScreenshotFormat::Png;
-            io::encode_png(&frame)
+            io::encode_png_with_compression(&frame, compression)
         }
         None => None,
     };

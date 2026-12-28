@@ -12,6 +12,7 @@ use meta_anim::{
 };
 pub(crate) use encode::encode_frame;
 pub(crate) use encode::encode_png;
+pub(crate) use encode::encode_png_with_compression;
 use encode::composite_px_over_bg;
 use encode::encode_png_surface;
 pub(crate) use encode::encode_surface;
@@ -42,7 +43,7 @@ pub(crate) use fs_safe::validate_or_create_safe_dir;
 pub(crate) use fs_safe::verify_real_non_reparse_dir;
 
 use super::CapturedFrame;
-use crate::config::{ScreenshotFolderMode, ScreenshotFormat};
+use crate::config::{ScreenshotCompression, ScreenshotFolderMode, ScreenshotFormat};
 use crate::ui_common::to_wide;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -103,7 +104,6 @@ extern "system" {
         dw_buffer_size: u32,
     ) -> i32;
     fn CloseHandle(h_object: isize) -> i32;
-    fn GetLastError() -> u32;
 }
 
 #[cfg(windows)]
@@ -849,6 +849,244 @@ mod tests {
         assert_eq!(px_at(&resized, 0, 0), &[10, 80, 200, 255]);
         assert_eq!(px_at(&resized, 7, 4), &[10, 80, 200, 255]);
         assert!(solid.resize_bilinear(0, 5).is_none());
+    }
+
+    #[test]
+    fn png_compression_profiles_are_strictly_lossless_and_compact() {
+        // 64x64 UI-like image with 4 distinct colors -> triggers Indexed PLTE on Balanced/Max.
+        let w = 64u32;
+        let h = 64u32;
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        let palette: [[u8; 4]; 4] = [
+            [30, 30, 34, 255],
+            [240, 240, 245, 255],
+            [255, 130, 50, 255],
+            [70, 180, 90, 255],
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (((x / 8) + (y / 8)) % 4) as usize;
+                bgra.extend_from_slice(&palette[idx]);
+            }
+        }
+        let frame = CapturedFrame {
+            width: w,
+            height: h,
+            bgra: bgra.clone(),
+            bounds: windows::Win32::Foundation::RECT::default(),
+            dpi: 96,
+        };
+
+        let png_fast =
+            encode_frame(&frame, ScreenshotFormat::Png, 90, ScreenshotCompression::Fast)
+                .expect("fast png");
+        let png_bal = encode_frame(
+            &frame,
+            ScreenshotFormat::Png,
+            90,
+            ScreenshotCompression::Balanced,
+        )
+        .expect("balanced png");
+        let png_max =
+            encode_frame(&frame, ScreenshotFormat::Png, 90, ScreenshotCompression::Max)
+                .expect("max png");
+
+        assert!(png_max.len() <= png_fast.len());
+        assert!(png_bal.len() <= png_fast.len());
+
+        for encoded in [&png_fast, &png_bal, &png_max] {
+            let decoded = decode_png_reader(
+                std::io::Cursor::new(encoded),
+                DecodeTarget::Full {
+                    preserve_alpha: false,
+                },
+            )
+            .expect("decode lossless png");
+            assert_eq!(decoded.orig_width, w);
+            assert_eq!(decoded.orig_height, h);
+            let mut expected_bgr = Vec::with_capacity((w * h * 3) as usize);
+            for px in bgra.chunks_exact(4) {
+                expected_bgr.extend_from_slice(&px[..3]);
+            }
+            assert_eq!(decoded.surface.as_bytes(), expected_bgr.as_slice());
+        }
+
+        // Pure grayscale frame -> triggers Grayscale PNG on Balanced/Max with bit-exact output.
+        let mut gray_bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 3 + y * 2) & 0xFF) as u8;
+                gray_bgra.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let gray_frame = CapturedFrame {
+            width: w,
+            height: h,
+            bgra: gray_bgra.clone(),
+            bounds: windows::Win32::Foundation::RECT::default(),
+            dpi: 96,
+        };
+        let gray_png = encode_frame(
+            &gray_frame,
+            ScreenshotFormat::Png,
+            90,
+            ScreenshotCompression::Max,
+        )
+        .expect("grayscale png");
+        let decoded_gray = decode_png_reader(
+            std::io::Cursor::new(&gray_png),
+            DecodeTarget::Full {
+                preserve_alpha: false,
+            },
+        )
+        .expect("decode grayscale png");
+        let mut expected_gray_bgr = Vec::with_capacity((w * h * 3) as usize);
+        for px in gray_bgra.chunks_exact(4) {
+            expected_gray_bgr.extend_from_slice(&px[..3]);
+        }
+        assert_eq!(decoded_gray.surface.as_bytes(), expected_gray_bgr.as_slice());
+
+        // Colorful frame (>256 unique colors) -> triggers RGB bail-out path with bit-exact output.
+        let mut rich_bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rich_bgra.extend_from_slice(&[
+                    (x * 4) as u8,
+                    (y * 4) as u8,
+                    ((x + y) * 2) as u8,
+                    255,
+                ]);
+            }
+        }
+        let rich_frame = CapturedFrame {
+            width: w,
+            height: h,
+            bgra: rich_bgra.clone(),
+            bounds: windows::Win32::Foundation::RECT::default(),
+            dpi: 96,
+        };
+        let mut expected_rich_bgr = Vec::with_capacity((w * h * 3) as usize);
+        for px in rich_bgra.chunks_exact(4) {
+            expected_rich_bgr.extend_from_slice(&px[..3]);
+        }
+        for comp in ScreenshotCompression::ALL {
+            let encoded =
+                encode_frame(&rich_frame, ScreenshotFormat::Png, 90, comp).expect("rich png");
+            let decoded = decode_png_reader(
+                std::io::Cursor::new(&encoded),
+                DecodeTarget::Full {
+                    preserve_alpha: false,
+                },
+            )
+            .expect("decode rich png");
+            assert_eq!(decoded.surface.as_bytes(), expected_rich_bgr.as_slice());
+        }
+
+        // Small 12x12 (<256 px) 4-color UI icon -> exercises small indexed PNG path.
+        let sw = 12u32;
+        let sh = 12u32;
+        let mut small_bgr = Vec::with_capacity((sw * sh * 3) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let p = palette[(((x / 3) + (y / 3)) % 4) as usize];
+                small_bgr.extend_from_slice(&p[..3]);
+            }
+        }
+        let mut bgr_surface = PixelSurface {
+            width: sw,
+            height: sh,
+            pixels: PixelBuffer::Bgr24(small_bgr.clone()),
+        };
+        let small_png = encode_surface(
+            &mut bgr_surface,
+            ScreenshotFormat::Png,
+            90,
+            ScreenshotCompression::Max,
+        )
+        .expect("small bgr24 png");
+        let decoded_small = decode_png_reader(
+            std::io::Cursor::new(&small_png),
+            DecodeTarget::Full {
+                preserve_alpha: false,
+            },
+        )
+        .expect("decode small bgr24 png");
+        assert_eq!(decoded_small.surface.as_bytes(), small_bgr.as_slice());
+
+        // Semi-transparent Bgra32 surface -> preserves alpha channel bit-exact on PNG Max.
+        let mut alpha_bgra = vec![20u8, 120, 220, 255, 40, 80, 160, 128, 10, 30, 50, 0, 90, 90, 90, 255];
+        let mut alpha_surface = PixelSurface {
+            width: 2,
+            height: 2,
+            pixels: PixelBuffer::Bgra32(alpha_bgra.clone()),
+        };
+        let alpha_png = encode_surface(
+            &mut alpha_surface,
+            ScreenshotFormat::Png,
+            90,
+            ScreenshotCompression::Max,
+        )
+        .expect("rgba png");
+        let decoded_alpha = decode_png_reader(
+            std::io::Cursor::new(&alpha_png),
+            DecodeTarget::Full {
+                preserve_alpha: true,
+            },
+        )
+        .expect("decode rgba png");
+        assert_eq!(decoded_alpha.surface.as_bytes(), alpha_bgra.as_slice());
+        // Opaque Bgra32 surface -> strips alpha losslessly and decodes bit-exact.
+        for px in alpha_bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut opaque_surface = PixelSurface {
+            width: 2,
+            height: 2,
+            pixels: PixelBuffer::Bgra32(alpha_bgra.clone()),
+        };
+        let opaque_png = encode_surface(
+            &mut opaque_surface,
+            ScreenshotFormat::Png,
+            90,
+            ScreenshotCompression::Max,
+        )
+        .expect("opaque bgra32 png");
+        let decoded_opaque = decode_png_reader(
+            std::io::Cursor::new(&opaque_png),
+            DecodeTarget::Full {
+                preserve_alpha: false,
+            },
+        )
+        .expect("decode opaque bgra32 png");
+        let expected_opaque_bgr: Vec<u8> = alpha_bgra
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(decoded_opaque.surface.as_bytes(), expected_opaque_bgr.as_slice());
+
+        // WebP (lossless bit-exact & lossy) and JPEG must succeed for every compression level.
+        let expected_rgb: Vec<u8> = bgra
+            .chunks_exact(4)
+            .flat_map(|px| [px[2], px[1], px[0]])
+            .collect();
+        for comp in ScreenshotCompression::ALL {
+            let webp_ll = encode_frame(&frame, ScreenshotFormat::WebP, 100, comp)
+                .expect("webp lossless");
+            let dec = webp::Decoder::new(&webp_ll)
+                .decode()
+                .expect("decode webp lossless");
+            assert_eq!(dec.width(), w);
+            assert_eq!(dec.height(), h);
+            let bpp = if dec.is_alpha() { 4 } else { 3 };
+            let decoded_rgb: Vec<u8> = dec
+                .chunks_exact(bpp)
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            assert_eq!(decoded_rgb, expected_rgb);
+
+            assert!(encode_frame(&frame, ScreenshotFormat::WebP, 85, comp).is_some());
+            assert!(encode_frame(&frame, ScreenshotFormat::Jpeg, 90, comp).is_some());
+        }
     }
 }
 

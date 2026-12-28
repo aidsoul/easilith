@@ -149,13 +149,14 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `screenshots_copy_to_clipboard` | bool | true | Копирует снимок в буфер обмена |
 | `screenshots_format` | перечисление | `Png` | Формат сохранения |
 | `screenshots_quality` | uint8 | 90 | Качество сжатия для WebP и JPEG, диапазон 50..100 |
+| `screenshots_compression` | перечисление | `Balanced` | Степень сжатия файла без потери качества (`Fast`, `Balanced`, `Max`) |
 | `screenshots_preview_duration_sec` | uint8 | 5 | Время показа предпросмотра; 0 отключает |
 | `screenshots_delay_sec` | uint8 | 0 | Задержка захвата в секундах, максимум 10 |
 | `screenshots_auto_qr_mode` | перечисление | `Suggest` | Автопоиск QR-кодов в миниатюре превью |
 
 Схемы папок: `ByProcessAndMonth` создаёт `<корень>\<Процесс>\<ГГГГ-ММ>\`, `ByMonth` создаёт `<корень>\<Месяц.Год>\`. Если папка захвата недоступна для записи, используется резервная папка `Pictures\Screenshots` или `Documents\Screenshots`.
 
-Форматы: `WebP`, `Png`, `Jpeg`. Качество применяется только к сжимаемым форматам. Режимы автопоиска QR в превью: `Off` (выключен), `Suggest` (показать кнопку открытия ссылки или копирования), `AutoCopy` (автоматически копировать найденный текст/ссылку в буфер, ссылка открывается только по клику).
+Форматы: `WebP`, `Png`, `Jpeg`. Качество применяется только к сжимаемым форматам. Уровень `screenshots_compression` управляет плотностью сжатия без ухудшения качества (`Fast` — минимальная задержка, `Balanced` — адаптивные фильтры/палитра PNG, Sharp YUV WebP и оптимизированные таблицы Хаффмана JPEG, `Max` — максимальное сжатие PNG/WebP и оптимизированные таблицы Хаффмана JPEG). Режимы автопоиска QR в превью: `Off` (выключен), `Suggest` (показать кнопку открытия ссылки или копирования), `AutoCopy` (автоматически копировать найденный текст/ссылку в буфер, ссылка открывается только по клику).
 
 ### 4.6 Жесты заголовка и свободный курсор
 
@@ -224,6 +225,7 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `AltTabPositionMode` | `System`, `CursorMonitor`, `AllMonitors`, `SpecificMonitor` |
 | `TaskbarMonitorMode` | `AllSecondary`, `AllMonitors`, `SpecificMonitor` |
 | `ScreenshotFormat` | `WebP`, `Png`, `Jpeg` |
+| `ScreenshotCompression` | `Fast`, `Balanced`, `Max` |
 | `ScreenshotFolderMode` | `ByProcessAndMonth`, `ByMonth` |
 | `ImageViewerWheelMode` | `zoom`, `navigate` |
 | `ImageEditorLaunchMode` | `clipboard_or_blank`, `file_dialog`, `blank` |

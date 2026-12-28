@@ -504,7 +504,11 @@ unsafe extern "system" fn editor_wnd_proc(
         }
 
         WM_DPICHANGED => {
-            let suggested = *(lparam.0 as *const RECT);
+            let suggested = if lparam.0 != 0 {
+                Some(*(lparam.0 as *const RECT))
+            } else {
+                None
+            };
             let new_dpi = ((wparam.0 & 0xFFFF) as i32).max(96);
             {
                 let st = &mut *ptr;
@@ -563,15 +567,17 @@ unsafe extern "system" fn editor_wnd_proc(
                     let _ = DestroyIcon(hicon);
                 }
             }
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if let Some(suggested) = suggested {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
             if !ptr_now.is_null() {
                 let st = &mut *ptr_now;

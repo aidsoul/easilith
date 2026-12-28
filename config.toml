@@ -36,6 +36,7 @@ screenshots_folder_mode = "ByProcessAndMonth"
 screenshots_copy_to_clipboard = true
 screenshots_format = "Png"
 screenshots_quality = 90
+screenshots_compression = "Balanced"
 screenshots_preview_duration_sec = 5
 screenshots_delay_sec = 0
 screenshots_auto_qr_mode = "Suggest"

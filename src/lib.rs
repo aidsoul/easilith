@@ -2659,7 +2659,10 @@ fn run_worker_loop(
 
     // Unconditional cleanup on any exit path (tray exit, WM_ENDSESSION, or channel disconnect):
     // cancel any active drag and restore rolled, borderless, and tray-hidden windows.
-    drop(active_snap_drag.take());
+    if let Some(sess) = active_snap_drag.take() {
+        sess.cancel();
+        hooks::clear_snap_drag_state();
+    }
     state.restore_all_rolled_windows();
     state.restore_all_borderless_windows();
     state.restore_all_hidden_windows();

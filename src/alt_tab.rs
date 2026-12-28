@@ -319,7 +319,7 @@ unsafe fn create_monitor_overlay_instances(visible_count: usize) -> Vec<OverlayI
     }
 
     let mut instances = Vec::with_capacity(monitors.len());
-    for (mon_idx, mon) in monitors.iter().enumerate() {
+    for mon in monitors {
         let dpi = (mon.dpi as i32).max(96);
         let s = |px: i32| -> i32 { (px * dpi) / 96 };
 
@@ -384,8 +384,10 @@ unsafe fn create_monitor_overlay_instances(visible_count: usize) -> Vec<OverlayI
             });
         }
 
-        // Store `mon_idx + 1` so `0` cleanly distinguishes an uninitialized overlay HWND.
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (mon_idx + 1) as isize);
+        // Store `instances.len() + 1` so `0` cleanly distinguishes an uninitialized overlay HWND
+        // and skipped monitors never desynchronize indices from `instances`.
+        let slot_idx = instances.len();
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (slot_idx + 1) as isize);
 
         instances.push(OverlayInstance {
             hwnd,

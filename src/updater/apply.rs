@@ -1220,7 +1220,7 @@ fn move_file_replace_with_retry(from: &Path, to: &Path) -> Result<(), String> {
     {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{
-            GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+            ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR,
         };
         use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
 
@@ -1229,17 +1229,24 @@ fn move_file_replace_with_retry(from: &Path, to: &Path) -> Result<(), String> {
 
         let mut last_err = 0u32;
         for attempt in 0..20 {
-            let res = unsafe {
+            let err = match unsafe {
                 MoveFileExW(
                     PCWSTR(from_w.as_ptr()),
                     PCWSTR(to_w.as_ptr()),
                     MOVEFILE_REPLACE_EXISTING,
                 )
+            } {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let hr = e.code().0 as u32;
+                    let code = if (hr >> 16) == 0x8007 {
+                        hr & 0xFFFF
+                    } else {
+                        hr
+                    };
+                    WIN32_ERROR(code)
+                }
             };
-            if res.is_ok() {
-                return Ok(());
-            }
-            let err = unsafe { GetLastError() };
             last_err = err.0;
             if matches!(
                 err,

@@ -437,7 +437,7 @@ impl HookManager {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
         let pump_handle = thread::Builder::new()
             .name("easilith-llhooks".into())
-            .stack_size(64 * 1024)
+            .stack_size(256 * 1024)
             .spawn(move || {
                 run_ll_hook_pump_thread(ready_tx, worker_ack);
             })
