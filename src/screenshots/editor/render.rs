@@ -1,9 +1,14 @@
+use super::d2d::EditorD2dRenderer;
 use super::ops::{
-    clamp_crop_rect, composite_floating_layer, sample_argb_colorref, smooth_polyline_points,
+    clamp_crop_rect, composite_floating_layer, porter_duff_over, sample_argb_colorref,
+    smooth_polyline_points,
 };
 use super::state::{
-    Annotation, DragOp, EditorState, FillMode, ResizeField, TextBgMode, Tool, ToolbarHit,
-    HEADER_ROW1_DP, PALETTE, STEP_RADII, TEXT_FONT_LABELS,
+    Annotation, DragOp, EditorState, FillMode, LivePatch, ResizeField, TextBgMode, Tool,
+    ToolbarHit, HEADER_ROW1_DP, PALETTE, STEP_RADII, TEXT_FONT_LABELS,
+};
+use crate::image_viewer::d2d::{
+    pack_colorref_bgra, D2dRectF, D2D1_AA_ALIASED, D2D1_AA_PER_PRIMITIVE,
 };
 use crate::ipc;
 use crate::screenshots::io;
@@ -15,9 +20,11 @@ use crate::ui_common::{
     COL_MENU_BORDER, COL_OVERLAY_LIGHT, COL_PRIMARY_BG, COL_PRIMARY_HOVER, COL_SEGMENT_WELL,
     COL_SUCCESS_TEXT, COL_TEXT_DIM, COL_TEXT_MUTED, COL_TEXT_PRIMARY, COL_TEXT_SECONDARY,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::mem::size_of;
-use windows::Win32::Foundation::{COLORREF, HANDLE, RECT};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
     SelectObject, SetBkMode, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT,
@@ -29,6 +36,24 @@ impl EditorState {
     /// Rebuilds the 1:1 image-space composited buffer (`comp_canvas`) with floating layer +
     /// all committed annotations + optional live drawing draft / text caret.
     pub(super) unsafe fn rebuild_composite(&mut self, include_live_draft: bool) {
+        if !include_live_draft && !self.comp_dirty && self.comp_has_live_blur {
+            if let Some(restored) = self.restore_live_patch() {
+                self.record_dirty_rect(restored);
+                self.doc_epoch = self.doc_epoch.wrapping_add(1);
+            }
+            if !self.needs_composite(false) {
+                let had_pixels = !self.comp_canvas.pixels.is_empty();
+                self.comp_canvas = Canvas::empty();
+                self.pending_dirty_rect = None;
+                if had_pixels {
+                    ipc::trim_process_working_set();
+                }
+            }
+            return;
+        }
+        self.live_patch = None;
+        self.comp_has_live_blur = false;
+        self.pending_dirty_rect = None;
         if !self.needs_composite(include_live_draft) {
             let had_pixels = !self.comp_canvas.pixels.is_empty();
             self.comp_canvas = Canvas::empty();
@@ -82,6 +107,7 @@ impl EditorState {
 
         if !has_gdi_items {
             self.comp_dirty = false;
+            self.doc_epoch = self.doc_epoch.wrapping_add(1);
             return;
         }
 
@@ -90,6 +116,7 @@ impl EditorState {
         let mem_dc = CreateCompatibleDC(HDC::default());
         if mem_dc.0.is_null() {
             self.comp_dirty = false;
+            self.doc_epoch = self.doc_epoch.wrapping_add(1);
             return;
         }
 
@@ -252,13 +279,87 @@ impl EditorState {
 
         let _ = DeleteDC(mem_dc);
         self.comp_dirty = false;
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
     }
 
-    /// Produces a flattened `PixelSurface`, preserving alpha (`Bgra32`) whenever any pixel
-    /// is translucent/transparent, or compact `Bgr24` when fully opaque.
-    pub(super) unsafe fn render_flattened_surface(&mut self) -> io::PixelSurface {
-        self.commit_active_text(false);
-        self.commit_floating_layer();
+    /// Incrementally updates a live `Blur` draft on `comp_canvas` by restoring the previous
+    /// patch and snapshotting only the new mosaic rectangle (zero full-image copy).
+    fn apply_live_blur_draft(&mut self, rect: RECT, block_size: i32, track_dirty: bool) {
+        let total = (self.img_w as usize).saturating_mul(self.img_h as usize);
+        if total == 0 || self.base_pixels.len() < total {
+            return;
+        }
+        let mut had_fresh_comp = false;
+        if self.comp_canvas.width != self.img_w
+            || self.comp_canvas.height != self.img_h
+            || self.comp_canvas.pixels.len() != total
+        {
+            self.live_patch = None;
+            self.comp_has_live_blur = false;
+            self.comp_canvas.width = self.img_w;
+            self.comp_canvas.height = self.img_h;
+            self.comp_canvas.pixels = (*self.base_pixels).clone();
+            self.comp_dirty = false;
+            self.pending_dirty_rect = None;
+            had_fresh_comp = true;
+        }
+
+        let x0 = rect.left.clamp(0, self.img_w);
+        let y0 = rect.top.clamp(0, self.img_h);
+        let x1 = rect.right.clamp(x0, self.img_w);
+        let y1 = rect.bottom.clamp(y0, self.img_h);
+        let new_clamped = RECT {
+            left: x0,
+            top: y0,
+            right: x1,
+            bottom: y1,
+        };
+        if !had_fresh_comp
+            && self.comp_has_live_blur
+            && self
+                .live_patch
+                .as_ref()
+                .is_some_and(|p| p.rect == new_clamped && p.block_size == block_size)
+        {
+            return;
+        }
+
+        let (restored, mut saved) = self.restore_live_patch_reuse();
+        if x1 > x0 && y1 > y0 {
+            let pw = (x1 - x0) as usize;
+            let ph = (y1 - y0) as usize;
+            let stride = self.img_w as usize;
+            let needed = pw.saturating_mul(ph);
+            if saved.capacity() < needed {
+                saved.reserve(needed - saved.capacity());
+            }
+            for row in 0..ph {
+                let off = ((y0 as usize) + row) * stride + (x0 as usize);
+                saved.extend_from_slice(&self.comp_canvas.pixels[off..off + pw]);
+            }
+            self.live_patch = Some(LivePatch {
+                rect: new_clamped,
+                block_size,
+                pixels: saved,
+            });
+            draw_mosaic_rect(&mut self.comp_canvas, new_clamped, block_size);
+            self.comp_has_live_blur = true;
+        }
+
+        if track_dirty && !had_fresh_comp {
+            if let Some(r) = restored {
+                self.record_dirty_rect(r);
+            }
+            if x1 > x0 && y1 > y0 {
+                self.record_dirty_rect(new_clamped);
+            }
+        }
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
+    }
+
+    /// Produces a flattened `PixelSurface` without mutating `base_pixels` or committing
+    /// `floating`, suitable for non-destructive transforms that push a single undo snapshot.
+    pub(super) unsafe fn render_flattened_surface_readonly(&mut self) -> io::PixelSurface {
         self.rebuild_composite(false);
         let src_pixels: &[u32] =
             if self.needs_composite(false) && !self.comp_canvas.pixels.is_empty() {
@@ -295,7 +396,1706 @@ impl EditorState {
         }
     }
 
-    pub(super) fn paint(&mut self, screen_dc: HDC) {
+    /// Produces a flattened `PixelSurface`, preserving alpha (`Bgra32`) whenever any pixel
+    /// is translucent/transparent, or compact `Bgr24` when fully opaque.
+    pub(super) unsafe fn render_flattened_surface(&mut self) -> io::PixelSurface {
+        self.commit_active_text(false);
+        self.commit_floating_layer();
+        self.render_flattened_surface_readonly()
+    }
+
+    pub(super) fn paint(&mut self, hwnd: HWND, screen_dc: HDC) {
+        if self.client_w <= 0 || self.client_h <= 0 {
+            return;
+        }
+        if !self.d2d_disabled && !self.show_welcome {
+            if unsafe { self.paint_d2d(hwnd, screen_dc) } {
+                return;
+            }
+        }
+        self.paint_gdi(screen_dc);
+    }
+
+    fn compute_header_hash(&self, w: i32, header_h: i32) -> u64 {
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        header_h.hash(&mut h);
+        self.dpi.hash(&mut h);
+        self.hovered_btn.hash(&mut h);
+        self.tool.hash(&mut h);
+        self.color_idx.hash(&mut h);
+        self.custom_color.map(|c| c.0).hash(&mut h);
+        self.size_idx.hash(&mut h);
+        (self.shape_fill_mode as u8).hash(&mut h);
+        self.text_font_idx.hash(&mut h);
+        (self.text_bg_mode as u8).hash(&mut h);
+        self.next_step_num.hash(&mut h);
+        self.cut_transparent.hash(&mut h);
+        self.show_checkerboard.hash(&mut h);
+        self.selected_idx.hash(&mut h);
+        if let Some(sel) = self.selected_idx.and_then(|i| self.annotations.get(i)) {
+            std::mem::discriminant(sel).hash(&mut h);
+            match sel {
+                Annotation::Rect { fill, .. } | Annotation::Ellipse { fill, .. } => {
+                    (*fill as u8).hash(&mut h);
+                }
+                Annotation::Text {
+                    font_idx, bg_mode, ..
+                } => {
+                    font_idx.hash(&mut h);
+                    (*bg_mode as u8).hash(&mut h);
+                }
+                _ => {}
+            }
+        }
+        self.annotations.len().hash(&mut h);
+        self.undo_stack.len().hash(&mut h);
+        self.redo_stack.len().hash(&mut h);
+        self.dirty_since_save.hash(&mut h);
+        self.selection_rect
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .hash(&mut h);
+        self.active_text
+            .as_ref()
+            .map(|d| (d.font_idx, d.bg_mode as u8))
+            .hash(&mut h);
+        self.started_blank.hash(&mut h);
+        self.img_w.hash(&mut h);
+        self.img_h.hash(&mut h);
+        self.floating
+            .as_ref()
+            .map(|f| (f.dest_rect.left, f.dest_rect.top, f.dest_rect.right, f.dest_rect.bottom))
+            .hash(&mut h);
+        self.crop
+            .as_ref()
+            .map(|c| {
+                let cr = clamp_crop_rect(c.rect, self.img_w, self.img_h);
+                (cr.left, cr.top, cr.right, cr.bottom)
+            })
+            .hash(&mut h);
+        self.resize
+            .as_ref()
+            .map(|r| {
+                (
+                    r.width_buf.as_str(),
+                    r.height_buf.as_str(),
+                    r.lock_aspect,
+                    r.active_field as u8,
+                )
+            })
+            .hash(&mut h);
+        h.finish()
+    }
+
+    fn compute_status_hash(&self, w: i32, st_h: i32) -> (u64, String) {
+        let left_info = if self.tool == Tool::Eyedropper
+            && pt_in_rect(self.fit_rect, self.mouse_x, self.mouse_y)
+        {
+            let (ix, iy) = self.view_to_img(self.mouse_x, self.mouse_y);
+            let px = (ix.floor() as i32).clamp(0, (self.img_w - 1).max(0));
+            let py = (iy.floor() as i32).clamp(0, (self.img_h - 1).max(0));
+            let sampled = if self.needs_composite(false)
+                && !self.comp_dirty
+                && !self.comp_canvas.pixels.is_empty()
+            {
+                sample_argb_colorref(&self.comp_canvas.pixels, self.img_w, self.img_h, px, py)
+            } else {
+                sample_argb_colorref(&self.base_pixels, self.img_w, self.img_h, px, py)
+            };
+            if let Some(c) = sampled {
+                let r = c.0 & 0xFF;
+                let g = (c.0 >> 8) & 0xFF;
+                let b = (c.0 >> 16) & 0xFF;
+                format!("Пипетка · #{r:02X}{g:02X}{b:02X}  ({px}, {py})")
+            } else {
+                format!("{} × {} px", self.img_w, self.img_h)
+            }
+        } else {
+            format!("{} × {} px", self.img_w, self.img_h)
+        };
+        let mut h = DefaultHasher::new();
+        w.hash(&mut h);
+        st_h.hash(&mut h);
+        self.dpi.hash(&mut h);
+        self.zoom.to_bits().hash(&mut h);
+        self.fit_mode.hash(&mut h);
+        (self.hovered_btn == Some(ToolbarHit::ZoomReset)).hash(&mut h);
+        left_info.hash(&mut h);
+        self.status_message.hash(&mut h);
+        (h.finish(), left_info)
+    }
+
+    unsafe fn paint_d2d(&mut self, hwnd: HWND, screen_dc: HDC) -> bool {
+        let w = self.client_w;
+        let h = self.client_h;
+        let header_h = self.toolbar.header_rect.bottom.clamp(1, h);
+        let row1_h = self.s(HEADER_ROW1_DP);
+        let scale_f = self.dpi as f32 / 96.0;
+        let st_rect = self.toolbar.status_rect;
+        let st_h = (st_rect.bottom - st_rect.top).max(0);
+
+        if self.d2d.is_none() {
+            match EditorD2dRenderer::new() {
+                Some(r) => self.d2d = Some(r),
+                None => {
+                    self.d2d_disabled = true;
+                    return false;
+                }
+            }
+        }
+
+        {
+            let Some(ref mut d2d) = self.d2d else {
+                return false;
+            };
+            if !d2d.ensure_target(hwnd, w as u32, h as u32) {
+                let first_fail = !d2d.has_succeeded_once();
+                d2d.release_device_resources();
+                if first_fail {
+                    self.d2d = None;
+                    self.d2d_disabled = true;
+                }
+                return false;
+            }
+            if d2d.is_occluded() {
+                return true;
+            }
+        }
+
+        // Only rebuild the CPU composite when committed state changed, text input is active,
+        // or incrementally patch a live Blur (mosaic) draft in-place.
+        let blur_draft = match self.drag {
+            DragOp::Drawing {
+                draft: Annotation::Blur { rect, block_size },
+                ..
+            } => Some((rect, block_size)),
+            _ => None,
+        };
+        let is_blur_draft = blur_draft.is_some();
+        let has_active_text = self.active_text.is_some();
+        let needs_live_cpu = is_blur_draft || has_active_text;
+        if self.comp_dirty {
+            self.rebuild_composite(has_active_text);
+            if let Some((br, bs)) = blur_draft {
+                self.apply_live_blur_draft(br, bs, false);
+            }
+        } else if let Some((br, bs)) = blur_draft {
+            self.apply_live_blur_draft(br, bs, true);
+        } else if self.comp_has_live_blur {
+            if let Some(restored) = self.restore_live_patch() {
+                self.record_dirty_rect(restored);
+                self.doc_epoch = self.doc_epoch.wrapping_add(1);
+            }
+            if !self.needs_composite(has_active_text) && !self.comp_canvas.pixels.is_empty() {
+                self.comp_canvas = Canvas::empty();
+                self.pending_dirty_rect = None;
+                ipc::trim_process_working_set();
+            }
+        }
+
+        // Free the full-window GDI backbuffer & full-window ui_canvas now that D2D owns the frame.
+        if !self.bb_dc.0.is_null() {
+            self.destroy_backbuffer();
+        }
+        if !self.ui_canvas.pixels.is_empty() {
+            self.ui_canvas = Canvas::empty();
+        }
+
+        let show_comp = (self.needs_composite(needs_live_cpu) || self.comp_has_live_blur)
+            && !self.comp_canvas.pixels.is_empty();
+        let known_opaque = !show_comp && !self.base_has_alpha;
+        let doc_pixels: &[u32] = if show_comp {
+            &self.comp_canvas.pixels
+        } else {
+            &self.base_pixels
+        };
+        let header_hash = self.compute_header_hash(w, header_h);
+        let (status_hash, left_info) = self.compute_status_hash(w, st_h);
+
+        let header_dirty = self
+            .d2d
+            .as_ref()
+            .is_none_or(|d| !d.header_strip.matches_cache(w, header_h, header_hash));
+        if header_dirty {
+            let mut strip_canvas = std::mem::replace(&mut self.strip_canvas, Canvas::empty());
+            strip_canvas.reset(w, header_h, COL_BG);
+            self.draw_header_shapes_into(&mut strip_canvas, w, header_h, row1_h, scale_f);
+            let mut upload_ok = false;
+            let header_dc = if let Some(ref mut d2d) = self.d2d {
+                if d2d.header_strip.ensure_dib(screen_dc, w, header_h) {
+                    let dst = d2d.header_strip.pixels_mut();
+                    let copy_len = dst.len().min(strip_canvas.pixels.len());
+                    dst[..copy_len].copy_from_slice(&strip_canvas.pixels[..copy_len]);
+                    Some(d2d.header_strip.dc())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(dc) = header_dc {
+                self.draw_header_text_into(dc, w, header_h, row1_h);
+                if let Some(ref mut d2d) = self.d2d {
+                    if let Some(ref target) = d2d.target {
+                        upload_ok = d2d.header_strip.upload(target, header_hash).is_ok();
+                    }
+                }
+            }
+            self.strip_canvas = strip_canvas;
+            if !upload_ok {
+                if let Some(ref mut d2d) = self.d2d {
+                    d2d.release_device_resources();
+                }
+                return false;
+            }
+        }
+
+        if st_h > 0 {
+            let status_dirty = self
+                .d2d
+                .as_ref()
+                .is_none_or(|d| !d.status_strip.matches_cache(w, st_h, status_hash));
+            if status_dirty {
+                let mut strip_canvas = std::mem::replace(&mut self.strip_canvas, Canvas::empty());
+                strip_canvas.reset(w, st_h, COL_BG);
+                self.draw_status_shapes_into(&mut strip_canvas, w, st_rect.top, st_h);
+                let mut upload_ok = false;
+                let status_dc = if let Some(ref mut d2d) = self.d2d {
+                    if d2d.status_strip.ensure_dib(screen_dc, w, st_h) {
+                        let dst = d2d.status_strip.pixels_mut();
+                        let copy_len = dst.len().min(strip_canvas.pixels.len());
+                        dst[..copy_len].copy_from_slice(&strip_canvas.pixels[..copy_len]);
+                        Some(d2d.status_strip.dc())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(dc) = status_dc {
+                    self.draw_status_text_into(dc, w, st_rect.top, st_h, &left_info);
+                    if let Some(ref mut d2d) = self.d2d {
+                        if let Some(ref target) = d2d.target {
+                            upload_ok = d2d.status_strip.upload(target, status_hash).is_ok();
+                        }
+                    }
+                }
+                self.strip_canvas = strip_canvas;
+                if !upload_ok {
+                    if let Some(ref mut d2d) = self.d2d {
+                        d2d.release_device_resources();
+                    }
+                    return false;
+                }
+            }
+        }
+
+        // Prepare crop badge strip if crop mode is active.
+        self.toolbar.crop_badge_rect = None;
+        self.toolbar.crop_badge_text.clear();
+        let crop_draw = if let Some(ref crop) = self.crop {
+            let cr_img = clamp_crop_rect(crop.rect, self.img_w, self.img_h);
+            let p0 = self.img_to_view(cr_img.left as f32, cr_img.top as f32);
+            let p1 = self.img_to_view(cr_img.right as f32, cr_img.bottom as f32);
+            let crop_vr = RECT {
+                left: p0.0.round() as i32,
+                top: p0.1.round() as i32,
+                right: p1.0.round() as i32,
+                bottom: p1.1.round() as i32,
+            };
+            let cw = (cr_img.right - cr_img.left).max(1);
+            let ch = (cr_img.bottom - cr_img.top).max(1);
+            let badge_txt = format!("{} × {}", cw, ch);
+            let badge_w = self.s(100);
+            let badge_h = self.s(22);
+            let gap_y = self.s(6);
+            let bx = ((crop_vr.left + crop_vr.right) / 2 - badge_w / 2).clamp(
+                self.viewport_rect.left + 4,
+                (self.viewport_rect.right - badge_w - 4).max(self.viewport_rect.left + 4),
+            );
+            let by = if crop_vr.top - gap_y - badge_h >= self.viewport_rect.top + 4 {
+                crop_vr.top - gap_y - badge_h
+            } else {
+                (crop_vr.top + self.s(8))
+                    .min(self.viewport_rect.bottom - badge_h - 4)
+                    .max(self.viewport_rect.top + 4)
+            };
+            let badge_r = RECT {
+                left: bx,
+                top: by,
+                right: bx + badge_w,
+                bottom: by + badge_h,
+            };
+            self.toolbar.crop_badge_rect = Some(badge_r);
+            self.toolbar.crop_badge_text = badge_txt.clone();
+
+            let mut bh_hash = DefaultHasher::new();
+            let bw_inner = (badge_w - 4).max(1);
+            let bh_inner = (badge_h - 4).max(1);
+            bw_inner.hash(&mut bh_hash);
+            bh_inner.hash(&mut bh_hash);
+            self.dpi.hash(&mut bh_hash);
+            badge_txt.hash(&mut bh_hash);
+            let badge_key = bh_hash.finish();
+            if let Some(ref mut d2d) = self.d2d {
+                if !d2d.crop_badge_strip.matches_cache(bw_inner, bh_inner, badge_key) {
+                    if d2d.crop_badge_strip.ensure_dib(screen_dc, bw_inner, bh_inner) {
+                        d2d.crop_badge_strip
+                            .pixels_mut()
+                            .fill(pack_colorref_bgra(COL_MENU_BG));
+                        draw_text_line(
+                            d2d.crop_badge_strip.dc(),
+                            self.fonts.small,
+                            color(255, 255, 255),
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: bw_inner,
+                                bottom: bh_inner,
+                            },
+                            &badge_txt,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        if let Some(ref target) = d2d.target {
+                            let _ = d2d.crop_badge_strip.upload(target, badge_key);
+                        }
+                    }
+                }
+            }
+            Some((crop_vr, badge_r))
+        } else {
+            None
+        };
+
+        let dirty_rect = self.pending_dirty_rect;
+        let badge_rad = self.sf(5.0);
+        let badge_bw = self.sf(1.0).max(1.0);
+        let sel_vr = self.selection_rect.map(|sel| self.img_rect_to_view(sel));
+        let floating_vr = self
+            .floating
+            .as_ref()
+            .map(|layer| self.img_rect_to_view(layer.dest_rect));
+        let Some(ref mut d2d) = self.d2d else {
+            return false;
+        };
+        let Ok(any_visible_alpha) = d2d.sync_visible_tiles(
+            self.doc_epoch,
+            doc_pixels,
+            self.img_w.max(1) as u32,
+            self.img_h.max(1) as u32,
+            dirty_rect,
+            known_opaque,
+            self.fit_rect,
+            self.viewport_rect,
+            self.zoom,
+        ) else {
+            d2d.release_device_resources();
+            return false;
+        };
+        self.pending_dirty_rect = None;
+        if !is_blur_draft {
+            d2d.trim_transient_buffers(false);
+        }
+
+        d2d.begin_draw(COL_CANVAS_BG);
+
+        // 1. Viewport pass clipped strictly to viewport_rect.
+        if self.viewport_rect.right > self.viewport_rect.left
+            && self.viewport_rect.bottom > self.viewport_rect.top
+        {
+            d2d.push_clip(self.viewport_rect);
+            d2d.set_aa(D2D1_AA_ALIASED);
+            let frame_rect = RECT {
+                left: self.fit_rect.left - 1,
+                top: self.fit_rect.top - 1,
+                right: self.fit_rect.right + 1,
+                bottom: self.fit_rect.bottom + 1,
+            };
+            d2d.draw_rect_1px(frame_rect, COL_IMAGE_BORDER, 1.0);
+            d2d.draw_doc_and_checker(
+                self.fit_rect,
+                self.viewport_rect,
+                self.zoom,
+                any_visible_alpha,
+                self.show_checkerboard,
+                COL_CHECKER_A,
+                COL_CHECKER_B,
+            );
+            d2d.pop_clip();
+
+            // Live non-Blur annotation draft rendered directly on GPU.
+            if !is_blur_draft {
+                if let DragOp::Drawing { ref draft, .. } = self.drag {
+                    d2d.draw_live_draft(draft, self.fit_rect, self.zoom, self.viewport_rect);
+                }
+            }
+
+            if let Some((crop_vr, badge_r)) = crop_draw {
+                let clip_fit = RECT {
+                    left: self.fit_rect.left.max(self.viewport_rect.left),
+                    top: self.fit_rect.top.max(self.viewport_rect.top),
+                    right: self.fit_rect.right.min(self.viewport_rect.right),
+                    bottom: self.fit_rect.bottom.min(self.viewport_rect.bottom),
+                };
+                d2d.draw_crop_overlay(clip_fit, crop_vr, self.dpi);
+                let bf = D2dRectF::from_rect(badge_r);
+                d2d.set_aa(D2D1_AA_PER_PRIMITIVE);
+                d2d.fill_rounded_rect_f(bf, badge_rad, COL_MENU_BG, 1.0);
+                if let Some(bmp) = d2d.crop_badge_strip.gpu_bitmap() {
+                    let inset = RECT {
+                        left: badge_r.left + 2,
+                        top: badge_r.top + 2,
+                        right: badge_r.right - 2,
+                        bottom: badge_r.bottom - 2,
+                    };
+                    if inset.right > inset.left && inset.bottom > inset.top {
+                        d2d.set_aa(D2D1_AA_ALIASED);
+                        d2d.draw_strip_bitmap(bmp, inset, 1.0);
+                    }
+                }
+                d2d.set_aa(D2D1_AA_PER_PRIMITIVE);
+                d2d.draw_rounded_rect_f(bf, badge_rad, COL_MENU_BORDER, 1.0, badge_bw);
+            } else {
+                if let Some(svr) = sel_vr {
+                    d2d.draw_selection_marquee(svr, self.viewport_rect, self.dpi);
+                }
+                if let Some(lvr) = floating_vr {
+                    d2d.draw_floating_gizmo(lvr, self.viewport_rect, self.dpi);
+                }
+                if let Some(sel_idx) = self.selected_idx {
+                    if let Some(ann) = self.annotations.get(sel_idx) {
+                        d2d.draw_selection_gizmo(
+                            self.fit_rect,
+                            self.zoom,
+                            self.dpi,
+                            self.viewport_rect,
+                            ann,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Cached ClearType chrome strips (header & status bar).
+        d2d.set_aa(D2D1_AA_ALIASED);
+        if let Some(bmp) = d2d.header_strip.gpu_bitmap() {
+            d2d.draw_strip_bitmap(
+                bmp,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: header_h,
+                },
+                1.0,
+            );
+        }
+        if st_h > 0 {
+            if let Some(bmp) = d2d.status_strip.gpu_bitmap() {
+                d2d.draw_strip_bitmap(bmp, st_rect, 1.0);
+            }
+        }
+
+        let end_hr = d2d.end_draw();
+        if end_hr < 0 {
+            d2d.release_device_resources();
+            return false;
+        }
+        true
+    }
+
+    fn draw_header_shapes_into(
+        &self,
+        canvas: &mut Canvas,
+        w: i32,
+        header_h: i32,
+        row1_h: i32,
+        scale_f: f32,
+    ) {
+        canvas.draw_rounded_box(
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: header_h,
+            },
+            0.0,
+            COL_BG,
+            None,
+        );
+        canvas.draw_hline(0, w, row1_h, COL_DIVIDER);
+        canvas.draw_hline(0, w, header_h - 1, COL_DIVIDER);
+
+        for sep_x in [
+            self.toolbar.tool_sep1_x,
+            self.toolbar.tool_sep2_x,
+            self.toolbar.crop_sep_x,
+            self.toolbar.file_sep_x,
+            self.toolbar.del_sep_x,
+        ] {
+            if sep_x > 0 {
+                let sep_r = RECT {
+                    left: sep_x,
+                    top: self.s(8),
+                    right: sep_x + 1,
+                    bottom: row1_h - self.s(8),
+                };
+                canvas.draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
+            }
+        }
+        for sep_x in [self.toolbar.cut_sep_x, self.toolbar.resize_sep_x] {
+            if sep_x > 0 {
+                let sep_r = RECT {
+                    left: sep_x,
+                    top: row1_h + self.s(6),
+                    right: sep_x + 1,
+                    bottom: header_h - self.s(6),
+                };
+                canvas.draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
+            }
+        }
+
+        let radius = self.sf(5.0);
+        let bw = self.sf(1.0).max(1.0);
+        let can_undo = !self.undo_stack.is_empty();
+        let can_redo = !self.redo_stack.is_empty();
+        let can_del = (self.selected_idx.is_some()
+            || self.floating.is_some()
+            || self.selection_rect.is_some())
+            && self.crop.is_none();
+        let crop_active = self.crop.is_some();
+        let resize_active = self.resize.is_some();
+
+        for &(rect, hit) in &self.toolbar.buttons {
+            if matches!(
+                hit,
+                ToolbarHit::ZoomReset
+                    | ToolbarHit::WelcomeOpen
+                    | ToolbarHit::WelcomePaste
+                    | ToolbarHit::WelcomeBlank
+            ) {
+                continue;
+            }
+            let hovered = self.hovered_btn == Some(hit);
+            match hit {
+                ToolbarHit::Tool(tool) => {
+                    let active = !crop_active && self.tool == tool;
+                    if active {
+                        canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
+                    } else if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    let icon_col = if active {
+                        color(255, 255, 255)
+                    } else if crop_active {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_tool_glyph(canvas, rect, tool, scale_f, icon_col);
+                }
+                ToolbarHit::CropToggle => {
+                    if crop_active {
+                        canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
+                    } else if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    let icon_cx = (rect.left + rect.right) as f32 * 0.5;
+                    let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    let icon_col = if crop_active || hovered {
+                        color(255, 255, 255)
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_crop_glyph(canvas, icon_cx, icon_cy, scale_f, icon_col);
+                }
+                ToolbarHit::TransformToggle => {
+                    if resize_active {
+                        canvas.draw_rounded_box(
+                            rect,
+                            radius,
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
+                    } else if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    let icon_cx = (rect.left + rect.right) as f32 * 0.5;
+                    let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    let icon_col = if resize_active || hovered {
+                        color(255, 255, 255)
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_transform_glyph(canvas, icon_cx, icon_cy, scale_f, icon_col);
+                }
+                ToolbarHit::CropApply
+                | ToolbarHit::ResizeApply
+                | ToolbarHit::CutLiftSelection
+                | ToolbarHit::FloatingCommit => {
+                    let fill = if hovered {
+                        COL_PRIMARY_HOVER
+                    } else {
+                        COL_PRIMARY_BG
+                    };
+                    canvas.draw_rounded_box(rect, radius, fill, Some((COL_ACCENT, bw)));
+                }
+                ToolbarHit::ResizeWidthField | ToolbarHit::ResizeHeightField => {
+                    let is_active = self.resize.as_ref().is_some_and(|rs| {
+                        (hit == ToolbarHit::ResizeWidthField
+                            && rs.active_field == ResizeField::Width)
+                            || (hit == ToolbarHit::ResizeHeightField
+                                && rs.active_field == ResizeField::Height)
+                    });
+                    let fill = if is_active {
+                        COL_SEGMENT_WELL
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if is_active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
+                }
+                ToolbarHit::ResizeLockAspect => {
+                    let active = self.resize.as_ref().is_some_and(|rs| rs.lock_aspect);
+                    let fill = if active {
+                        COL_PRIMARY_BG
+                    } else if hovered {
+                        COL_BTN_HOVER
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                }
+                ToolbarHit::CutTransparentMode => {
+                    let active = self.cut_transparent;
+                    let fill = if active {
+                        COL_PRIMARY_BG
+                    } else if hovered {
+                        COL_BTN_HOVER
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                }
+                ToolbarHit::CutColorMode => {
+                    let active = !self.cut_transparent;
+                    let fill = if active {
+                        COL_PRIMARY_BG
+                    } else if hovered {
+                        COL_BTN_HOVER
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                }
+                ToolbarHit::CropReset
+                | ToolbarHit::CropCancel
+                | ToolbarHit::RotateCcw
+                | ToolbarHit::RotateCw
+                | ToolbarHit::Rotate180
+                | ToolbarHit::FlipH
+                | ToolbarHit::FlipV
+                | ToolbarHit::ResizeScale(_)
+                | ToolbarHit::ResizeCancel => {
+                    let fill = if hovered { COL_BTN_HOVER } else { COL_BTN_BG };
+                    let border = if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_BTN_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, radius, fill, Some((border, bw)));
+                }
+                ToolbarHit::Copy => {
+                    if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                }
+                ToolbarHit::OpenFile => {
+                    if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    let cx = (rect.left + rect.right) as f32 * 0.5;
+                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    draw_icon_folder(canvas, cx, cy, scale_f * 0.9, COL_TEXT_PRIMARY);
+                }
+                ToolbarHit::PasteClipboard => {
+                    if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    draw_paste_glyph(canvas, rect, scale_f, COL_TEXT_PRIMARY);
+                }
+                ToolbarHit::Color(idx) => {
+                    let col = PALETTE[idx];
+                    let active = self.custom_color.is_none() && self.color_idx == idx;
+                    let cx = (rect.left + rect.right) as f32 * 0.5;
+                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    let r_outer = self.sf(9.0);
+                    let r_inner = self.sf(6.5);
+                    if active {
+                        canvas.draw_circle(cx, cy, r_outer + self.sf(1.4), color(255, 255, 255));
+                        canvas.draw_circle(cx, cy, r_outer - 0.3, COL_BG);
+                    } else if hovered {
+                        canvas.draw_circle(cx, cy, r_outer, COL_BTN_BORDER_HOVER);
+                    }
+                    let ring_col = if is_dark_colorref(col) {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_BTN_BORDER_HOVER
+                    };
+                    let ring_r = if is_dark_colorref(col) {
+                        r_inner + self.sf(1.0).max(0.9)
+                    } else {
+                        r_inner + 0.6
+                    };
+                    canvas.draw_circle(cx, cy, ring_r, ring_col);
+                    canvas.draw_circle(cx, cy, r_inner, col);
+                }
+                ToolbarHit::Eyedropper => {
+                    if self.tool == Tool::Eyedropper {
+                        canvas.draw_rounded_box(
+                            rect,
+                            self.sf(4.0),
+                            COL_PRIMARY_BG,
+                            Some((COL_ACCENT, bw)),
+                        );
+                    } else if hovered {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            self.sf(4.0),
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    if let Some(cc) = self.custom_color {
+                        let cx = (rect.left + rect.right) as f32 * 0.5;
+                        let cy = (rect.top + rect.bottom) as f32 * 0.5;
+                        let ring_col = if is_dark_colorref(cc) {
+                            COL_TEXT_MUTED
+                        } else {
+                            COL_BTN_BORDER_HOVER
+                        };
+                        canvas.draw_circle(cx, cy, self.sf(6.3), ring_col);
+                        canvas.draw_circle(cx, cy, self.sf(5.2), cc);
+                    } else {
+                        draw_tool_glyph(
+                            canvas,
+                            rect,
+                            Tool::Eyedropper,
+                            scale_f * 0.88,
+                            if self.tool == Tool::Eyedropper {
+                                color(255, 255, 255)
+                            } else {
+                                COL_TEXT_PRIMARY
+                            },
+                        );
+                    }
+                }
+                ToolbarHit::ShapeFill | ToolbarHit::TextFont | ToolbarHit::TextBg => {
+                    let active = match hit {
+                        ToolbarHit::ShapeFill => {
+                            let mode = self
+                                .selected_idx
+                                .and_then(|i| self.annotations.get(i))
+                                .and_then(|a| match a {
+                                    Annotation::Rect { fill, .. }
+                                    | Annotation::Ellipse { fill, .. } => Some(*fill),
+                                    _ => None,
+                                })
+                                .unwrap_or(self.shape_fill_mode);
+                            mode != FillMode::None
+                        }
+                        ToolbarHit::TextBg => {
+                            let bg = self
+                                .active_text
+                                .as_ref()
+                                .map(|d| d.bg_mode)
+                                .or_else(|| {
+                                    self.selected_idx.and_then(|i| match self.annotations.get(i) {
+                                        Some(Annotation::Text { bg_mode, .. }) => Some(*bg_mode),
+                                        _ => None,
+                                    })
+                                })
+                                .unwrap_or(self.text_bg_mode);
+                            bg != TextBgMode::None
+                        }
+                        _ => false,
+                    };
+                    let fill = if active {
+                        COL_CAPTURE_BG
+                    } else if hovered {
+                        COL_BTN_HOVER
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
+                }
+                ToolbarHit::Size(idx) => {
+                    let active = self.size_idx == idx;
+                    let fill = if active {
+                        COL_PRIMARY_BG
+                    } else if hovered {
+                        COL_BTN_HOVER
+                    } else {
+                        COL_CARD
+                    };
+                    let border = if active {
+                        COL_ACCENT
+                    } else if hovered {
+                        COL_BTN_BORDER_HOVER
+                    } else {
+                        COL_CARD_BORDER
+                    };
+                    canvas.draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
+                    let cx = (rect.left + rect.right) as f32 * 0.5;
+                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    let dot_r = self.sf(match idx {
+                        0 => 2.2,
+                        1 => 3.8,
+                        _ => 5.6,
+                    });
+                    canvas.draw_circle(
+                        cx,
+                        cy,
+                        dot_r,
+                        if active {
+                            color(255, 255, 255)
+                        } else {
+                            COL_TEXT_PRIMARY
+                        },
+                    );
+                }
+                ToolbarHit::Undo => {
+                    if hovered && can_undo {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    draw_history_glyph(
+                        canvas,
+                        rect,
+                        true,
+                        scale_f,
+                        if can_undo {
+                            COL_TEXT_PRIMARY
+                        } else {
+                            COL_TEXT_DIM
+                        },
+                    );
+                }
+                ToolbarHit::Redo => {
+                    if hovered && can_redo {
+                        canvas.draw_rounded_box_alpha(
+                            rect,
+                            radius,
+                            COL_OVERLAY_LIGHT,
+                            COL_HOVER_ALPHA,
+                        );
+                    }
+                    draw_history_glyph(
+                        canvas,
+                        rect,
+                        false,
+                        scale_f,
+                        if can_redo {
+                            COL_TEXT_PRIMARY
+                        } else {
+                            COL_TEXT_DIM
+                        },
+                    );
+                }
+                ToolbarHit::Delete => {
+                    if hovered && can_del {
+                        canvas.draw_rounded_box_alpha(rect, radius, COL_DANGER_TINT, 0.24);
+                    }
+                    draw_delete_glyph(
+                        canvas,
+                        rect,
+                        scale_f,
+                        if can_del {
+                            if hovered {
+                                COL_TEXT_PRIMARY
+                            } else {
+                                COL_ERROR_TEXT
+                            }
+                        } else {
+                            COL_TEXT_DIM
+                        },
+                    );
+                }
+                ToolbarHit::Save => {
+                    canvas.draw_rounded_box(
+                        self.toolbar.save_split_rect,
+                        radius,
+                        COL_PRIMARY_BG,
+                        Some((COL_ACCENT, bw)),
+                    );
+                    if hovered {
+                        let pad_b = bw.ceil() as i32;
+                        let r_in = (radius - bw).max(1.0);
+                        let inner = RECT {
+                            left: rect.left + pad_b,
+                            top: rect.top + pad_b,
+                            right: rect.right,
+                            bottom: rect.bottom - pad_b,
+                        };
+                        canvas.draw_rounded_box(inner, r_in, COL_PRIMARY_HOVER, None);
+                        canvas.fill_rect(
+                            RECT {
+                                left: (inner.right - r_in.ceil() as i32).max(inner.left),
+                                top: inner.top,
+                                right: inner.right,
+                                bottom: inner.bottom,
+                            },
+                            COL_PRIMARY_HOVER,
+                        );
+                    }
+                }
+                ToolbarHit::SaveAs => {
+                    if hovered {
+                        let pad_b = bw.ceil() as i32;
+                        let r_in = (radius - bw).max(1.0);
+                        let inner = RECT {
+                            left: rect.left + 1,
+                            top: rect.top + pad_b,
+                            right: rect.right - pad_b,
+                            bottom: rect.bottom - pad_b,
+                        };
+                        canvas.draw_rounded_box(inner, r_in, COL_PRIMARY_HOVER, None);
+                        canvas.fill_rect(
+                            RECT {
+                                left: inner.left,
+                                top: inner.top,
+                                right: (inner.left + r_in.ceil() as i32).min(inner.right),
+                                bottom: inner.bottom,
+                            },
+                            COL_PRIMARY_HOVER,
+                        );
+                    }
+                    let sep_pad = self.s(5);
+                    canvas.draw_vline(
+                        rect.left,
+                        rect.top + sep_pad,
+                        rect.bottom - sep_pad,
+                        COL_ACCENT_HOVER,
+                    );
+                    let cx = (rect.left + rect.right) as f32 * 0.5;
+                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+                    let cw = 3.2 * scale_f;
+                    let ch = 1.8 * scale_f;
+                    let st = (1.45 * scale_f).max(1.2);
+                    let col = color(255, 255, 255);
+                    canvas.draw_segment(cx - cw, cy - ch, cx, cy + ch, st, col);
+                    canvas.draw_segment(cx, cy + ch, cx + cw, cy - ch, st, col);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn draw_status_shapes_into(&self, canvas: &mut Canvas, w: i32, st_top: i32, st_h: i32) {
+        let top = self.toolbar.status_rect.top - st_top;
+        canvas.draw_rounded_box(
+            RECT {
+                left: 0,
+                top,
+                right: w,
+                bottom: top + st_h,
+            },
+            0.0,
+            COL_BG,
+            None,
+        );
+        canvas.draw_hline(0, w, top, COL_DIVIDER);
+        let zr = self.toolbar.zoom_badge_rect;
+        let rect = RECT {
+            left: zr.left,
+            top: zr.top - st_top,
+            right: zr.right,
+            bottom: zr.bottom - st_top,
+        };
+        let hovered = self.hovered_btn == Some(ToolbarHit::ZoomReset);
+        let fill = if hovered { COL_BTN_HOVER } else { COL_CARD };
+        let border = if hovered {
+            COL_BTN_BORDER_HOVER
+        } else {
+            COL_CARD_BORDER
+        };
+        canvas.draw_rounded_box(rect, self.sf(4.0), fill, Some((border, self.sf(1.0).max(1.0))));
+    }
+
+    unsafe fn draw_header_text_into(&self, mem_dc: HDC, w: i32, header_h: i32, row1_h: i32) {
+        let pad_x = self.s(12);
+        let crop_active = self.crop.is_some();
+
+        if let Some(ref crop) = self.crop {
+            let cr = clamp_crop_rect(crop.rect, self.img_w, self.img_h);
+            let info_txt = format!(
+                "Область: {} × {} px",
+                (cr.right - cr.left).max(1),
+                (cr.bottom - cr.top).max(1)
+            );
+            draw_text_line(
+                mem_dc,
+                self.fonts.small,
+                COL_TEXT_PRIMARY,
+                self.toolbar.crop_info_rect,
+                &info_txt,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let crop_controls_right = self
+                .toolbar
+                .buttons
+                .iter()
+                .filter(|(_, hit)| {
+                    matches!(
+                        hit,
+                        ToolbarHit::CropApply | ToolbarHit::CropReset | ToolbarHit::CropCancel
+                    )
+                })
+                .map(|(r, _)| r.right)
+                .max()
+                .unwrap_or(self.toolbar.crop_info_rect.right);
+            let hint_left = crop_controls_right + self.s(12);
+            if hint_left < w - pad_x {
+                draw_text_line(
+                    mem_dc,
+                    self.fonts.small,
+                    COL_TEXT_SECONDARY,
+                    RECT {
+                        left: hint_left,
+                        top: row1_h,
+                        right: w - pad_x,
+                        bottom: header_h,
+                    },
+                    "Shift — квадрат 1:1 · Enter — применить · Esc — отмена",
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        } else if self.resize.is_some() {
+            if self.toolbar.resize_x_rect.right > self.toolbar.resize_x_rect.left {
+                draw_text_line(
+                    mem_dc,
+                    self.fonts.small,
+                    COL_TEXT_MUTED,
+                    self.toolbar.resize_x_rect,
+                    "×",
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        } else {
+            let row2_rect = RECT {
+                left: pad_x,
+                top: row1_h,
+                right: pad_x + self.s(44),
+                bottom: header_h,
+            };
+            draw_text_line(
+                mem_dc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                row2_rect,
+                "Цвет",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let size_label_x = pad_x
+                + self.s(46)
+                + (self.s(22) + self.s(5)) * (PALETTE.len() as i32)
+                + self.s(34);
+            draw_text_line(
+                mem_dc,
+                self.fonts.small,
+                COL_TEXT_MUTED,
+                RECT {
+                    left: size_label_x,
+                    top: row1_h,
+                    right: size_label_x + self.s(54),
+                    bottom: header_h,
+                },
+                "Размер",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            if self.toolbar.cut_label_rect.right > self.toolbar.cut_label_rect.left {
+                draw_text_line(
+                    mem_dc,
+                    self.fonts.small,
+                    COL_TEXT_MUTED,
+                    self.toolbar.cut_label_rect,
+                    "Фон выреза:",
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
+            let row2_controls_right = self
+                .toolbar
+                .buttons
+                .iter()
+                .filter(|(_, hit)| {
+                    matches!(
+                        hit,
+                        ToolbarHit::Color(_)
+                            | ToolbarHit::Eyedropper
+                            | ToolbarHit::Size(_)
+                            | ToolbarHit::ShapeFill
+                            | ToolbarHit::TextFont
+                            | ToolbarHit::TextBg
+                            | ToolbarHit::CutTransparentMode
+                            | ToolbarHit::CutColorMode
+                            | ToolbarHit::CutLiftSelection
+                            | ToolbarHit::FloatingCommit
+                    )
+                })
+                .map(|(r, _)| r.right)
+                .max()
+                .unwrap_or(size_label_x + self.s(56));
+            let min_hint_x = row2_controls_right + self.s(14);
+            let avail_hint_w = (w - pad_x) - min_hint_x;
+            if avail_hint_w >= self.s(110) {
+                let ctx_text = if self.active_text.is_some() {
+                    "Ввод текста · Enter — применить · Esc — отмена".to_string()
+                } else if let Some(ref layer) = self.floating {
+                    let lw = (layer.dest_rect.right - layer.dest_rect.left).abs();
+                    let lh = (layer.dest_rect.bottom - layer.dest_rect.top).abs();
+                    format!("Слой {}×{} · Shift — пропорции · Enter — применить", lw, lh)
+                } else if let Some(sel) = self.selection_rect {
+                    let sw = (sel.right - sel.left).abs();
+                    let sh = (sel.bottom - sel.top).abs();
+                    format!("Фрагмент {}×{} · тяните или Ctrl+X/C · Del — очистить", sw, sh)
+                } else if let Some(idx) = self.selected_idx {
+                    let kind = self
+                        .annotations
+                        .get(idx)
+                        .map(|a| a.type_label())
+                        .unwrap_or("Элемент");
+                    if matches!(self.annotations.get(idx), Some(Annotation::Text { .. })) {
+                        format!("Выбран: {} · 2×клик — правка · Del — удалить", kind)
+                    } else {
+                        format!("Выбран: {} · тяните за маркеры · Del — удалить", kind)
+                    }
+                } else {
+                    self.tool.display_name().to_string()
+                };
+                draw_text_line(
+                    mem_dc,
+                    self.fonts.small,
+                    COL_TEXT_SECONDARY,
+                    RECT {
+                        left: min_hint_x,
+                        top: row1_h,
+                        right: w - pad_x,
+                        bottom: header_h,
+                    },
+                    &ctx_text,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
+
+        for &(rect, hit) in &self.toolbar.buttons {
+            match hit {
+                ToolbarHit::Tool(Tool::Text) => {
+                    let col = if !crop_active && self.tool == Tool::Text {
+                        color(255, 255, 255)
+                    } else if crop_active {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        col,
+                        rect,
+                        "T",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::Tool(Tool::Step) => {
+                    let col = if !crop_active && self.tool == Tool::Step {
+                        color(255, 255, 255)
+                    } else if crop_active {
+                        COL_TEXT_MUTED
+                    } else {
+                        COL_TEXT_PRIMARY
+                    };
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        col,
+                        rect,
+                        "1",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CropApply => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        color(255, 255, 255),
+                        rect,
+                        "Применить",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CropReset => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "Весь кадр",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CropCancel => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "Отмена",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::RotateCcw => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "↺90°",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::RotateCw => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "↻90°",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::Rotate180 => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "180°",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::FlipH => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "⇄",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::FlipV => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "⇅",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::ResizeWidthField => {
+                    if let Some(ref rs) = self.resize {
+                        let caret = if rs.active_field == ResizeField::Width { "|" } else { "" };
+                        let txt = format!("W: {}{}", rs.width_buf, caret);
+                        draw_text_line(
+                            mem_dc,
+                            self.fonts.small,
+                            COL_TEXT_PRIMARY,
+                            rect,
+                            &txt,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                }
+                ToolbarHit::ResizeHeightField => {
+                    if let Some(ref rs) = self.resize {
+                        let caret = if rs.active_field == ResizeField::Height { "|" } else { "" };
+                        let txt = format!("H: {}{}", rs.height_buf, caret);
+                        draw_text_line(
+                            mem_dc,
+                            self.fonts.small,
+                            COL_TEXT_PRIMARY,
+                            rect,
+                            &txt,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                    }
+                }
+                ToolbarHit::ResizeLockAspect => {
+                    let locked = self.resize.as_ref().is_some_and(|rs| rs.lock_aspect);
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        if locked { color(255, 255, 255) } else { COL_TEXT_PRIMARY },
+                        rect,
+                        "Пропорц.",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::ResizeScale(pct) => {
+                    let txt = format!("{}%", pct);
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        &txt,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::ResizeApply => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        color(255, 255, 255),
+                        rect,
+                        "Применить",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::ResizeCancel => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "Закрыть",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CutTransparentMode => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        if self.cut_transparent {
+                            color(255, 255, 255)
+                        } else {
+                            COL_TEXT_PRIMARY
+                        },
+                        rect,
+                        "Прозрачный",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CutColorMode => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        if !self.cut_transparent {
+                            color(255, 255, 255)
+                        } else {
+                            COL_TEXT_PRIMARY
+                        },
+                        rect,
+                        "Цвет",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::CutLiftSelection => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        color(255, 255, 255),
+                        rect,
+                        "Вырезать слой",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::ShapeFill => {
+                    let lbl = self
+                        .selected_idx
+                        .and_then(|i| self.annotations.get(i))
+                        .and_then(|a| match a {
+                            Annotation::Rect { fill, .. }
+                            | Annotation::Ellipse { fill, .. } => Some(*fill),
+                            _ => None,
+                        })
+                        .unwrap_or(self.shape_fill_mode)
+                        .label();
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        lbl,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::TextFont => {
+                    let fidx = self
+                        .active_text
+                        .as_ref()
+                        .map(|d| d.font_idx)
+                        .or_else(|| {
+                            self.selected_idx.and_then(|i| match self.annotations.get(i) {
+                                Some(Annotation::Text { font_idx, .. }) => Some(*font_idx),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(self.text_font_idx);
+                    let lbl = format!("Шрифт: {}", TEXT_FONT_LABELS[fidx.min(3)]);
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        &lbl,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::TextBg => {
+                    let bg = self
+                        .active_text
+                        .as_ref()
+                        .map(|d| d.bg_mode)
+                        .or_else(|| {
+                            self.selected_idx.and_then(|i| match self.annotations.get(i) {
+                                Some(Annotation::Text { bg_mode, .. }) => Some(*bg_mode),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(self.text_bg_mode);
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        bg.label(),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::FloatingCommit => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        color(255, 255, 255),
+                        rect,
+                        "Применить",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::Copy => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui,
+                        COL_TEXT_PRIMARY,
+                        rect,
+                        "Копировать",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                ToolbarHit::Save => {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.ui_bold,
+                        color(255, 255, 255),
+                        rect,
+                        "Сохранить",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe fn draw_status_text_into(
+        &self,
+        mem_dc: HDC,
+        w: i32,
+        st_top: i32,
+        st_h: i32,
+        left_info: &str,
+    ) {
+        let pad_x = self.s(12);
+        let top = self.toolbar.status_rect.top - st_top;
+        let zr = self.toolbar.zoom_badge_rect;
+        let z_rect = RECT {
+            left: zr.left,
+            top: zr.top - st_top,
+            right: zr.right,
+            bottom: zr.bottom - st_top,
+        };
+        let pct = (self.zoom * 100.0).round() as i32;
+        let z_label = if self.fit_mode {
+            format!("Впис. {}%", pct)
+        } else {
+            format!("{}%", pct)
+        };
+        draw_text_line(
+            mem_dc,
+            self.fonts.small,
+            COL_TEXT_PRIMARY,
+            z_rect,
+            &z_label,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        draw_text_line(
+            mem_dc,
+            self.fonts.small,
+            COL_TEXT_MUTED,
+            RECT {
+                left: pad_x,
+                top,
+                right: (zr.left - self.s(8)).max(pad_x),
+                bottom: top + st_h,
+            },
+            left_info,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let right_msg_left = zr.right + self.s(10);
+        if right_msg_left < w - pad_x {
+            if let Some((ref msg, is_ok)) = self.status_message {
+                draw_text_line(
+                    mem_dc,
+                    self.fonts.small,
+                    if is_ok {
+                        COL_SUCCESS_TEXT
+                    } else {
+                        COL_ERROR_TEXT
+                    },
+                    RECT {
+                        left: right_msg_left,
+                        top,
+                        right: w - pad_x,
+                        bottom: top + st_h,
+                    },
+                    msg,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            } else {
+                const HINT_FULL: &str = "Колесо — масштаб · Пробел — рука · C — обрезка";
+                const HINT_MED: &str = "Колесо — масштаб · Пробел — рука";
+                const HINT_SHORT: &str = "Колесо — масштаб";
+                let avail_right = (w - pad_x) - right_msg_left;
+                let hint_text =
+                    if measure_text_width(mem_dc, self.fonts.small, HINT_FULL) <= avail_right {
+                        HINT_FULL
+                    } else if measure_text_width(mem_dc, self.fonts.small, HINT_MED) <= avail_right
+                    {
+                        HINT_MED
+                    } else if measure_text_width(mem_dc, self.fonts.small, HINT_SHORT)
+                        <= avail_right
+                    {
+                        HINT_SHORT
+                    } else {
+                        ""
+                    };
+                if !hint_text.is_empty() {
+                    draw_text_line(
+                        mem_dc,
+                        self.fonts.small,
+                        COL_TEXT_DIM,
+                        RECT {
+                            left: right_msg_left,
+                            top,
+                            right: w - pad_x,
+                            bottom: top + st_h,
+                        },
+                        hint_text,
+                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
+        }
+    }
+
+    fn paint_gdi(&mut self, screen_dc: HDC) {
         let w = self.client_w;
         let h = self.client_h;
         if w <= 0 || h <= 0 {
@@ -315,6 +2115,8 @@ impl EditorState {
         let header_h = self.toolbar.header_rect.bottom;
         let row1_h = self.s(HEADER_ROW1_DP);
         let scale_f = self.dpi as f32 / 96.0;
+        let st_rect = self.toolbar.status_rect;
+        let st_h = (st_rect.bottom - st_rect.top).max(0);
 
         // 1. Viewport pass FIRST so zoomed canvas & gizmos are cleanly occluded by header/status chrome.
         let inner_rect = RECT {
@@ -360,11 +2162,13 @@ impl EditorState {
         self.toolbar.crop_badge_text.clear();
         if let Some(ref crop) = self.crop {
             let cr_img = clamp_crop_rect(crop.rect, self.img_w, self.img_h);
+            let p0 = self.img_to_view(cr_img.left as f32, cr_img.top as f32);
+            let p1 = self.img_to_view(cr_img.right as f32, cr_img.bottom as f32);
             let crop_vr = RECT {
-                left: self.img_to_view(cr_img.left as f32, cr_img.top as f32).0.round() as i32,
-                top: self.img_to_view(cr_img.left as f32, cr_img.top as f32).1.round() as i32,
-                right: self.img_to_view(cr_img.right as f32, cr_img.bottom as f32).0.round() as i32,
-                bottom: self.img_to_view(cr_img.right as f32, cr_img.bottom as f32).1.round() as i32,
+                left: p0.0.round() as i32,
+                top: p0.1.round() as i32,
+                right: p1.0.round() as i32,
+                bottom: p1.1.round() as i32,
             };
             let clip_fit = RECT {
                 left: self.fit_rect.left.max(self.viewport_rect.left),
@@ -428,12 +2232,14 @@ impl EditorState {
         }
 
         // Welcome card overlay when launched onto a blank canvas
+        let radius = self.sf(5.0);
+        let bw = self.sf(1.0).max(1.0);
         if let Some(card) = self.toolbar.welcome_card_rect {
             self.ui_canvas.draw_rounded_box(
                 card,
                 self.sf(10.0),
                 COL_CARD,
-                Some((COL_CARD_BORDER, self.sf(1.0).max(1.0))),
+                Some((COL_CARD_BORDER, bw)),
             );
             if !self.welcome_icon_rgba.is_empty() && self.welcome_icon_size > 0 {
                 let icon_x = (card.left + card.right - self.welcome_icon_size) / 2;
@@ -446,563 +2252,42 @@ impl EditorState {
                     &self.welcome_icon_rgba,
                 );
             }
-        }
-
-        // 2. Chrome pass (Header + Status bar backgrounds & dividers cover anything outside viewport)
-        self.ui_canvas
-            .draw_rounded_box(self.toolbar.header_rect, 0.0, COL_BG, None);
-        self.ui_canvas.draw_hline(0, w, row1_h, COL_DIVIDER);
-        self.ui_canvas.draw_hline(0, w, header_h - 1, COL_DIVIDER);
-
-        self.ui_canvas
-            .draw_rounded_box(self.toolbar.status_rect, 0.0, COL_BG, None);
-        self.ui_canvas
-            .draw_hline(0, w, self.toolbar.status_rect.top, COL_DIVIDER);
-
-        for sep_x in [
-            self.toolbar.tool_sep1_x,
-            self.toolbar.tool_sep2_x,
-            self.toolbar.crop_sep_x,
-            self.toolbar.file_sep_x,
-            self.toolbar.del_sep_x,
-        ] {
-            if sep_x > 0 {
-                let sep_r = RECT {
-                    left: sep_x,
-                    top: self.s(8),
-                    right: sep_x + 1,
-                    bottom: row1_h - self.s(8),
-                };
-                self.ui_canvas
-                    .draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
-            }
-        }
-        for sep_x in [self.toolbar.cut_sep_x, self.toolbar.resize_sep_x] {
-            if sep_x > 0 {
-                let sep_r = RECT {
-                    left: sep_x,
-                    top: row1_h + self.s(6),
-                    right: sep_x + 1,
-                    bottom: header_h - self.s(6),
-                };
-                self.ui_canvas
-                    .draw_rounded_box(sep_r, 0.0, COL_DIVIDER, None);
-            }
-        }
-
-        // Toolbar buttons (vectors & backgrounds)
-        let radius = self.sf(5.0);
-        let bw = self.sf(1.0).max(1.0);
-        let can_undo = !self.undo_stack.is_empty();
-        let can_redo = !self.redo_stack.is_empty();
-        let can_del = (self.selected_idx.is_some()
-            || self.floating.is_some()
-            || self.selection_rect.is_some())
-            && self.crop.is_none();
-        let crop_active = self.crop.is_some();
-        let resize_active = self.resize.is_some();
-
-        for &(rect, hit) in &self.toolbar.buttons {
-            let hovered = self.hovered_btn == Some(hit);
-            match hit {
-                ToolbarHit::Tool(tool) => {
-                    let active = !crop_active && self.tool == tool;
-                    if active {
-                        self.ui_canvas.draw_rounded_box(
-                            rect,
-                            radius,
-                            COL_PRIMARY_BG,
-                            Some((COL_ACCENT, bw)),
-                        );
-                    } else if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    let icon_col = if active {
-                        color(255, 255, 255)
-                    } else if crop_active {
-                        COL_TEXT_MUTED
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
-                    draw_tool_glyph(&mut self.ui_canvas, rect, tool, scale_f, icon_col);
-                }
-                ToolbarHit::CropToggle => {
-                    if crop_active {
-                        self.ui_canvas.draw_rounded_box(
-                            rect,
-                            radius,
-                            COL_PRIMARY_BG,
-                            Some((COL_ACCENT, bw)),
-                        );
-                    } else if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    let icon_cx = (rect.left + rect.right) as f32 * 0.5;
-                    let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    let icon_col = if crop_active || hovered {
-                        color(255, 255, 255)
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
-                    draw_crop_glyph(&mut self.ui_canvas, icon_cx, icon_cy, scale_f, icon_col);
-                }
-                ToolbarHit::TransformToggle => {
-                    if resize_active {
-                        self.ui_canvas.draw_rounded_box(
-                            rect,
-                            radius,
-                            COL_PRIMARY_BG,
-                            Some((COL_ACCENT, bw)),
-                        );
-                    } else if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    let icon_cx = (rect.left + rect.right) as f32 * 0.5;
-                    let icon_cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    let icon_col = if resize_active || hovered {
-                        color(255, 255, 255)
-                    } else {
-                        COL_TEXT_PRIMARY
-                    };
-                    draw_transform_glyph(&mut self.ui_canvas, icon_cx, icon_cy, scale_f, icon_col);
-                }
-                ToolbarHit::CropApply
-                | ToolbarHit::ResizeApply
-                | ToolbarHit::CutLiftSelection
-                | ToolbarHit::FloatingCommit
-                | ToolbarHit::WelcomePaste => {
-                    let fill = if hovered {
-                        COL_PRIMARY_HOVER
-                    } else {
-                        COL_PRIMARY_BG
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((COL_ACCENT, bw)));
-                }
-                ToolbarHit::ResizeWidthField | ToolbarHit::ResizeHeightField => {
-                    let is_active = self.resize.as_ref().is_some_and(|rs| {
-                        (hit == ToolbarHit::ResizeWidthField
-                            && rs.active_field == ResizeField::Width)
-                            || (hit == ToolbarHit::ResizeHeightField
-                                && rs.active_field == ResizeField::Height)
-                    });
-                    let fill = if is_active {
-                        COL_SEGMENT_WELL
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if is_active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
-                }
-                ToolbarHit::ResizeLockAspect => {
-                    let active = self.resize.as_ref().is_some_and(|rs| rs.lock_aspect);
-                    let fill = if active {
-                        COL_PRIMARY_BG
-                    } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
-                }
-                ToolbarHit::CutTransparentMode => {
-                    let active = self.cut_transparent;
-                    let fill = if active {
-                        COL_PRIMARY_BG
-                    } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
-                }
-                ToolbarHit::CutColorMode => {
-                    let active = !self.cut_transparent;
-                    let fill = if active {
-                        COL_PRIMARY_BG
-                    } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
-                }
-                ToolbarHit::CropReset
-                | ToolbarHit::CropCancel
-                | ToolbarHit::RotateCcw
-                | ToolbarHit::RotateCw
-                | ToolbarHit::Rotate180
-                | ToolbarHit::FlipH
-                | ToolbarHit::FlipV
-                | ToolbarHit::ResizeScale(_)
-                | ToolbarHit::ResizeCancel
-                | ToolbarHit::WelcomeOpen
-                | ToolbarHit::WelcomeBlank => {
-                    let fill = if hovered { COL_BTN_HOVER } else { COL_BTN_BG };
-                    let border = if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_BTN_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, radius, fill, Some((border, bw)));
-                }
-                ToolbarHit::Copy => {
-                    if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                }
-                ToolbarHit::OpenFile => {
-                    if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    let cx = (rect.left + rect.right) as f32 * 0.5;
-                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    draw_icon_folder(&mut self.ui_canvas, cx, cy, scale_f * 0.9, COL_TEXT_PRIMARY);
-                }
-                ToolbarHit::PasteClipboard => {
-                    if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    draw_paste_glyph(&mut self.ui_canvas, rect, scale_f, COL_TEXT_PRIMARY);
-                }
-                ToolbarHit::Color(idx) => {
-                    let col = PALETTE[idx];
-                    let active = self.custom_color.is_none() && self.color_idx == idx;
-                    let cx = (rect.left + rect.right) as f32 * 0.5;
-                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    let r_outer = self.sf(9.0);
-                    let r_inner = self.sf(6.5);
-                    if active {
-                        self.ui_canvas
-                            .draw_circle(cx, cy, r_outer + self.sf(1.4), color(255, 255, 255));
-                        self.ui_canvas.draw_circle(cx, cy, r_outer - 0.3, COL_BG);
-                    } else if hovered {
-                        self.ui_canvas
-                            .draw_circle(cx, cy, r_outer, COL_BTN_BORDER_HOVER);
-                    }
-                    let ring_col = if is_dark_colorref(col) {
-                        COL_TEXT_MUTED
-                    } else {
-                        COL_BTN_BORDER_HOVER
-                    };
-                    let ring_r = if is_dark_colorref(col) {
-                        r_inner + self.sf(1.0).max(0.9)
-                    } else {
-                        r_inner + 0.6
-                    };
-                    self.ui_canvas.draw_circle(cx, cy, ring_r, ring_col);
-                    self.ui_canvas.draw_circle(cx, cy, r_inner, col);
-                }
-                ToolbarHit::Eyedropper => {
-                    if self.tool == Tool::Eyedropper {
-                        self.ui_canvas.draw_rounded_box(
-                            rect,
-                            self.sf(4.0),
-                            COL_PRIMARY_BG,
-                            Some((COL_ACCENT, bw)),
-                        );
-                    } else if hovered {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            self.sf(4.0),
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    if let Some(cc) = self.custom_color {
-                        let cx = (rect.left + rect.right) as f32 * 0.5;
-                        let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                        let ring_col = if is_dark_colorref(cc) {
-                            COL_TEXT_MUTED
+            for &(rect, hit) in &self.toolbar.buttons {
+                let hovered = self.hovered_btn == Some(hit);
+                match hit {
+                    ToolbarHit::WelcomePaste => {
+                        let fill = if hovered {
+                            COL_PRIMARY_HOVER
                         } else {
+                            COL_PRIMARY_BG
+                        };
+                        self.ui_canvas
+                            .draw_rounded_box(rect, radius, fill, Some((COL_ACCENT, bw)));
+                    }
+                    ToolbarHit::WelcomeOpen | ToolbarHit::WelcomeBlank => {
+                        let fill = if hovered { COL_BTN_HOVER } else { COL_BTN_BG };
+                        let border = if hovered {
                             COL_BTN_BORDER_HOVER
-                        };
-                        self.ui_canvas.draw_circle(cx, cy, self.sf(6.3), ring_col);
-                        self.ui_canvas.draw_circle(cx, cy, self.sf(5.2), cc);
-                    } else {
-                        draw_tool_glyph(
-                            &mut self.ui_canvas,
-                            rect,
-                            Tool::Eyedropper,
-                            scale_f * 0.88,
-                            if self.tool == Tool::Eyedropper {
-                                color(255, 255, 255)
-                            } else {
-                                COL_TEXT_PRIMARY
-                            },
-                        );
-                    }
-                }
-                ToolbarHit::ShapeFill | ToolbarHit::TextFont | ToolbarHit::TextBg => {
-                    let active = match hit {
-                        ToolbarHit::ShapeFill => self.shape_fill_mode != FillMode::None,
-                        ToolbarHit::TextBg => self.text_bg_mode != TextBgMode::None,
-                        _ => false,
-                    };
-                    let fill = if active {
-                        COL_CAPTURE_BG
-                    } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
-                }
-                ToolbarHit::Size(idx) => {
-                    let active = self.size_idx == idx;
-                    let fill = if active {
-                        COL_PRIMARY_BG
-                    } else if hovered {
-                        COL_BTN_HOVER
-                    } else {
-                        COL_CARD
-                    };
-                    let border = if active {
-                        COL_ACCENT
-                    } else if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
-                    let cx = (rect.left + rect.right) as f32 * 0.5;
-                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    let dot_r = self.sf(match idx {
-                        0 => 2.2,
-                        1 => 3.8,
-                        _ => 5.6,
-                    });
-                    self.ui_canvas.draw_circle(
-                        cx,
-                        cy,
-                        dot_r,
-                        if active {
-                            color(255, 255, 255)
                         } else {
-                            COL_TEXT_PRIMARY
-                        },
-                    );
-                }
-                ToolbarHit::Undo => {
-                    if hovered && can_undo {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    draw_history_glyph(
-                        &mut self.ui_canvas,
-                        rect,
-                        true,
-                        scale_f,
-                        if can_undo {
-                            COL_TEXT_PRIMARY
-                        } else {
-                            COL_TEXT_DIM
-                        },
-                    );
-                }
-                ToolbarHit::Redo => {
-                    if hovered && can_redo {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_OVERLAY_LIGHT,
-                            COL_HOVER_ALPHA,
-                        );
-                    }
-                    draw_history_glyph(
-                        &mut self.ui_canvas,
-                        rect,
-                        false,
-                        scale_f,
-                        if can_redo {
-                            COL_TEXT_PRIMARY
-                        } else {
-                            COL_TEXT_DIM
-                        },
-                    );
-                }
-                ToolbarHit::Delete => {
-                    if hovered && can_del {
-                        self.ui_canvas.draw_rounded_box_alpha(
-                            rect,
-                            radius,
-                            COL_DANGER_TINT,
-                            0.24,
-                        );
-                    }
-                    draw_delete_glyph(
-                        &mut self.ui_canvas,
-                        rect,
-                        scale_f,
-                        if can_del {
-                            if hovered {
-                                COL_TEXT_PRIMARY
-                            } else {
-                                COL_ERROR_TEXT
-                            }
-                        } else {
-                            COL_TEXT_DIM
-                        },
-                    );
-                }
-                ToolbarHit::Save => {
-                    // Unified split-button outer shell (covers both `Save` and `SaveAs` chevron).
-                    self.ui_canvas.draw_rounded_box(
-                        self.toolbar.save_split_rect,
-                        radius,
-                        COL_PRIMARY_BG,
-                        Some((COL_ACCENT, bw)),
-                    );
-                    if hovered {
-                        let pad_b = bw.ceil() as i32;
-                        let r_in = (radius - bw).max(1.0);
-                        let inner = RECT {
-                            left: rect.left + pad_b,
-                            top: rect.top + pad_b,
-                            right: rect.right,
-                            bottom: rect.bottom - pad_b,
+                            COL_BTN_BORDER
                         };
                         self.ui_canvas
-                            .draw_rounded_box(inner, r_in, COL_PRIMARY_HOVER, None);
-                        self.ui_canvas.fill_rect(
-                            RECT {
-                                left: (inner.right - r_in.ceil() as i32).max(inner.left),
-                                top: inner.top,
-                                right: inner.right,
-                                bottom: inner.bottom,
-                            },
-                            COL_PRIMARY_HOVER,
-                        );
+                            .draw_rounded_box(rect, radius, fill, Some((border, bw)));
                     }
-                }
-                ToolbarHit::SaveAs => {
-                    if hovered {
-                        let pad_b = bw.ceil() as i32;
-                        let r_in = (radius - bw).max(1.0);
-                        let inner = RECT {
-                            left: rect.left + 1,
-                            top: rect.top + pad_b,
-                            right: rect.right - pad_b,
-                            bottom: rect.bottom - pad_b,
-                        };
-                        self.ui_canvas
-                            .draw_rounded_box(inner, r_in, COL_PRIMARY_HOVER, None);
-                        self.ui_canvas.fill_rect(
-                            RECT {
-                                left: inner.left,
-                                top: inner.top,
-                                right: (inner.left + r_in.ceil() as i32).min(inner.right),
-                                bottom: inner.bottom,
-                            },
-                            COL_PRIMARY_HOVER,
-                        );
-                    }
-                    // Subtle inner split divider + crisp vector dropdown chevron ▾
-                    let sep_pad = self.s(5);
-                    self.ui_canvas.draw_vline(
-                        rect.left,
-                        rect.top + sep_pad,
-                        rect.bottom - sep_pad,
-                        COL_ACCENT_HOVER,
-                    );
-                    let cx = (rect.left + rect.right) as f32 * 0.5;
-                    let cy = (rect.top + rect.bottom) as f32 * 0.5;
-                    let cw = 3.2 * scale_f;
-                    let ch = 1.8 * scale_f;
-                    let st = (1.45 * scale_f).max(1.2);
-                    let col = color(255, 255, 255);
-                    self.ui_canvas
-                        .draw_segment(cx - cw, cy - ch, cx, cy + ch, st, col);
-                    self.ui_canvas
-                        .draw_segment(cx, cy + ch, cx + cw, cy - ch, st, col);
-                }
-                ToolbarHit::ZoomReset => {
-                    let fill = if hovered { COL_BTN_HOVER } else { COL_CARD };
-                    let border = if hovered {
-                        COL_BTN_BORDER_HOVER
-                    } else {
-                        COL_CARD_BORDER
-                    };
-                    self.ui_canvas
-                        .draw_rounded_box(rect, self.sf(4.0), fill, Some((border, bw)));
+                    _ => {}
                 }
             }
         }
+
+        // 2. Shared chrome pass (header & status bar backgrounds, dividers, buttons)
+        let mut ui_canvas = std::mem::replace(&mut self.ui_canvas, Canvas::empty());
+        self.draw_header_shapes_into(&mut ui_canvas, w, header_h, row1_h, scale_f);
+        if st_h > 0 {
+            self.draw_status_shapes_into(&mut ui_canvas, w, 0, st_h);
+        }
+        self.ui_canvas = ui_canvas;
+
+        let (_, left_info) = self.compute_status_hash(w, st_h);
 
         // Copy `ui_canvas` into DIB backbuffer and render ClearType labels.
         unsafe {
@@ -1012,8 +2297,6 @@ impl EditorState {
             }
 
             let mem_dc = self.bb_dc;
-            let pad_x = self.s(12);
-
             if let Some(badge_r) = self.toolbar.crop_badge_rect {
                 draw_text_line(
                     mem_dc,
@@ -1052,637 +2335,46 @@ impl EditorState {
                     "Перетащите файл сюда, нажмите Ctrl+V или начните рисовать на холсте",
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
-            }
-
-            if let Some(ref crop) = self.crop {
-                let cr = clamp_crop_rect(crop.rect, self.img_w, self.img_h);
-                let info_txt = format!(
-                    "Область: {} × {} px",
-                    (cr.right - cr.left).max(1),
-                    (cr.bottom - cr.top).max(1)
-                );
-                draw_text_line(
-                    mem_dc,
-                    self.fonts.small,
-                    COL_TEXT_PRIMARY,
-                    self.toolbar.crop_info_rect,
-                    &info_txt,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-
-                let crop_controls_right = self
-                    .toolbar
-                    .buttons
-                    .iter()
-                    .filter(|(_, hit)| {
-                        matches!(
-                            hit,
-                            ToolbarHit::CropApply | ToolbarHit::CropReset | ToolbarHit::CropCancel
-                        )
-                    })
-                    .map(|(r, _)| r.right)
-                    .max()
-                    .unwrap_or(self.toolbar.crop_info_rect.right);
-                let hint_left = crop_controls_right + self.s(12);
-                if hint_left < w - pad_x {
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        COL_TEXT_SECONDARY,
-                        RECT {
-                            left: hint_left,
-                            top: row1_h,
-                            right: w - pad_x,
-                            bottom: header_h,
-                        },
-                        "Shift — квадрат 1:1 · Enter — применить · Esc — отмена",
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                }
-            } else if self.resize.is_some() {
-                if self.toolbar.resize_x_rect.right > self.toolbar.resize_x_rect.left {
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        COL_TEXT_MUTED,
-                        self.toolbar.resize_x_rect,
-                        "×",
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                }
-            } else {
-                let row2_rect = RECT {
-                    left: pad_x,
-                    top: row1_h,
-                    right: pad_x + self.s(44),
-                    bottom: header_h,
-                };
-                draw_text_line(
-                    mem_dc,
-                    self.fonts.small,
-                    COL_TEXT_MUTED,
-                    row2_rect,
-                    "Цвет",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-
-                let size_label_x = pad_x
-                    + self.s(46)
-                    + (self.s(22) + self.s(5)) * (PALETTE.len() as i32)
-                    + self.s(34);
-                draw_text_line(
-                    mem_dc,
-                    self.fonts.small,
-                    COL_TEXT_MUTED,
-                    RECT {
-                        left: size_label_x,
-                        top: row1_h,
-                        right: size_label_x + self.s(54),
-                        bottom: header_h,
-                    },
-                    "Размер",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
-
-                if self.toolbar.cut_label_rect.right > self.toolbar.cut_label_rect.left {
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        COL_TEXT_MUTED,
-                        self.toolbar.cut_label_rect,
-                        "Фон выреза:",
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                }
-
-                // Contextual hint on the right side of Row 2 computed directly from rightmost Row 2 control
-                let row2_controls_right = self
-                    .toolbar
-                    .buttons
-                    .iter()
-                    .filter(|(_, hit)| {
-                        matches!(
-                            hit,
-                            ToolbarHit::Color(_)
-                                | ToolbarHit::Eyedropper
-                                | ToolbarHit::Size(_)
-                                | ToolbarHit::ShapeFill
-                                | ToolbarHit::TextFont
-                                | ToolbarHit::TextBg
-                                | ToolbarHit::CutTransparentMode
-                                | ToolbarHit::CutColorMode
-                                | ToolbarHit::CutLiftSelection
-                                | ToolbarHit::FloatingCommit
-                        )
-                    })
-                    .map(|(r, _)| r.right)
-                    .max()
-                    .unwrap_or(size_label_x + self.s(56));
-                let min_hint_x = row2_controls_right + self.s(14);
-                let avail_hint_w = (w - pad_x) - min_hint_x;
-                if avail_hint_w >= self.s(110) {
-                    let ctx_text = if self.active_text.is_some() {
-                        "Ввод текста · Enter — применить · Esc — отмена".to_string()
-                    } else if let Some(ref layer) = self.floating {
-                        let lw = (layer.dest_rect.right - layer.dest_rect.left).abs();
-                        let lh = (layer.dest_rect.bottom - layer.dest_rect.top).abs();
-                        format!("Слой {}×{} · Shift — пропорции · Enter — применить", lw, lh)
-                    } else if let Some(sel) = self.selection_rect {
-                        let sw = (sel.right - sel.left).abs();
-                        let sh = (sel.bottom - sel.top).abs();
-                        format!("Фрагмент {}×{} · тяните или Ctrl+X/C · Del — очистить", sw, sh)
-                    } else if let Some(idx) = self.selected_idx {
-                        let kind = self
-                            .annotations
-                            .get(idx)
-                            .map(|a| a.type_label())
-                            .unwrap_or("Элемент");
-                        if matches!(self.annotations.get(idx), Some(Annotation::Text { .. })) {
-                            format!("Выбран: {} · 2×клик — правка · Del — удалить", kind)
-                        } else {
-                            format!("Выбран: {} · тяните за маркеры · Del — удалить", kind)
-                        }
-                    } else {
-                        self.tool.display_name().to_string()
-                    };
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        COL_TEXT_SECONDARY,
-                        RECT {
-                            left: min_hint_x,
-                            top: row1_h,
-                            right: w - pad_x,
-                            bottom: header_h,
-                        },
-                        &ctx_text,
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                }
-            }
-
-            // Text labels for buttons
-            for &(rect, hit) in &self.toolbar.buttons {
-                match hit {
-                    ToolbarHit::Tool(Tool::Text) => {
-                        let col = if !crop_active && self.tool == Tool::Text {
-                            color(255, 255, 255)
-                        } else if crop_active {
-                            COL_TEXT_MUTED
-                        } else {
-                            COL_TEXT_PRIMARY
-                        };
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            col,
-                            rect,
-                            "T",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::Tool(Tool::Step) => {
-                        let col = if !crop_active && self.tool == Tool::Step {
-                            color(255, 255, 255)
-                        } else if crop_active {
-                            COL_TEXT_MUTED
-                        } else {
-                            COL_TEXT_PRIMARY
-                        };
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            col,
-                            rect,
-                            "1",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CropApply => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            color(255, 255, 255),
-                            rect,
-                            "Применить",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CropReset => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Весь кадр",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CropCancel => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Отмена",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::RotateCcw => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "↺90°",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::RotateCw => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "↻90°",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::Rotate180 => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "180°",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::FlipH => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "⇄",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::FlipV => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "⇅",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::ResizeWidthField => {
-                        if let Some(ref rs) = self.resize {
-                            let caret = if rs.active_field == ResizeField::Width { "|" } else { "" };
-                            let txt = format!("W: {}{}", rs.width_buf, caret);
+                for &(rect, hit) in &self.toolbar.buttons {
+                    match hit {
+                        ToolbarHit::WelcomeOpen => {
                             draw_text_line(
                                 mem_dc,
                                 self.fonts.small,
                                 COL_TEXT_PRIMARY,
                                 rect,
-                                &txt,
+                                "Открыть файл…",
                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                             );
                         }
-                    }
-                    ToolbarHit::ResizeHeightField => {
-                        if let Some(ref rs) = self.resize {
-                            let caret = if rs.active_field == ResizeField::Height { "|" } else { "" };
-                            let txt = format!("H: {}{}", rs.height_buf, caret);
+                        ToolbarHit::WelcomePaste => {
+                            draw_text_line(
+                                mem_dc,
+                                self.fonts.small,
+                                color(255, 255, 255),
+                                rect,
+                                "Из буфера (Ctrl+V)",
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                        ToolbarHit::WelcomeBlank => {
                             draw_text_line(
                                 mem_dc,
                                 self.fonts.small,
                                 COL_TEXT_PRIMARY,
                                 rect,
-                                &txt,
+                                "Чистый холст",
                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                             );
                         }
+                        _ => {}
                     }
-                    ToolbarHit::ResizeLockAspect => {
-                        let locked = self.resize.as_ref().is_some_and(|rs| rs.lock_aspect);
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            if locked { color(255, 255, 255) } else { COL_TEXT_PRIMARY },
-                            rect,
-                            "Пропорц.",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::ResizeScale(pct) => {
-                        let txt = format!("{}%", pct);
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            &txt,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::ResizeApply => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            color(255, 255, 255),
-                            rect,
-                            "Применить",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::ResizeCancel => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Закрыть",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CutTransparentMode => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            if self.cut_transparent {
-                                color(255, 255, 255)
-                            } else {
-                                COL_TEXT_PRIMARY
-                            },
-                            rect,
-                            "Прозрачный",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CutColorMode => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            if !self.cut_transparent {
-                                color(255, 255, 255)
-                            } else {
-                                COL_TEXT_PRIMARY
-                            },
-                            rect,
-                            "Цвет",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::CutLiftSelection => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            color(255, 255, 255),
-                            rect,
-                            "Вырезать слой",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::ShapeFill => {
-                        let lbl = self
-                            .selected_idx
-                            .and_then(|i| self.annotations.get(i))
-                            .and_then(|a| match a {
-                                Annotation::Rect { fill, .. }
-                                | Annotation::Ellipse { fill, .. } => Some(*fill),
-                                _ => None,
-                            })
-                            .unwrap_or(self.shape_fill_mode)
-                            .label();
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            lbl,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::TextFont => {
-                        let fidx = self
-                            .active_text
-                            .as_ref()
-                            .map(|d| d.font_idx)
-                            .or_else(|| {
-                                self.selected_idx.and_then(|i| match self.annotations.get(i) {
-                                    Some(Annotation::Text { font_idx, .. }) => Some(*font_idx),
-                                    _ => None,
-                                })
-                            })
-                            .unwrap_or(self.text_font_idx);
-                        let lbl = format!("Шрифт: {}", TEXT_FONT_LABELS[fidx.min(3)]);
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            &lbl,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::TextBg => {
-                        let bg = self
-                            .active_text
-                            .as_ref()
-                            .map(|d| d.bg_mode)
-                            .or_else(|| {
-                                self.selected_idx.and_then(|i| match self.annotations.get(i) {
-                                    Some(Annotation::Text { bg_mode, .. }) => Some(*bg_mode),
-                                    _ => None,
-                                })
-                            })
-                            .unwrap_or(self.text_bg_mode);
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            bg.label(),
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::FloatingCommit => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            color(255, 255, 255),
-                            rect,
-                            "Применить",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::Copy => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Копировать",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::Save => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.ui_bold,
-                            color(255, 255, 255),
-                            rect,
-                            "Сохранить",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::SaveAs => {}
-                    ToolbarHit::ZoomReset => {
-                        let pct = (self.zoom * 100.0).round() as i32;
-                        let z_label = if self.fit_mode {
-                            format!("Впис. {}%", pct)
-                        } else {
-                            format!("{}%", pct)
-                        };
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            &z_label,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::WelcomeOpen => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Открыть файл…",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::WelcomePaste => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            color(255, 255, 255),
-                            rect,
-                            "Из буфера (Ctrl+V)",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    ToolbarHit::WelcomeBlank => {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_PRIMARY,
-                            rect,
-                            "Чистый холст",
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                    _ => {}
                 }
             }
 
-            // Status bar text
-            let st_rect = self.toolbar.status_rect;
-            let left_info = if self.tool == Tool::Eyedropper
-                && pt_in_rect(self.fit_rect, self.mouse_x, self.mouse_y)
-            {
-                let (ix, iy) = self.view_to_img(self.mouse_x, self.mouse_y);
-                let px = ix.floor() as i32;
-                let py = iy.floor() as i32;
-                let sampled = if !self.comp_dirty && !self.comp_canvas.pixels.is_empty() {
-                    sample_argb_colorref(&self.comp_canvas.pixels, self.img_w, self.img_h, px, py)
-                } else {
-                    sample_argb_colorref(&self.base_pixels, self.img_w, self.img_h, px, py)
-                };
-                if let Some(c) = sampled {
-                    let r = c.0 & 0xFF;
-                    let g = (c.0 >> 8) & 0xFF;
-                    let b = (c.0 >> 16) & 0xFF;
-                    format!("Пипетка · #{r:02X}{g:02X}{b:02X}  ({px}, {py})")
-                } else {
-                    format!("{} × {} px", self.img_w, self.img_h)
-                }
-            } else {
-                format!("{} × {} px", self.img_w, self.img_h)
-            };
-            draw_text_line(
-                mem_dc,
-                self.fonts.small,
-                COL_TEXT_MUTED,
-                RECT {
-                    left: pad_x,
-                    top: st_rect.top,
-                    right: (self.toolbar.zoom_badge_rect.left - self.s(8)).max(pad_x),
-                    bottom: st_rect.bottom,
-                },
-                &left_info,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-
-            let right_msg_left = self.toolbar.zoom_badge_rect.right + self.s(10);
-            if right_msg_left < w - pad_x {
-                if let Some((ref msg, is_ok)) = self.status_message {
-                    draw_text_line(
-                        mem_dc,
-                        self.fonts.small,
-                        if is_ok {
-                            COL_SUCCESS_TEXT
-                        } else {
-                            COL_ERROR_TEXT
-                        },
-                        RECT {
-                            left: right_msg_left,
-                            top: st_rect.top,
-                            right: w - pad_x,
-                            bottom: st_rect.bottom,
-                        },
-                        msg,
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                } else {
-                    const HINT_FULL: &str = "Колесо — масштаб · Пробел — рука · C — обрезка";
-                    const HINT_MED: &str = "Колесо — масштаб · Пробел — рука";
-                    const HINT_SHORT: &str = "Колесо — масштаб";
-                    let avail_right = (w - pad_x) - right_msg_left;
-                    let hint_text =
-                        if measure_text_width(mem_dc, self.fonts.small, HINT_FULL) <= avail_right {
-                            HINT_FULL
-                        } else if measure_text_width(mem_dc, self.fonts.small, HINT_MED)
-                            <= avail_right
-                        {
-                            HINT_MED
-                        } else if measure_text_width(mem_dc, self.fonts.small, HINT_SHORT)
-                            <= avail_right
-                        {
-                            HINT_SHORT
-                        } else {
-                            ""
-                        };
-                    if !hint_text.is_empty() {
-                        draw_text_line(
-                            mem_dc,
-                            self.fonts.small,
-                            COL_TEXT_DIM,
-                            RECT {
-                                left: right_msg_left,
-                                top: st_rect.top,
-                                right: w - pad_x,
-                                bottom: st_rect.bottom,
-                            },
-                            hint_text,
-                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                    }
-                }
+            self.draw_header_text_into(mem_dc, w, header_h, row1_h);
+            if st_h > 0 {
+                self.draw_status_text_into(mem_dc, w, 0, st_h, &left_info);
             }
 
             let _ = GdiFlush();
@@ -1820,13 +2512,18 @@ unsafe fn rasterize_gdi_patch(
     let ph_u = ph as usize;
     let x0_u = x0 as usize;
     let y0_u = y0 as usize;
-    for row in 0..ph_u {
-        let src_off = (y0_u + row) * cw + x0_u;
-        std::ptr::copy_nonoverlapping(
-            canvas.pixels.as_ptr().add(src_off),
-            bits_u32.add(row * pw_u),
-            pw_u,
-        );
+    {
+        let gdi_buf = std::slice::from_raw_parts_mut(bits_u32, pw_u * ph_u);
+        for row in 0..ph_u {
+            let src_off = (y0_u + row) * cw + x0_u;
+            let src_row = &canvas.pixels[src_off..src_off + pw_u];
+            let dst_row = &mut gdi_buf[row * pw_u..(row + 1) * pw_u];
+            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                // Mark untouched pixels with alpha 0xFF so GDI's alpha-zeroing exposes
+                // every glyph pixel it writes (including #000000 text on transparent canvases).
+                *d = s | 0xFF00_0000;
+            }
+        }
     }
 
     draw_fn(mem_dc, x0, y0);
@@ -1838,7 +2535,7 @@ unsafe fn rasterize_gdi_patch(
         let dst_row = &mut canvas.pixels[dst_off..dst_off + pw_u];
         let gdi_row = &gdi_slice[row * pw_u..(row + 1) * pw_u];
         for (dst, &gdi_px) in dst_row.iter_mut().zip(gdi_row.iter()) {
-            if (gdi_px & 0x00FF_FFFF) != (*dst & 0x00FF_FFFF) {
+            if (gdi_px >> 24) == 0 || (gdi_px & 0x00FF_FFFF) != (*dst & 0x00FF_FFFF) {
                 *dst = gdi_px | 0xFF00_0000;
             }
         }
@@ -2160,9 +2857,12 @@ fn draw_filled_triangle_aa(
     let e0_len = (bx - ax).hypot(by - ay).max(1.0);
     let e1_len = (cx - bx).hypot(cy - by).max(1.0);
     let e2_len = (ax - cx).hypot(ay - cy).max(1.0);
-    let sr = (col.0 & 0xFF) as f32;
-    let sg = ((col.0 >> 8) & 0xFF) as f32;
-    let sb = ((col.0 >> 16) & 0xFF) as f32;
+    let sr_u8 = (col.0 & 0xFF) as u8;
+    let sg_u8 = ((col.0 >> 8) & 0xFF) as u8;
+    let sb_u8 = ((col.0 >> 16) & 0xFF) as u8;
+    let sr = sr_u8 as f32;
+    let sg = sg_u8 as f32;
+    let sb = sb_u8 as f32;
     let w = canvas.width as usize;
 
     for y in min_y..=max_y {
@@ -2176,15 +2876,22 @@ fn draw_filled_triangle_aa(
             let d = d0.min(d1).min(d2);
             if d > -0.8 {
                 let cov = (d + 0.6).clamp(0.0, 1.0);
-                let idx = row + x as usize;
-                let dst = canvas.pixels[idx];
-                let dr = ((dst >> 16) & 0xFF) as f32;
-                let dg = ((dst >> 8) & 0xFF) as f32;
-                let db = (dst & 0xFF) as f32;
-                let r = (dr + (sr - dr) * cov).round() as u32;
-                let g = (dg + (sg - dg) * cov).round() as u32;
-                let b = (db + (sb - db) * cov).round() as u32;
-                canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                if cov > 0.002 {
+                    let idx = row + x as usize;
+                    let dst = canvas.pixels[idx];
+                    if (dst >> 24) == 0xFF {
+                        let dr = ((dst >> 16) & 0xFF) as f32;
+                        let dg = ((dst >> 8) & 0xFF) as f32;
+                        let db = (dst & 0xFF) as f32;
+                        let r = (dr + (sr - dr) * cov).round() as u32;
+                        let g = (dg + (sg - dg) * cov).round() as u32;
+                        let b = (db + (sb - db) * cov).round() as u32;
+                        canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    } else {
+                        let sa = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                        canvas.pixels[idx] = porter_duff_over(dst, sr_u8, sg_u8, sb_u8, sa);
+                    }
+                }
             }
         }
     }
@@ -2199,9 +2906,13 @@ fn draw_filled_rect_blend(canvas: &mut Canvas, rect: RECT, col: COLORREF, alpha:
         return;
     }
     let a = alpha.clamp(0.0, 1.0);
-    let sr = (col.0 & 0xFF) as f32;
-    let sg = ((col.0 >> 8) & 0xFF) as f32;
-    let sb = ((col.0 >> 16) & 0xFF) as f32;
+    let sa_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    let sr_u8 = (col.0 & 0xFF) as u8;
+    let sg_u8 = ((col.0 >> 8) & 0xFF) as u8;
+    let sb_u8 = ((col.0 >> 16) & 0xFF) as u8;
+    let sr = sr_u8 as f32;
+    let sg = sg_u8 as f32;
+    let sb = sb_u8 as f32;
     let solid = 0xFF00_0000 | ((col.0 & 0xFF) << 16) | (col.0 & 0xFF00) | ((col.0 >> 16) & 0xFF);
     let w = canvas.width as usize;
     for y in y0..y1 {
@@ -2212,13 +2923,17 @@ fn draw_filled_rect_blend(canvas: &mut Canvas, rect: RECT, col: COLORREF, alpha:
             for x in x0..x1 {
                 let idx = row + x as usize;
                 let dst = canvas.pixels[idx];
-                let dr = ((dst >> 16) & 0xFF) as f32;
-                let dg = ((dst >> 8) & 0xFF) as f32;
-                let db = (dst & 0xFF) as f32;
-                let r = (dr + (sr - dr) * a).round() as u32;
-                let g = (dg + (sg - dg) * a).round() as u32;
-                let b = (db + (sb - db) * a).round() as u32;
-                canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                if (dst >> 24) == 0xFF {
+                    let dr = ((dst >> 16) & 0xFF) as f32;
+                    let dg = ((dst >> 8) & 0xFF) as f32;
+                    let db = (dst & 0xFF) as f32;
+                    let r = (dr + (sr - dr) * a).round() as u32;
+                    let g = (dg + (sg - dg) * a).round() as u32;
+                    let b = (db + (sb - db) * a).round() as u32;
+                    canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                } else {
+                    canvas.pixels[idx] = porter_duff_over(dst, sr_u8, sg_u8, sb_u8, sa_u8);
+                }
             }
         }
     }
@@ -2236,9 +2951,12 @@ fn draw_filled_ellipse_blend(canvas: &mut Canvas, rect: RECT, col: COLORREF, alp
     let y0 = rect.top.min(rect.bottom).max(0);
     let x1 = rect.left.max(rect.right).saturating_add(1).min(canvas.width);
     let y1 = rect.top.max(rect.bottom).saturating_add(1).min(canvas.height);
-    let sr = (col.0 & 0xFF) as f32;
-    let sg = ((col.0 >> 8) & 0xFF) as f32;
-    let sb = ((col.0 >> 16) & 0xFF) as f32;
+    let sr_u8 = (col.0 & 0xFF) as u8;
+    let sg_u8 = ((col.0 >> 8) & 0xFF) as u8;
+    let sb_u8 = ((col.0 >> 16) & 0xFF) as u8;
+    let sr = sr_u8 as f32;
+    let sg = sg_u8 as f32;
+    let sb = sb_u8 as f32;
     let inv_rx = 1.0 / rx;
     let inv_ry = 1.0 / ry;
     let w = canvas.width as usize;
@@ -2260,13 +2978,18 @@ fn draw_filled_ellipse_blend(canvas: &mut Canvas, rect: RECT, col: COLORREF, alp
                 if cov > 0.004 {
                     let idx = row + x as usize;
                     let dst = canvas.pixels[idx];
-                    let dr = ((dst >> 16) & 0xFF) as f32;
-                    let dg = ((dst >> 8) & 0xFF) as f32;
-                    let db = (dst & 0xFF) as f32;
-                    let r = (dr + (sr - dr) * cov).round() as u32;
-                    let g = (dg + (sg - dg) * cov).round() as u32;
-                    let b = (db + (sb - db) * cov).round() as u32;
-                    canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    if (dst >> 24) == 0xFF {
+                        let dr = ((dst >> 16) & 0xFF) as f32;
+                        let dg = ((dst >> 8) & 0xFF) as f32;
+                        let db = (dst & 0xFF) as f32;
+                        let r = (dr + (sr - dr) * cov).round() as u32;
+                        let g = (dg + (sg - dg) * cov).round() as u32;
+                        let b = (db + (sb - db) * cov).round() as u32;
+                        canvas.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    } else {
+                        let sa = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                        canvas.pixels[idx] = porter_duff_over(dst, sr_u8, sg_u8, sb_u8, sa);
+                    }
                 }
             }
         }
@@ -2428,9 +3151,12 @@ fn draw_translucent_polyline(
         }
     }
 
-    let sr = (col.0 & 0xFF) as f32;
-    let sg = ((col.0 >> 8) & 0xFF) as f32;
-    let sb = ((col.0 >> 16) & 0xFF) as f32;
+    let sr_u8 = (col.0 & 0xFF) as u8;
+    let sg_u8 = ((col.0 >> 8) & 0xFF) as u8;
+    let sb_u8 = ((col.0 >> 16) & 0xFF) as u8;
+    let sr = sr_u8 as f32;
+    let sg = sg_u8 as f32;
+    let sb = sb_u8 as f32;
     let stride = canvas.width as usize;
 
     for ly in 0..bh {
@@ -2444,14 +3170,19 @@ fn draw_translucent_polyline(
             let cov = (c as f32 / 255.0) * opacity;
             let idx = row_canvas + lx;
             let dst = canvas.pixels[idx];
-            let db = (dst & 0xFF) as f32;
-            let dg = ((dst >> 8) & 0xFF) as f32;
-            let dr = ((dst >> 16) & 0xFF) as f32;
-            let inv = 1.0 - cov;
-            let r = (dr * inv + sr * cov).round().clamp(0.0, 255.0) as u32;
-            let g = (dg * inv + sg * cov).round().clamp(0.0, 255.0) as u32;
-            let b = (db * inv + sb * cov).round().clamp(0.0, 255.0) as u32;
-            canvas.pixels[idx] = b | (g << 8) | (r << 16) | 0xFF00_0000;
+            if (dst >> 24) == 0xFF {
+                let db = (dst & 0xFF) as f32;
+                let dg = ((dst >> 8) & 0xFF) as f32;
+                let dr = ((dst >> 16) & 0xFF) as f32;
+                let inv = 1.0 - cov;
+                let r = (dr * inv + sr * cov).round().clamp(0.0, 255.0) as u32;
+                let g = (dg * inv + sg * cov).round().clamp(0.0, 255.0) as u32;
+                let b = (db * inv + sb * cov).round().clamp(0.0, 255.0) as u32;
+                canvas.pixels[idx] = b | (g << 8) | (r << 16) | 0xFF00_0000;
+            } else {
+                let sa = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                canvas.pixels[idx] = porter_duff_over(dst, sr_u8, sg_u8, sb_u8, sa);
+            }
         }
     }
 }
@@ -2477,24 +3208,32 @@ fn draw_mosaic_rect(canvas: &mut Canvas, rect: RECT, block_size: i32) {
             let mut sum_r: u64 = 0;
             let mut sum_g: u64 = 0;
             let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
             let mut count: u64 = 0;
 
             for y in by..block_y1 {
                 let row_off = (y as usize) * stride;
                 for x in bx..block_x1 {
                     let px = canvas.pixels[row_off + x as usize];
-                    sum_b += (px & 0xFF) as u64;
-                    sum_g += ((px >> 8) & 0xFF) as u64;
-                    sum_r += ((px >> 16) & 0xFF) as u64;
+                    let a = ((px >> 24) & 0xFF) as u64;
+                    sum_b += (px & 0xFF) as u64 * a;
+                    sum_g += ((px >> 8) & 0xFF) as u64 * a;
+                    sum_r += ((px >> 16) & 0xFF) as u64 * a;
+                    sum_a += a;
                     count += 1;
                 }
             }
 
             if count > 0 {
-                let avg = ((sum_b / count) as u32)
-                    | (((sum_g / count) as u32) << 8)
-                    | (((sum_r / count) as u32) << 16)
-                    | 0xFF00_0000;
+                let avg = if sum_a == 0 {
+                    0
+                } else {
+                    let a = ((sum_a + count / 2) / count).min(255) as u32;
+                    let r = ((sum_r + sum_a / 2) / sum_a).min(255) as u32;
+                    let g = ((sum_g + sum_a / 2) / sum_a).min(255) as u32;
+                    let b = ((sum_b + sum_a / 2) / sum_a).min(255) as u32;
+                    b | (g << 8) | (r << 16) | (a << 24)
+                };
                 for y in by..block_y1 {
                     let row_off = (y as usize) * stride;
                     canvas.pixels[row_off + bx as usize..row_off + block_x1 as usize].fill(avg);

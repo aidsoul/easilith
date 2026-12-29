@@ -1,6 +1,6 @@
 use super::state::{format_file_size, ViewerMips};
 use crate::ipc;
-use crate::screenshots::io::{self, PixelSurface, ViewerLoadedImage};
+use crate::screenshots::io::{PixelSurface, ViewerLoadedImage};
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::RECT;
@@ -36,8 +36,12 @@ pub(super) struct CompareState {
     pub(super) proxy_is_native: bool,
     pub(super) mips: ViewerMips,
     pub(super) full_res: Option<PixelSurface>,
+    pub(super) full_mips: ViewerMips,
+    pub(super) full_res_loading: bool,
     pub(super) full_res_failed: bool,
     pub(super) rotation_quarters: u8,
+    pub(super) surface_rotation_quarters: u8,
+    pub(super) surface_epoch: u64,
     pub(super) mode: CompareMode,
     /// Normalized split divider position within `viewport_rect` (`0.05..=0.95`).
     pub(super) split_pos: f64,
@@ -63,8 +67,12 @@ impl CompareState {
             proxy_is_native: loaded.is_full_res,
             mips,
             full_res: None,
+            full_mips: ViewerMips { levels: Vec::new() },
+            full_res_loading: false,
             full_res_failed: false,
             rotation_quarters: 0,
+            surface_rotation_quarters: 0,
+            surface_epoch: 1,
             mode,
             split_pos: 0.5,
         }
@@ -79,8 +87,11 @@ impl CompareState {
         proxy_is_native: bool,
         mips: ViewerMips,
         full_res: Option<PixelSurface>,
+        full_mips: ViewerMips,
         full_res_failed: bool,
         rotation_quarters: u8,
+        surface_rotation_quarters: u8,
+        surface_epoch: u64,
         mode: CompareMode,
         split_pos: f64,
     ) -> Self {
@@ -93,11 +104,25 @@ impl CompareState {
             proxy_is_native,
             mips,
             full_res,
+            full_mips,
+            full_res_loading: false,
             full_res_failed,
             rotation_quarters,
+            surface_rotation_quarters,
+            surface_epoch,
             mode,
             split_pos: split_pos.clamp(0.05, 0.95),
         }
+    }
+
+    #[inline]
+    pub(super) fn bump_surface_epoch(&mut self) {
+        self.surface_epoch = self.surface_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) fn pending_gpu_rotation(&self) -> u8 {
+        (self.rotation_quarters + 4 - (self.surface_rotation_quarters & 3)) & 3
     }
 
     pub(super) fn file_name(&self) -> &str {
@@ -115,41 +140,110 @@ impl CompareState {
     }
 
     pub(super) fn release_full_res(&mut self) {
+        self.full_res_loading = false;
+        self.full_mips.levels.clear();
         if self.full_res.take().is_some() {
+            self.bump_surface_epoch();
             ipc::trim_process_working_set();
         }
     }
 
-    pub(super) fn sync_full_res_for_rect(
+    /// Evaluates whether compare image B needs an async full-res load (`Some((path, rot))`)
+    /// or should release its full-res buffer when zoomed back inside proxy bounds.
+    pub(super) fn evaluate_full_res_request(
         &mut self,
         img_rect: RECT,
         fit_mode: bool,
         zoom_anim_active: bool,
-    ) {
+    ) -> Option<(PathBuf, u8)> {
         if self.proxy_is_native {
-            return;
+            return None;
         }
         let dst_w = img_rect.right - img_rect.left;
         let dst_h = img_rect.bottom - img_rect.top;
+        let (eff_w, eff_h) = if (self.pending_gpu_rotation() & 1) == 1 {
+            (dst_h, dst_w)
+        } else {
+            (dst_w, dst_h)
+        };
         let needs_full = !fit_mode
-            && (dst_w > self.proxy.width as i32 || dst_h > self.proxy.height as i32);
+            && (eff_w > self.proxy.width as i32 || eff_h > self.proxy.height as i32);
 
         if needs_full {
-            if !zoom_anim_active && self.full_res.is_none() && !self.full_res_failed {
-                let loaded = io::load_viewer_image_full(&self.path)
-                    .and_then(|s| s.rotate_quarters(self.rotation_quarters));
-                if let Some(surface) = loaded {
-                    if surface.is_valid() {
-                        self.full_res = Some(surface);
-                        ipc::trim_process_working_set();
-                        return;
-                    }
-                }
-                self.full_res_failed = true;
+            if !zoom_anim_active
+                && self.full_res.is_none()
+                && !self.full_res_loading
+                && !self.full_res_failed
+            {
+                self.full_res_loading = true;
+                return Some((self.path.clone(), self.surface_rotation_quarters));
             }
         } else if !zoom_anim_active {
             self.release_full_res();
         }
+        None
+    }
+
+    /// Zero-copy rotation for GPU Direct2D mode: updates logical dimensions & angle only.
+    pub(super) fn rotate_quarters_gpu(&mut self, quarters: u8) {
+        let q = quarters & 3;
+        if q == 0 {
+            return;
+        }
+        if (q & 1) == 1 {
+            std::mem::swap(&mut self.orig_width, &mut self.orig_height);
+        }
+        self.rotation_quarters = (self.rotation_quarters + q) & 3;
+    }
+
+    /// Physically applies any deferred GPU rotation to CPU buffers (used before GDI fallback).
+    pub(super) fn materialize_pending_rotation(&mut self) -> bool {
+        let q = self.pending_gpu_rotation();
+        if q == 0 {
+            return false;
+        }
+        let mut proxy_ok = true;
+        match q {
+            1 => {
+                if let Some(rotated) = self.proxy.rotate_90(true) {
+                    self.mips.levels.clear();
+                    self.proxy = rotated;
+                    self.mips = ViewerMips::build(&self.proxy);
+                } else {
+                    proxy_ok = false;
+                }
+            }
+            2 => {
+                self.proxy.rotate_180_in_place();
+                self.mips.levels.clear();
+                self.mips = ViewerMips::build(&self.proxy);
+            }
+            3 => {
+                if let Some(rotated) = self.proxy.rotate_90(false) {
+                    self.mips.levels.clear();
+                    self.proxy = rotated;
+                    self.mips = ViewerMips::build(&self.proxy);
+                } else {
+                    proxy_ok = false;
+                }
+            }
+            _ => {}
+        }
+        if !proxy_ok {
+            return false;
+        }
+        self.full_res = self.full_res.take().and_then(|s| s.rotate_quarters(q));
+        let stop_dim = self.proxy.width.max(self.proxy.height);
+        self.full_mips = self
+            .full_res
+            .as_ref()
+            .map(|s| ViewerMips::build_for_full_res(s, stop_dim))
+            .unwrap_or_else(|| ViewerMips { levels: Vec::new() });
+        self.full_res_loading = false;
+        self.full_res_failed = false;
+        self.surface_rotation_quarters = self.rotation_quarters;
+        self.bump_surface_epoch();
+        true
     }
 
     pub(super) fn apply_rotation_quarters(&mut self, quarters: u8) {
@@ -157,22 +251,26 @@ impl CompareState {
         if q == 0 {
             return;
         }
+        self.materialize_pending_rotation();
         self.full_res = None;
+        self.full_mips.levels.clear();
+        self.full_res_loading = false;
         self.full_res_failed = false;
         match q {
             1 => {
                 if let Some(rotated) = self.proxy.rotate_90(true) {
                     std::mem::swap(&mut self.orig_width, &mut self.orig_height);
                     self.rotation_quarters = (self.rotation_quarters + 1) & 3;
+                    self.surface_rotation_quarters = self.rotation_quarters;
                     self.mips.levels.clear();
                     self.proxy = rotated;
                     self.mips = ViewerMips::build(&self.proxy);
                 }
             }
             2 => {
-                self.proxy.flip_horizontal_in_place();
-                self.proxy.flip_vertical_in_place();
+                self.proxy.rotate_180_in_place();
                 self.rotation_quarters = (self.rotation_quarters + 2) & 3;
+                self.surface_rotation_quarters = self.rotation_quarters;
                 self.mips.levels.clear();
                 self.mips = ViewerMips::build(&self.proxy);
             }
@@ -180,6 +278,7 @@ impl CompareState {
                 if let Some(rotated) = self.proxy.rotate_90(false) {
                     std::mem::swap(&mut self.orig_width, &mut self.orig_height);
                     self.rotation_quarters = (self.rotation_quarters + 3) & 3;
+                    self.surface_rotation_quarters = self.rotation_quarters;
                     self.mips.levels.clear();
                     self.proxy = rotated;
                     self.mips = ViewerMips::build(&self.proxy);
@@ -187,6 +286,7 @@ impl CompareState {
             }
             _ => {}
         }
+        self.bump_surface_epoch();
     }
 
     pub(super) fn rotate_90(&mut self, clockwise: bool) {

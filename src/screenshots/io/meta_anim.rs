@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use super::decode::CompactPixelSink;
 use super::decode::StreamingRowSink;
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
@@ -237,6 +239,7 @@ pub(crate) fn read_image_metadata(path: &Path) -> Option<ImageMetadata> {
             "ico" => "ICO".to_string(),
             "avif" => "AVIF".to_string(),
             "jxl" => "JPEG XL".to_string(),
+            "heic" | "heif" => "HEIF / HEIC".to_string(),
             _ => ext.to_ascii_uppercase(),
         },
         orientation: 1,
@@ -283,8 +286,8 @@ pub(crate) fn read_image_metadata(path: &Path) -> Option<ImageMetadata> {
             parse_tiff_exif(&buf, &mut out);
         }
         _ => {
-            // Try scanning ISOBMFF/BMFF Exif box for AVIF if small enough.
-            if ext == "avif" {
+            // Try scanning ISOBMFF/BMFF Exif box for AVIF/HEIF/HEIC if small enough.
+            if matches!(ext.as_str(), "avif" | "heic" | "heif") {
                 let mut buf = Vec::new();
                 let _ = Read::by_ref(&mut file)
                     .take(read_cap.min(512 * 1024) as u64)
@@ -334,7 +337,7 @@ pub(super) fn extract_exif_orientation_from_file(path: &Path) -> u16 {
     };
     let mut buf = Vec::new();
     let _ = Read::by_ref(&mut f).take(512 * 1024).read_to_end(&mut buf);
-    if ext == "avif" {
+    if matches!(ext.as_str(), "avif" | "heic" | "heif") {
         if let Some(pos) = find_bytes(&buf, b"Exif\0\0") {
             let mut m = ImageMetadata {
                 orientation: 1,
@@ -807,12 +810,15 @@ fn parse_exif_ifd(
     }
 }
 
-/// Decodes an image via Windows Imaging Component (WIC), enabling native AVIF / JPEG XL
-/// support when the corresponding Windows Image Extensions are installed — zero binary bloat.
+/// Decodes an image via Windows Imaging Component (WIC) with native `IWICBitmapScaler` (Fant)
+/// downscaling and automatic embedded ICC -> sRGB `IWICColorTransform`, supporting JPEG, AVIF,
+/// HEIC/HEIF, JPEG XL, and system WIC codecs with zero binary bloat.
 #[cfg(windows)]
 pub(super) fn decode_with_wic_surface(path: &Path, target: DecodeTarget) -> Option<ViewerLoadedImage> {
     const GENERIC_READ: u32 = 0x8000_0000;
     const WIC_DECODE_METADATA_CACHE_ON_DEMAND: u32 = 0;
+    const WIC_INTERPOLATION_FANT: u32 = 3;
+    const WIC_COLOR_CONTEXT_PROFILE: u32 = 1;
     const BAND_ROWS: u32 = 64;
 
     let wide = to_wide(&path.to_string_lossy());
@@ -897,16 +903,37 @@ pub(super) fn decode_with_wic_surface(path: &Path, target: DecodeTarget) -> Opti
             return None;
         }
 
-        // IWICImagingFactory::CreateFormatConverter (slot 10)
-        type CreateConverterFn = extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-        let create_conv: CreateConverterFn = std::mem::transmute(factory.vtable_fn(10));
-        let mut conv_raw: *mut c_void = std::ptr::null_mut();
-        if create_conv(factory.0, &mut conv_raw) < 0 || conv_raw.is_null() {
-            return None;
-        }
-        let conv = ComPtr(conv_raw);
+        let orient = extract_exif_orientation_from_file(path);
+        let pre_orient_target = match target {
+            DecodeTarget::FitBox {
+                max_w,
+                max_h,
+                preserve_alpha,
+            } if matches!(orient, 5..=8) => DecodeTarget::FitBox {
+                max_w: max_h,
+                max_h: max_w,
+                preserve_alpha,
+            },
+            other => other,
+        };
+        let (dst_w, dst_h, is_full_res) = pre_orient_target.resolve_dims(width, height);
+        let want_scale = dst_w < width || dst_h < height;
 
-        // IWICFormatConverter::Initialize (slot 8)
+        // Optional: check if frame embeds an ICC profile (e.g. Display P3 / AdobeRGB).
+        type GetColorContextsFn =
+            extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> i32;
+        type CreateObjFn = extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        type ColorCtxGetTypeFn = extern "system" fn(*mut c_void, *mut u32) -> i32;
+        type ColorCtxInitExifFn = extern "system" fn(*mut c_void, u32) -> i32;
+        type ColorXformInitFn = extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const RawGuid,
+        ) -> i32;
+        type ScalerInitFn =
+            extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32) -> i32;
         type ConvInitFn = extern "system" fn(
             *mut c_void,
             *mut c_void,
@@ -916,61 +943,229 @@ pub(super) fn decode_with_wic_surface(path: &Path, target: DecodeTarget) -> Opti
             f64,
             u32,
         ) -> i32;
-        let conv_init: ConvInitFn = std::mem::transmute(conv.vtable_fn(8));
-        if conv_init(
-            conv.0,
-            frame.0,
-            &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
-            0,
-            std::ptr::null_mut(),
-            0.0,
-            0,
-        ) < 0
+
+        let mut src_icc_ctx: Option<ComPtr> = None;
+        let get_color_contexts: GetColorContextsFn = std::mem::transmute(frame.vtable_fn(9));
+        let mut ctx_count = 0u32;
+        if get_color_contexts(frame.0, 0, std::ptr::null_mut(), &mut ctx_count) >= 0
+            && ctx_count > 0
+            && ctx_count <= 8
         {
-            return None;
+            let create_ctx: CreateObjFn = std::mem::transmute(factory.vtable_fn(15));
+            let n = ctx_count as usize;
+            let mut ctxs: Vec<ComPtr> = Vec::with_capacity(n);
+            let mut raw_arr: Vec<*mut c_void> = Vec::with_capacity(n);
+            let mut alloc_ok = true;
+            for _ in 0..n {
+                let mut ctx_raw: *mut c_void = std::ptr::null_mut();
+                if create_ctx(factory.0, &mut ctx_raw) >= 0 && !ctx_raw.is_null() {
+                    raw_arr.push(ctx_raw);
+                    ctxs.push(ComPtr(ctx_raw));
+                } else {
+                    alloc_ok = false;
+                    break;
+                }
+            }
+            if alloc_ok {
+                let mut got = 0u32;
+                if get_color_contexts(frame.0, n as u32, raw_arr.as_mut_ptr(), &mut got) >= 0 {
+                    let count = (got as usize).min(ctxs.len());
+                    for ctx in ctxs.into_iter().take(count) {
+                        let get_type: ColorCtxGetTypeFn = std::mem::transmute(ctx.vtable_fn(6));
+                        let mut ctx_type = 0u32;
+                        if get_type(ctx.0, &mut ctx_type) >= 0
+                            && ctx_type == WIC_COLOR_CONTEXT_PROFILE
+                        {
+                            src_icc_ctx = Some(ctx);
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
-        // IWICBitmapSource::CopyPixels (slot 7)
-        type CopyPixelsFn =
-            extern "system" fn(*mut c_void, *const WicRect, u32, u32, *mut u8) -> i32;
-        let copy_pixels: CopyPixelsFn = std::mem::transmute(conv.vtable_fn(7));
+        // 1. Try native WIC Fant downscaling BEFORE color conversion (much faster on 5K/8K).
+        let mut pre_scaler: Option<ComPtr> = None;
+        let mut wic_scaled = false;
+        let mut stage_ptr: *mut c_void = frame.0;
+        if want_scale {
+            let create_scaler: CreateObjFn = std::mem::transmute(factory.vtable_fn(11));
+            let mut scaler_raw: *mut c_void = std::ptr::null_mut();
+            if create_scaler(factory.0, &mut scaler_raw) >= 0 && !scaler_raw.is_null() {
+                let scaler = ComPtr(scaler_raw);
+                let init_scaler: ScalerInitFn = std::mem::transmute(scaler.vtable_fn(8));
+                if init_scaler(scaler.0, frame.0, dst_w, dst_h, WIC_INTERPOLATION_FANT) >= 0 {
+                    stage_ptr = scaler.0;
+                    pre_scaler = Some(scaler);
+                    wic_scaled = true;
+                }
+            }
+        }
 
-        let (mut sink, is_full_res) = StreamingRowSink::new(width, height, target)?;
-        let row_bytes = (width as usize).checked_mul(4)?;
-        let max_band_bytes = row_bytes.checked_mul(BAND_ROWS as usize)?;
-        let mut band = vec![0u8; max_band_bytes];
+        // 2. Apply ICC -> sRGB color transform directly to 32bpp BGRA when an ICC profile exists.
+        let mut dst_srgb_ctx: Option<ComPtr> = None;
+        let mut color_xform: Option<ComPtr> = None;
+        let mut format_conv: Option<ComPtr> = None;
+        let mut bgra_ptr: *mut c_void = std::ptr::null_mut();
 
-        let mut y_start = 0u32;
-        while y_start < height {
-            let band_h = BAND_ROWS.min(height - y_start);
-            let band_bytes = row_bytes.checked_mul(band_h as usize)?;
-            let rc = WicRect {
-                x: 0,
-                y: y_start as i32,
-                width: width as i32,
-                height: band_h as i32,
-            };
-            if copy_pixels(
+        if let Some(ref src_ctx) = src_icc_ctx {
+            let create_ctx: CreateObjFn = std::mem::transmute(factory.vtable_fn(15));
+            let create_xform: CreateObjFn = std::mem::transmute(factory.vtable_fn(16));
+            let mut dctx_raw: *mut c_void = std::ptr::null_mut();
+            if create_ctx(factory.0, &mut dctx_raw) >= 0 && !dctx_raw.is_null() {
+                let dctx = ComPtr(dctx_raw);
+                let mut xform_raw: *mut c_void = std::ptr::null_mut();
+                if create_xform(factory.0, &mut xform_raw) >= 0 && !xform_raw.is_null() {
+                    let xform = ComPtr(xform_raw);
+                    let init_exif: ColorCtxInitExifFn = std::mem::transmute(dctx.vtable_fn(5));
+                    let init_xform: ColorXformInitFn = std::mem::transmute(xform.vtable_fn(8));
+                    if init_exif(dctx.0, 1) >= 0
+                        && init_xform(
+                            xform.0,
+                            stage_ptr,
+                            src_ctx.0,
+                            dctx.0,
+                            &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+                        ) >= 0
+                    {
+                        bgra_ptr = xform.0;
+                        dst_srgb_ctx = Some(dctx);
+                        color_xform = Some(xform);
+                    }
+                }
+            }
+        }
+
+        if bgra_ptr.is_null() {
+            // IWICImagingFactory::CreateFormatConverter (slot 10)
+            let create_conv: CreateObjFn = std::mem::transmute(factory.vtable_fn(10));
+            let mut conv_raw: *mut c_void = std::ptr::null_mut();
+            if create_conv(factory.0, &mut conv_raw) < 0 || conv_raw.is_null() {
+                return None;
+            }
+            let conv = ComPtr(conv_raw);
+            let conv_init: ConvInitFn = std::mem::transmute(conv.vtable_fn(8));
+            if conv_init(
                 conv.0,
-                &rc,
-                row_bytes as u32,
-                band_bytes as u32,
-                band.as_mut_ptr(),
+                stage_ptr,
+                &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+                0,
+                std::ptr::null_mut(),
+                0.0,
+                0,
             ) < 0
             {
                 return None;
             }
-            for by in 0..(band_h as usize) {
-                let row = &band[by * row_bytes..(by + 1) * row_bytes];
-                if !sink.push_bgra_row(row) {
-                    return None;
-                }
-            }
-            y_start += band_h;
+            bgra_ptr = conv.0;
+            format_conv = Some(conv);
         }
 
-        let mut surface = sink.finish()?;
-        let orient = extract_exif_orientation_from_file(path);
+        // 3. If pre-scaling failed on an exotic source pixel format, try scaling after BGRA conversion.
+        let mut post_scaler: Option<ComPtr> = None;
+        let mut final_src_ptr = bgra_ptr;
+        if want_scale && !wic_scaled {
+            let create_scaler: CreateObjFn = std::mem::transmute(factory.vtable_fn(11));
+            let mut scaler_raw: *mut c_void = std::ptr::null_mut();
+            if create_scaler(factory.0, &mut scaler_raw) >= 0 && !scaler_raw.is_null() {
+                let scaler = ComPtr(scaler_raw);
+                let init_scaler: ScalerInitFn = std::mem::transmute(scaler.vtable_fn(8));
+                if init_scaler(scaler.0, bgra_ptr, dst_w, dst_h, WIC_INTERPOLATION_FANT) >= 0 {
+                    final_src_ptr = scaler.0;
+                    post_scaler = Some(scaler);
+                    wic_scaled = true;
+                }
+            }
+        }
+
+        // Keep all pipeline COM objects alive until CopyPixels finishes.
+        let _keep = (
+            &src_icc_ctx,
+            &dst_srgb_ctx,
+            &pre_scaler,
+            &color_xform,
+            &format_conv,
+            &post_scaler,
+        );
+
+        // IWICBitmapSource::CopyPixels (slot 7)
+        type CopyPixelsFn =
+            extern "system" fn(*mut c_void, *const WicRect, u32, u32, *mut u8) -> i32;
+        let final_vtbl = *(final_src_ptr as *const *const *const c_void);
+        let copy_pixels: CopyPixelsFn = std::mem::transmute(*final_vtbl.add(7));
+
+        let mut surface = if wic_scaled {
+            let mut sink = CompactPixelSink::new(dst_w, dst_h, pre_orient_target.preserve_alpha())?;
+            let row_bytes = (dst_w as usize).checked_mul(4)?;
+            let max_band_bytes = row_bytes.checked_mul(BAND_ROWS as usize)?;
+            let mut band = vec![0u8; max_band_bytes];
+
+            let mut y_start = 0u32;
+            while y_start < dst_h {
+                let band_h = BAND_ROWS.min(dst_h - y_start);
+                let band_bytes = row_bytes.checked_mul(band_h as usize)?;
+                let rc = WicRect {
+                    x: 0,
+                    y: y_start as i32,
+                    width: dst_w as i32,
+                    height: band_h as i32,
+                };
+                if copy_pixels(
+                    final_src_ptr,
+                    &rc,
+                    row_bytes as u32,
+                    band_bytes as u32,
+                    band.as_mut_ptr(),
+                ) < 0
+                {
+                    return None;
+                }
+                for by in 0..(band_h as usize) {
+                    let row = &band[by * row_bytes..(by + 1) * row_bytes];
+                    if !sink.push_bgra_row(row) {
+                        return None;
+                    }
+                }
+                y_start += band_h;
+            }
+            sink.finish()?
+        } else {
+            let (mut sink, _) = StreamingRowSink::new(width, height, pre_orient_target)?;
+            let row_bytes = (width as usize).checked_mul(4)?;
+            let max_band_bytes = row_bytes.checked_mul(BAND_ROWS as usize)?;
+            let mut band = vec![0u8; max_band_bytes];
+
+            let mut y_start = 0u32;
+            while y_start < height {
+                let band_h = BAND_ROWS.min(height - y_start);
+                let band_bytes = row_bytes.checked_mul(band_h as usize)?;
+                let rc = WicRect {
+                    x: 0,
+                    y: y_start as i32,
+                    width: width as i32,
+                    height: band_h as i32,
+                };
+                if copy_pixels(
+                    final_src_ptr,
+                    &rc,
+                    row_bytes as u32,
+                    band_bytes as u32,
+                    band.as_mut_ptr(),
+                ) < 0
+                {
+                    return None;
+                }
+                for by in 0..(band_h as usize) {
+                    let row = &band[by * row_bytes..(by + 1) * row_bytes];
+                    if !sink.push_bgra_row(row) {
+                        return None;
+                    }
+                }
+                y_start += band_h;
+            }
+            sink.finish()?
+        };
+
         let (final_w, final_h) = if (2..=8).contains(&orient) {
             surface = apply_exif_orientation_to_surface(surface, orient);
             if matches!(orient, 5..=8) {
@@ -997,6 +1192,120 @@ pub(super) fn decode_with_wic_surface(
     _target: DecodeTarget,
 ) -> Option<ViewerLoadedImage> {
     None
+}
+
+/// Fast header-only check that returns `true` only when a `.gif` or `.webp` file actually
+/// contains multiple animation frames, avoiding full re-reads of static GIF/WebP files.
+pub(crate) fn is_likely_animated_image(path: &Path) -> bool {
+    if verify_safe_image_file(path).is_err() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "webp" => {
+            let Ok(mut f) = File::open(path) else {
+                return false;
+            };
+            let mut hdr = [0u8; 24];
+            if f.read_exact(&mut hdr).is_err() {
+                return false;
+            }
+            &hdr[0..4] == b"RIFF"
+                && &hdr[8..12] == b"WEBP"
+                && &hdr[12..16] == b"VP8X"
+                && (hdr[20] & 0x02) != 0
+        }
+        "gif" => gif_has_multiple_frames(path),
+        _ => false,
+    }
+}
+
+fn gif_has_multiple_frames(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 13];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[0..6] != b"GIF87a" && &hdr[0..6] != b"GIF89a" {
+        return false;
+    }
+    let packed = hdr[10];
+    if (packed & 0x80) != 0 {
+        let gct = 3i64 * (1i64 << ((packed & 0x07) as u32 + 1));
+        if f.seek(SeekFrom::Current(gct)).is_err() {
+            return false;
+        }
+    }
+    let mut frames = 0u32;
+    let mut b = [0u8; 1];
+    let mut desc = [0u8; 9];
+    // Cap iterations to prevent crafted loops on corrupted files.
+    for _ in 0..8192 {
+        if f.read_exact(&mut b).is_err() {
+            break;
+        }
+        match b[0] {
+            0x3B => break,
+            0x21 => {
+                // Skip extension label + sub-blocks
+                if f.read_exact(&mut b).is_err() {
+                    break;
+                }
+                loop {
+                    if f.read_exact(&mut b).is_err() {
+                        return frames > 1;
+                    }
+                    let sz = b[0] as i64;
+                    if sz == 0 {
+                        break;
+                    }
+                    if f.seek(SeekFrom::Current(sz)).is_err() {
+                        return frames > 1;
+                    }
+                }
+            }
+            0x2C => {
+                frames += 1;
+                if frames > 1 {
+                    return true;
+                }
+                if f.read_exact(&mut desc).is_err() {
+                    break;
+                }
+                let l_packed = desc[8];
+                if (l_packed & 0x80) != 0 {
+                    let lct = 3i64 * (1i64 << ((l_packed & 0x07) as u32 + 1));
+                    if f.seek(SeekFrom::Current(lct)).is_err() {
+                        break;
+                    }
+                }
+                // LZW min code size
+                if f.read_exact(&mut b).is_err() {
+                    break;
+                }
+                loop {
+                    if f.read_exact(&mut b).is_err() {
+                        return false;
+                    }
+                    let sz = b[0] as i64;
+                    if sz == 0 {
+                        break;
+                    }
+                    if f.seek(SeekFrom::Current(sz)).is_err() {
+                        return false;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    frames > 1
 }
 
 /// Loads animated GIF or animated WebP frames into a bounded in-RAM sequence.

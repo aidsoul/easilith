@@ -28,6 +28,9 @@ pub(in crate::settings_ui) fn hit_test(
     if pt_in_rect(lay.row_viewer_checkerboard, x, y) {
         return Some(ModuleHitTarget::ToggleViewerCheckerboard);
     }
+    if pt_in_rect(lay.row_viewer_gpu_accel, x, y) {
+        return Some(ModuleHitTarget::ToggleViewerGpuAccel);
+    }
     for (idx, r) in lay.btn_viewer_wheels.iter().enumerate() {
         if pt_in_rect(*r, x, y) {
             return Some(ModuleHitTarget::SelectViewerWheelMode(idx));
@@ -72,6 +75,12 @@ pub(in crate::settings_ui) fn tooltip_at(
         return out(
             "Показывает тёмную шахматную сетку под полупрозрачными областями PNG, WebP, GIF и ICO.",
             lay.row_viewer_checkerboard,
+        );
+    }
+    if pt_in_rect(lay.row_viewer_gpu_accel, x, y) {
+        return out(
+            "Аппаратный рендер Direct2D на GPU для плавного зума, панорамирования и мгновенного поворота. При отключении используется CPU (SSE2/GDI).",
+            lay.row_viewer_gpu_accel,
         );
     }
     if pt_in_rect(lay.row_viewer_wheel, x, y) {
@@ -129,6 +138,11 @@ pub(in crate::settings_ui) fn handle_click(
             core.apply_config_immediately("Сохранение...", None);
             true
         }
+        ModuleHitTarget::ToggleViewerGpuAccel => {
+            core.draft_cfg.image_viewer_gpu_accel = !core.draft_cfg.image_viewer_gpu_accel;
+            core.apply_config_immediately("Сохранение...", None);
+            true
+        }
         ModuleHitTarget::SelectViewerWheelMode(idx) => {
             if let Some(&mode) = IMAGE_VIEWER_WHEEL_PRESETS.get(idx) {
                 if core.draft_cfg.image_viewer_wheel_mode != mode {
@@ -183,6 +197,15 @@ pub(in crate::settings_ui) fn draw_shapes(
         border_w,
     );
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(243), COL_DIVIDER);
+    draw_toggle_row_shapes(
+        canvas,
+        dpi,
+        sr(lay.row_viewer_gpu_accel),
+        core.draft_cfg.image_viewer_gpu_accel && mod_on,
+        view.hovered == Some(ModuleHitTarget::ToggleViewerGpuAccel),
+        border_w,
+    );
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(281), COL_DIVIDER);
 
     // Wheel action segmented well
     canvas.draw_rounded_box(
@@ -228,11 +251,11 @@ pub(in crate::settings_ui) fn draw_shapes(
     };
     canvas.draw_circle(
         s(CARD_INNER_LEFT + 4) as f32,
-        sy(339) as f32,
+        sy(377) as f32,
         sf(3.2).max(2.5),
         dot_col,
     );
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(374), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(412), COL_DIVIDER);
 
     let assoc_primary = assoc_status != AssociationStatus::Registered;
     draw_action_button_shape(
@@ -276,7 +299,7 @@ pub(in crate::settings_ui) fn draw_shapes(
     if !view.module_icon_rgba.is_empty() && view.module_icon_size > 0 {
         canvas.draw_rgba(
             s(CARD_INNER_LEFT),
-            sy(483) - view.module_icon_size / 2,
+            sy(521) - view.module_icon_size / 2,
             view.module_icon_size,
             view.module_icon_size,
             &view.module_icon_rgba,
@@ -284,11 +307,11 @@ pub(in crate::settings_ui) fn draw_shapes(
     }
     canvas.draw_circle(
         s(CARD_INNER_LEFT + 23) as f32,
-        sy(483) as f32,
+        sy(521) as f32,
         sf(3.2).max(2.5),
         sc_dot_col,
     );
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(518), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(556), COL_DIVIDER);
 
     draw_action_button_shape(
         canvas,
@@ -374,6 +397,25 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
+    let row_gpu = sr(lay.row_viewer_gpu_accel);
+    draw_text_line(
+        mem_dc,
+        fonts.body,
+        if mod_on && core.draft_cfg.image_viewer_gpu_accel {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_gpu.top,
+            right: row_gpu.right - s(56),
+            bottom: row_gpu.bottom,
+        },
+        "Аппаратное ускорение (GPU)",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
     let row_wheel = sr(lay.row_viewer_wheel);
     let well_wheel = sr(lay.viewer_wheel_well);
     draw_text_line(
@@ -419,8 +461,8 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         lay,
         fonts,
         dy,
-        298,
-        316,
+        336,
+        354,
         "Интеграция с Windows",
         None,
     );
@@ -431,9 +473,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_PRIMARY,
         RECT {
             left: s(CARD_INNER_LEFT + 14),
-            top: sy(329),
+            top: sy(367),
             right: s(560),
-            bottom: sy(349),
+            bottom: sy(387),
         },
         "Ассоциации файлов Windows",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -450,9 +492,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         assoc_status_col,
         RECT {
             left: s(564),
-            top: sy(329),
+            top: sy(367),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(349),
+            bottom: sy(387),
         },
         assoc_status_label,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -464,9 +506,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_MUTED,
         RECT {
             left: s(CARD_INNER_LEFT),
-            top: sy(350),
+            top: sy(388),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(369),
+            bottom: sy(407),
         },
         "PNG, JPG, WebP, BMP, GIF, TIFF, ICO · Регистрация в профиле пользователя (без UAC)",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -495,7 +537,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     );
 
     // Section 3: Launch Shortcuts
-    draw_section_header(mem_dc, lay, fonts, dy, 442, 460, "Ярлыки запуска", None);
+    draw_section_header(mem_dc, lay, fonts, dy, 480, 498, "Ярлыки запуска", None);
 
     draw_text_line(
         mem_dc,
@@ -503,9 +545,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_PRIMARY,
         RECT {
             left: s(CARD_INNER_LEFT + 33),
-            top: sy(473),
+            top: sy(511),
             right: s(560),
-            bottom: sy(493),
+            bottom: sy(531),
         },
         "Просмотр изображений Easilith",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -539,9 +581,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         status_summary_col,
         RECT {
             left: s(564),
-            top: sy(473),
+            top: sy(511),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(493),
+            bottom: sy(531),
         },
         &status_summary,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -553,9 +595,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_MUTED,
         RECT {
             left: s(CARD_INNER_LEFT),
-            top: sy(494),
+            top: sy(532),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(513),
+            bottom: sy(551),
         },
         "Быстрый запуск просмотрщика с выбором файла из меню «Пуск» или с Рабочего стола",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,

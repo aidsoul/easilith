@@ -39,6 +39,9 @@ pub(in crate::settings_ui) fn hit_test(
     if pt_in_rect(lay.row_editor_checkerboard, x, y) {
         return Some(ModuleHitTarget::ToggleEditorCheckerboard);
     }
+    if pt_in_rect(lay.row_editor_gpu_accel, x, y) {
+        return Some(ModuleHitTarget::ToggleEditorGpuAccel);
+    }
     for (idx, r) in lay.btn_editor_launch_modes.iter().enumerate() {
         if pt_in_rect(*r, x, y) {
             return Some(ModuleHitTarget::SelectEditorLaunchMode(idx));
@@ -90,6 +93,12 @@ pub(in crate::settings_ui) fn tooltip_at(
             lay.row_editor_checkerboard,
         );
     }
+    if pt_in_rect(lay.row_editor_gpu_accel, x, y) {
+        return out(
+            "Аппаратный рендер Direct2D на GPU для плавного зума, панорамирования и рисования. При отключении используется CPU (GDI). Применяется к новым окнам редактора.",
+            lay.row_editor_gpu_accel,
+        );
+    }
     if pt_in_rect(lay.row_editor_launch_mode, x, y) {
         return out(
             "Что делать при запуске без файла (по горячей клавише, из трея или кнопкой ниже).",
@@ -137,6 +146,11 @@ pub(in crate::settings_ui) fn handle_click(
         }
         ModuleHitTarget::ToggleEditorCheckerboard => {
             core.draft_cfg.image_editor_checkerboard = !core.draft_cfg.image_editor_checkerboard;
+            core.apply_config_immediately("Сохранение...", None);
+            true
+        }
+        ModuleHitTarget::ToggleEditorGpuAccel => {
+            core.draft_cfg.image_editor_gpu_accel = !core.draft_cfg.image_editor_gpu_accel;
             core.apply_config_immediately("Сохранение...", None);
             true
         }
@@ -247,7 +261,19 @@ pub(in crate::settings_ui) fn draw_shapes(
 
     canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(281), COL_DIVIDER);
 
-    // Row 4: Launch mode segmented well
+    // Row 4: GPU acceleration toggle
+    draw_toggle_row_shapes(
+        canvas,
+        dpi,
+        sr(lay.row_editor_gpu_accel),
+        core.draft_cfg.image_editor_gpu_accel && mod_on,
+        view.hovered == Some(ModuleHitTarget::ToggleEditorGpuAccel),
+        border_w,
+    );
+
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(319), COL_DIVIDER);
+
+    // Row 5: Launch mode segmented well
     canvas.draw_rounded_box(
         sr(lay.editor_launch_well),
         sf(5.0),
@@ -273,9 +299,9 @@ pub(in crate::settings_ui) fn draw_shapes(
         }
     }
 
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(319), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(357), COL_DIVIDER);
 
-    // Row 5: Default save format segmented well
+    // Row 6: Default save format segmented well
     canvas.draw_rounded_box(
         sr(lay.editor_format_well),
         sf(5.0),
@@ -323,7 +349,7 @@ pub(in crate::settings_ui) fn draw_shapes(
     if !view.module_icon_rgba.is_empty() && view.module_icon_size > 0 {
         canvas.draw_rgba(
             s(CARD_INNER_LEFT),
-            sy(417) - view.module_icon_size / 2,
+            sy(455) - view.module_icon_size / 2,
             view.module_icon_size,
             view.module_icon_size,
             &view.module_icon_rgba,
@@ -331,11 +357,11 @@ pub(in crate::settings_ui) fn draw_shapes(
     }
     canvas.draw_circle(
         s(CARD_INNER_LEFT + 23) as f32,
-        sy(417) as f32,
+        sy(455) as f32,
         sf(3.2).max(2.5),
         dot_col,
     );
-    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(452), COL_DIVIDER);
+    canvas.draw_hline(s(CARD_INNER_LEFT), s(CARD_INNER_RIGHT), sy(490), COL_DIVIDER);
 
     draw_action_button_shape(
         canvas,
@@ -506,7 +532,27 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    // Row 4: Launch mode
+    // Row 4: GPU acceleration
+    let row_gpu = sr(lay.row_editor_gpu_accel);
+    draw_text_line(
+        mem_dc,
+        fonts.body,
+        if mod_on && core.draft_cfg.image_editor_gpu_accel {
+            COL_TEXT_PRIMARY
+        } else {
+            COL_TEXT_MUTED
+        },
+        RECT {
+            left: s(CARD_INNER_LEFT),
+            top: row_gpu.top,
+            right: row_gpu.right - s(56),
+            bottom: row_gpu.bottom,
+        },
+        "Аппаратное ускорение (GPU)",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    // Row 5: Launch mode
     let row_launch = sr(lay.row_editor_launch_mode);
     let well_launch = sr(lay.editor_launch_well);
     draw_text_line(
@@ -585,7 +631,7 @@ pub(in crate::settings_ui) unsafe fn draw_text(
     }
 
     // Section 2: Launch Shortcuts
-    draw_section_header(mem_dc, lay, fonts, dy, 376, 394, "Ярлыки запуска", None);
+    draw_section_header(mem_dc, lay, fonts, dy, 414, 432, "Ярлыки запуска", None);
 
     draw_text_line(
         mem_dc,
@@ -593,9 +639,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_PRIMARY,
         RECT {
             left: s(CARD_INNER_LEFT + 33),
-            top: sy(407),
+            top: sy(445),
             right: s(560),
-            bottom: sy(427),
+            bottom: sy(465),
         },
         "Редактор изображений Easilith",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -629,9 +675,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         status_summary_col,
         RECT {
             left: s(564),
-            top: sy(407),
+            top: sy(445),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(427),
+            bottom: sy(465),
         },
         &status_summary,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -643,9 +689,9 @@ pub(in crate::settings_ui) unsafe fn draw_text(
         COL_TEXT_MUTED,
         RECT {
             left: s(CARD_INNER_LEFT),
-            top: sy(428),
+            top: sy(466),
             right: s(CARD_INNER_RIGHT),
-            bottom: sy(447),
+            bottom: sy(485),
         },
         "Быстрый запуск редактора из меню «Пуск» или с Рабочего стола (авто-вставка из буфера)",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,

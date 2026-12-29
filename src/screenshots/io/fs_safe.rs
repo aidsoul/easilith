@@ -390,6 +390,8 @@ pub(crate) fn is_supported_image_extension(path: &Path) -> bool {
             | Some("ico")
             | Some("avif")
             | Some("jxl")
+            | Some("heic")
+            | Some("heif")
     )
 }
 

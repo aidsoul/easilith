@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 /// Image extensions registered by Easilith for Windows "Open with" and Default Apps integration.
 pub const IMAGE_ASSOC_EXTENSIONS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".dib", ".gif", ".tif", ".tiff", ".ico",
-    ".avif", ".jxl",
+    ".avif", ".jxl", ".heic", ".heif",
 ];
 
 const PROG_ID: &str = "Easilith.ImageViewer";
@@ -554,8 +554,8 @@ pub fn pick_image_file_dialog(owner: HWND) -> Option<PathBuf> {
 
         let filters = [
             COMDLG_FILTERSPEC {
-                pszName: w!("Изображения (PNG, JPEG, WebP, AVIF, JXL, BMP, GIF, TIFF, ICO)"),
-                pszSpec: w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.avif;*.jxl;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico"),
+                pszName: w!("Изображения (PNG, JPEG, WebP, AVIF, HEIC, JXL, BMP, GIF, TIFF, ICO)"),
+                pszSpec: w!("*.png;*.jpg;*.jpeg;*.jfif;*.webp;*.avif;*.heic;*.heif;*.jxl;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico"),
             },
             COMDLG_FILTERSPEC {
                 pszName: w!("Все файлы (*.*)"),

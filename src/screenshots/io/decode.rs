@@ -59,7 +59,7 @@ pub(super) struct CompactPixelSink {
 }
 
 impl CompactPixelSink {
-    fn new(width: u32, height: u32, preserve_alpha: bool) -> Option<Self> {
+    pub(super) fn new(width: u32, height: u32, preserve_alpha: bool) -> Option<Self> {
         let px_count = (width as usize).checked_mul(height as usize)?;
         let len = px_count.checked_mul(3)?;
         let mut data = Vec::new();
@@ -170,7 +170,7 @@ impl CompactPixelSink {
         true
     }
 
-    fn push_bgra_row(&mut self, row: &[u8]) -> bool {
+    pub(super) fn push_bgra_row(&mut self, row: &[u8]) -> bool {
         let w = self.width as usize;
         if self.rows_written >= self.height || row.len() < w * 4 {
             return false;
@@ -266,7 +266,7 @@ impl CompactPixelSink {
         true
     }
 
-    fn finish(self) -> Option<PixelSurface> {
+    pub(super) fn finish(self) -> Option<PixelSurface> {
         if self.rows_written != self.height {
             return None;
         }
@@ -724,13 +724,16 @@ pub(super) fn load_surface_inner(
                     preserve_alpha: false,
                 },
             };
-            decode_with_gdiplus_surface(path, opaque_target)
+            decode_with_wic_surface(path, opaque_target)
+                .or_else(|| decode_with_gdiplus_surface(path, opaque_target))
         }
         "bmp" | "dib" | "gif" | "tif" | "tiff" | "ico" if allow_all_viewer_exts => {
             decode_with_gdiplus_surface(path, target)
                 .or_else(|| decode_with_wic_surface(path, target))
         }
-        "avif" | "jxl" if allow_all_viewer_exts => decode_with_wic_surface(path, target),
+        "avif" | "jxl" | "heic" | "heif" if allow_all_viewer_exts => {
+            decode_with_wic_surface(path, target)
+        }
         _ => None,
     }
 }

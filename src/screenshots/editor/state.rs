@@ -1,3 +1,4 @@
+use super::d2d::EditorD2dRenderer;
 use super::ops::{
     clamp_crop_rect, composite_floating_layer, crop_annotations_in_place, extract_rect_surface,
     offset_rect, point_to_segment_dist, render_floating_surface, surface_to_argb_vec,
@@ -111,7 +112,7 @@ impl TextBgMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Tool {
     Select,
     Cutout,
@@ -297,9 +298,15 @@ impl Annotation {
             } => {
                 let ix = dx.round() as i32;
                 let iy = dy.round() as i32;
-                *x = (*x + ix).clamp(4, (img_w - 12).max(4));
-                *y = (*y + iy).clamp(10, (img_h - 10).max(10));
-                *cached_rect = offset_rect(*cached_rect, ix, iy);
+                let nx = (*x + ix).clamp(4, (img_w - 12).max(4));
+                let ny = (*y + iy).clamp(10, (img_h - 10).max(10));
+                let adx = nx - *x;
+                let ady = ny - *y;
+                *x = nx;
+                *y = ny;
+                if cached_rect.right > cached_rect.left && cached_rect.bottom > cached_rect.top {
+                    *cached_rect = offset_rect(*cached_rect, adx, ady);
+                }
             }
             Annotation::Step { cx, cy, radius, .. } => {
                 let r = *radius;
@@ -495,7 +502,7 @@ pub(super) struct CropSession {
     pub(super) rect: RECT,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ResizeField {
     Width,
     Height,
@@ -683,7 +690,7 @@ pub(super) enum DragOp {
     CropDrag(CropDragMode),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ToolbarHit {
     Tool(Tool),
     CropToggle,
@@ -845,6 +852,12 @@ impl Drop for EditorFonts {
     }
 }
 
+pub(super) struct LivePatch {
+    pub(super) rect: RECT,
+    pub(super) block_size: i32,
+    pub(super) pixels: Vec<u32>,
+}
+
 pub(super) struct EditorState {
     pub(super) source_path: Option<PathBuf>,
     pub(super) file_name: String,
@@ -853,12 +866,21 @@ pub(super) struct EditorState {
     pub(super) img_w: i32,
     pub(super) img_h: i32,
     pub(super) base_pixels: Arc<Vec<u32>>,
+    pub(super) base_has_alpha: bool,
 
     /// 1:1 composited image canvas (`base_pixels` + floating layer + annotations + text).
     pub(super) comp_canvas: Canvas,
     pub(super) comp_dirty: bool,
+    /// Optional image-space bounding rect of the latest incremental `comp_canvas` update.
+    /// `None` means full invalidation of visible GPU tiles when `doc_epoch` changes.
+    pub(super) pending_dirty_rect: Option<RECT>,
+    /// Saved committed pixels overwritten by a live `Blur` draft on `comp_canvas`.
+    pub(super) live_patch: Option<LivePatch>,
+    pub(super) comp_has_live_blur: bool,
+    /// Monotonic generation bumped whenever `base_pixels` or `comp_canvas` content changes.
+    pub(super) doc_epoch: u64,
 
-    /// Screen-space UI canvas & persistent backbuffer DIB.
+    /// Screen-space UI canvas & persistent backbuffer DIB (used in GDI fallback / welcome mode).
     pub(super) ui_canvas: Canvas,
     pub(super) bb_dc: HDC,
     pub(super) bb_bmp: HBITMAP,
@@ -866,6 +888,11 @@ pub(super) struct EditorState {
     pub(super) bb_bits: *mut u32,
     pub(super) bb_w: i32,
     pub(super) bb_h: i32,
+
+    /// Lazy-initialized Direct2D 1.0 hardware renderer (automatic GDI fallback when unavailable or disabled).
+    pub(super) d2d: Option<EditorD2dRenderer>,
+    pub(super) d2d_disabled: bool,
+    pub(super) strip_canvas: Canvas,
 
     pub(super) dpi: i32,
     pub(super) client_w: i32,
@@ -927,10 +954,12 @@ impl EditorState {
         show_welcome: bool,
     ) -> Self {
         let (img_w, img_h, base_pixels) = surface_to_argb_vec(surface);
+        let base_has_alpha = base_pixels.iter().any(|&px| (px >> 24) != 0xFF);
         ipc::trim_process_working_set();
 
         let cut_transparent = cfg.image_editor_cut_transparent;
         let show_checkerboard = cfg.image_editor_checkerboard;
+        let d2d_disabled = !cfg.image_editor_gpu_accel;
         let initial_tool = if path.is_some() {
             Tool::Arrow
         } else {
@@ -955,8 +984,13 @@ impl EditorState {
             img_w,
             img_h,
             base_pixels: Arc::new(base_pixels),
+            base_has_alpha,
             comp_canvas: Canvas::empty(),
             comp_dirty: true,
+            pending_dirty_rect: None,
+            live_patch: None,
+            comp_has_live_blur: false,
+            doc_epoch: 1,
             ui_canvas: Canvas::empty(),
             bb_dc: HDC::default(),
             bb_bmp: HBITMAP::default(),
@@ -964,6 +998,9 @@ impl EditorState {
             bb_bits: std::ptr::null_mut(),
             bb_w: 0,
             bb_h: 0,
+            d2d: None,
+            d2d_disabled,
+            strip_canvas: Canvas::empty(),
             dpi,
             client_w: 0,
             client_h: 0,
@@ -1031,6 +1068,86 @@ impl EditorState {
             self.welcome_icon_rgba.shrink_to_fit();
             self.welcome_icon_size = 0;
         }
+    }
+
+    pub(super) fn set_base_pixels(&mut self, pixels: Arc<Vec<u32>>) {
+        self.base_has_alpha = pixels.iter().any(|&px| (px >> 24) != 0xFF);
+        self.base_pixels = pixels;
+        self.pending_dirty_rect = None;
+        self.live_patch = None;
+        self.comp_has_live_blur = false;
+        self.doc_epoch = self.doc_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn record_dirty_rect(&mut self, rect: RECT) {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let clamped = RECT {
+            left: rect.left.clamp(0, self.img_w.max(0)),
+            top: rect.top.clamp(0, self.img_h.max(0)),
+            right: rect.right.clamp(0, self.img_w.max(0)),
+            bottom: rect.bottom.clamp(0, self.img_h.max(0)),
+        };
+        if clamped.right <= clamped.left || clamped.bottom <= clamped.top {
+            return;
+        }
+        self.pending_dirty_rect = Some(match self.pending_dirty_rect {
+            Some(prev) => RECT {
+                left: prev.left.min(clamped.left),
+                top: prev.top.min(clamped.top),
+                right: prev.right.max(clamped.right),
+                bottom: prev.bottom.max(clamped.bottom),
+            },
+            None => clamped,
+        });
+    }
+
+    /// Restores saved committed pixels overwritten by a live `Blur` draft on `comp_canvas`.
+    /// Returns the restored rect (if any) so callers can include it in the GPU dirty rect.
+    pub(super) fn restore_live_patch(&mut self) -> Option<RECT> {
+        self.restore_live_patch_reuse().0
+    }
+
+    /// Restores the saved live patch and returns `(restored_rect, backing_buffer)` for reuse.
+    pub(super) fn restore_live_patch_reuse(&mut self) -> (Option<RECT>, Vec<u32>) {
+        let Some(mut patch) = self.live_patch.take() else {
+            return (None, Vec::new());
+        };
+        self.comp_has_live_blur = false;
+        let cw = self.comp_canvas.width;
+        let ch = self.comp_canvas.height;
+        if cw <= 0 || ch <= 0 || self.comp_canvas.pixels.len() < (cw as usize) * (ch as usize) {
+            patch.pixels.clear();
+            return (None, patch.pixels);
+        }
+        let x0 = patch.rect.left.clamp(0, cw);
+        let y0 = patch.rect.top.clamp(0, ch);
+        let x1 = patch.rect.right.clamp(x0, cw);
+        let y1 = patch.rect.bottom.clamp(y0, ch);
+        let pw = (x1 - x0) as usize;
+        let ph = (y1 - y0) as usize;
+        if pw == 0 || ph == 0 || patch.pixels.len() < pw * ph {
+            patch.pixels.clear();
+            return (None, patch.pixels);
+        }
+        let stride = cw as usize;
+        for row in 0..ph {
+            let dst_off = ((y0 as usize) + row) * stride + (x0 as usize);
+            let src_off = row * pw;
+            self.comp_canvas.pixels[dst_off..dst_off + pw]
+                .copy_from_slice(&patch.pixels[src_off..src_off + pw]);
+        }
+        patch.pixels.clear();
+        (
+            Some(RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            }),
+            patch.pixels,
+        )
     }
 
     #[inline]
@@ -1138,7 +1255,7 @@ impl EditorState {
         let dims_changed = snap.img_w != self.img_w || snap.img_h != self.img_h;
         self.img_w = snap.img_w;
         self.img_h = snap.img_h;
-        self.base_pixels = snap.base_pixels;
+        self.set_base_pixels(snap.base_pixels);
         self.annotations = snap.annotations;
         self.floating = snap.floating;
         self.selection_rect = None;
@@ -1159,10 +1276,10 @@ impl EditorState {
             }
             self.drag = DragOp::None;
             self.fit_mode = true;
-            self.recompute_layout();
         } else if let Some(ref mut crop) = self.crop {
             crop.rect = clamp_crop_rect(crop.rect, self.img_w, self.img_h);
         }
+        self.recompute_layout();
         self.recompute_next_step_num();
         self.comp_dirty = true;
         self.dirty_since_save = true;
@@ -1203,6 +1320,15 @@ impl EditorState {
         false
     }
 
+    /// Reverts the most recent undo snapshot without polluting `redo_stack`
+    /// (used when aborting an in-progress drag operation).
+    pub(super) fn restore_last_undo_discarding(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            return self.restore_snapshot(prev);
+        }
+        false
+    }
+
     pub(super) fn commit_floating_layer(&mut self) -> bool {
         let Some(layer) = self.floating.take() else {
             return false;
@@ -1214,7 +1340,7 @@ impl EditorState {
 
         let mut next = (*self.base_pixels).clone();
         composite_floating_layer(&mut next, self.img_w, self.img_h, &layer);
-        self.base_pixels = Arc::new(next);
+        self.set_base_pixels(Arc::new(next));
         self.enforce_undo_memory_budget();
         self.comp_dirty = true;
         self.recompute_layout();
@@ -1233,12 +1359,14 @@ impl EditorState {
             return false;
         }
         self.selection_rect = None;
-        self.commit_floating_layer();
         self.push_undo_snapshot();
 
         let img_w = self.img_w as usize;
         let mut cut_pixels = Vec::with_capacity((sw as usize).saturating_mul(sh as usize));
         let mut next_base = (*self.base_pixels).clone();
+        if let Some(old_layer) = self.floating.take() {
+            composite_floating_layer(&mut next_base, self.img_w, self.img_h, &old_layer);
+        }
         let hole_argb = self.cut_fill_argb();
 
         for y in r.top..r.bottom {
@@ -1250,7 +1378,7 @@ impl EditorState {
             }
         }
 
-        self.base_pixels = Arc::new(next_base);
+        self.set_base_pixels(Arc::new(next_base));
         self.enforce_undo_memory_budget();
         self.floating = Some(FloatingLayer {
             pixels: Arc::new(cut_pixels),
@@ -1310,7 +1438,7 @@ impl EditorState {
             let row_off = (y as usize) * img_w;
             next_base[row_off + (r.left as usize)..row_off + (r.right as usize)].fill(hole_argb);
         }
-        self.base_pixels = Arc::new(next_base);
+        self.set_base_pixels(Arc::new(next_base));
         self.enforce_undo_memory_budget();
         self.comp_dirty = true;
         true
@@ -1329,7 +1457,7 @@ impl EditorState {
         self.file_name = display_name;
         self.img_w = img_w;
         self.img_h = img_h;
-        self.base_pixels = Arc::new(base_pixels);
+        self.set_base_pixels(Arc::new(base_pixels));
         self.comp_canvas = Canvas::empty();
         self.comp_dirty = true;
         self.annotations.clear();
@@ -1375,11 +1503,17 @@ impl EditorState {
         }
         self.commit_active_text(false);
         self.exit_crop_mode();
+        self.resize = None;
         self.drag = DragOp::None;
         self.selection_rect = None;
         self.selected_idx = None;
-        self.commit_floating_layer();
         self.push_undo_snapshot();
+        if let Some(old_layer) = self.floating.take() {
+            let mut next_base = (*self.base_pixels).clone();
+            composite_floating_layer(&mut next_base, self.img_w, self.img_h, &old_layer);
+            self.set_base_pixels(Arc::new(next_base));
+            self.enforce_undo_memory_budget();
+        }
 
         let (pw, ph, pixels) = surface_to_argb_vec(surface);
         // Center pasted fragment inside currently visible viewport region in image space.
@@ -1512,7 +1646,7 @@ impl EditorState {
 
         self.img_w = cw;
         self.img_h = ch;
-        self.base_pixels = Arc::new(next_pixels);
+        self.set_base_pixels(Arc::new(next_pixels));
         self.enforce_undo_memory_budget();
         self.comp_canvas = Canvas::empty();
         self.comp_dirty = true;
@@ -1535,7 +1669,10 @@ impl EditorState {
             return;
         }
         self.commit_active_text(false);
+        self.commit_floating_layer();
         self.exit_crop_mode();
+        self.selection_rect = None;
+        self.selected_idx = None;
         self.drag = DragOp::None;
         self.resize = Some(ResizeSession::new(
             self.img_w.max(1) as u32,
@@ -1566,7 +1703,7 @@ impl EditorState {
             }
         }
 
-        let flattened = unsafe { self.render_flattened_surface() };
+        let flattened = unsafe { self.render_flattened_surface_readonly() };
         let transformed = match op {
             TransformOp::RotateCw => flattened.rotate_90(true),
             TransformOp::RotateCcw => flattened.rotate_90(false),
@@ -1596,7 +1733,7 @@ impl EditorState {
         let (new_w, new_h, next_pixels) = surface_to_argb_vec(surface);
         self.img_w = new_w;
         self.img_h = new_h;
-        self.base_pixels = Arc::new(next_pixels);
+        self.set_base_pixels(Arc::new(next_pixels));
         self.enforce_undo_memory_budget();
         self.annotations.clear();
         self.floating = None;
@@ -1636,6 +1773,22 @@ impl EditorState {
     }
 
     pub(super) fn delete_selected(&mut self) -> bool {
+        if let Some(draft) = self.active_text.take() {
+            if let Some(edit_idx) = draft.editing_index {
+                if edit_idx < self.annotations.len() {
+                    if let Some(orig) = draft.original_backup {
+                        self.annotations[edit_idx] = orig;
+                    }
+                    self.push_undo_snapshot();
+                    self.annotations.remove(edit_idx);
+                    self.recompute_next_step_num();
+                }
+            }
+            self.selected_idx = None;
+            self.comp_dirty = true;
+            self.recompute_layout();
+            return true;
+        }
         if self.floating.is_some() {
             self.push_undo_snapshot();
             self.floating = None;
@@ -1656,6 +1809,7 @@ impl EditorState {
                 self.annotations.remove(idx);
                 self.recompute_next_step_num();
                 self.comp_dirty = true;
+                self.recompute_layout();
                 return true;
             }
         }
@@ -1725,8 +1879,9 @@ impl EditorState {
             if select_after {
                 self.selected_idx = Some(self.annotations.len() - 1);
             }
-            self.comp_dirty = true;
         }
+        self.comp_dirty = true;
+        self.recompute_layout();
     }
 
     pub(super) fn cancel_active_text(&mut self) {
@@ -1737,6 +1892,7 @@ impl EditorState {
                 }
             }
             self.comp_dirty = true;
+            self.recompute_layout();
         }
     }
 
@@ -2498,6 +2654,7 @@ impl EditorState {
     }
 
     pub(super) unsafe fn action_copy_to_clipboard(&mut self, hwnd: HWND) {
+        self.commit_active_text(false);
         if self.crop.is_some() {
             if self.crop_is_subframe() {
                 let _ = self.apply_crop(hwnd);
@@ -2634,16 +2791,14 @@ impl EditorState {
             return;
         };
 
-        let preencoded_png = if fmt == ScreenshotFormat::Png {
-            Some(bytes.as_slice())
-        } else {
-            None
-        };
-        let _ = io::copy_surface_to_clipboard(&surface, None, preencoded_png);
-        drop(surface);
-
         match io::save_image_atomic(&target, &bytes) {
             Ok(()) => {
+                let preencoded_png = if fmt == ScreenshotFormat::Png {
+                    Some(bytes.as_slice())
+                } else {
+                    None
+                };
+                let _ = io::copy_surface_to_clipboard(&surface, None, preencoded_png);
                 self.source_path = Some(target.clone());
                 self.file_name = target
                     .file_name()
@@ -2661,6 +2816,7 @@ impl EditorState {
                 self.set_status(hwnd, "Не удалось сохранить файл на диск", false);
             }
         }
+        drop(surface);
         drop(bytes);
         ipc::trim_process_working_set();
         let _ = InvalidateRect(hwnd, None, false);
@@ -2868,6 +3024,7 @@ impl EditorState {
 impl Drop for EditorState {
     fn drop(&mut self) {
         unsafe {
+            self.d2d = None;
             self.destroy_backbuffer();
             for hicon in [&mut self.owned_big_icon, &mut self.owned_small_icon] {
                 if !hicon.0.is_null() {

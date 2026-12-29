@@ -1,8 +1,10 @@
 mod assoc;
 mod compare;
 mod convert;
+pub(crate) mod d2d;
 mod render;
 mod state;
+mod worker;
 
 pub use assoc::{
     open_windows_default_apps_settings, pick_image_file_dialog, query_windows_association_status,
@@ -30,7 +32,7 @@ use crate::ui_common::{
     set_window_app_user_model_relaunch, show_dark_popup_menu, unpack_lparam_coords, PopupMenuItem,
     COL_BG, COL_CARD_BORDER,
 };
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,25 +44,27 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+    GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    IsZoomed, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE,
-    SW_RESTORE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    GetWindowThreadProcessId, IsIconic, IsZoomed, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, MINMAXINFO, MSG, SMTO_ABORTIFHUNG, SM_CXICON, SM_CXSMICON, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_RESTORE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
@@ -70,9 +74,13 @@ const VIEWER_STATUS_TIMER_ID: usize = 2;
 const VIEWER_ZOOM_TIMER_ID: usize = 3;
 const VIEWER_ANIM_TIMER_ID: usize = 4;
 pub(super) const VIEWER_TOOLTIP_TIMER_ID: usize = 5;
+pub(super) const VIEWER_TRIM_TIMER_ID: usize = 6;
+pub(super) const VIEWER_FS_HIDE_TIMER_ID: usize = 7;
 const VIEWER_TOAST_MS: u32 = 2400;
 const VIEWER_ZOOM_TICK_MS: u32 = 15;
 const VIEWER_TOOLTIP_DELAY_MS: u32 = 420;
+pub(super) const VIEWER_TRIM_DELAY_MS: u32 = 4000;
+pub(super) const VIEWER_FS_HIDE_MS: u32 = 1200;
 const VIEWER_TOPBAR_DP: i32 = 46;
 const VIEWER_STATUS_DP: i32 = 26;
 const VIEWER_MIN_W_DP: i32 = 660;
@@ -81,11 +89,14 @@ const VIEWER_PROXY_MIN_DIM: u32 = 1920;
 const VIEWER_PROXY_MAX_DIM: u32 = 2560;
 const VIEWER_PROXY_MAX_PIXELS: usize = 4_096_000;
 
+pub(super) const WM_APP_WORKER_READY: u32 = 0x8000 + 42;
+const VIEWER_COPYDATA_OPEN_MAGIC: usize = 0x4541_5356;
 const WM_SETTEXT_MSG: u32 = 0x000C;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const VK_F11_CODE: u16 = 0x7A;
 const VK_NUMPAD0_CODE: u16 = 0x60;
+const VK_NUMPAD1_CODE: u16 = 0x61;
 const VK_ADD_CODE: u16 = 0x6B;
 const VK_SUBTRACT_CODE: u16 = 0x6D;
 
@@ -174,11 +185,56 @@ pub fn run_viewer_picker_process() -> windows::core::Result<()> {
     run_viewer_process(picked)
 }
 
+/// Attempts an instant single-instance handoff via `WM_COPYDATA` to an already running
+/// `EasilithPhotoViewer` window before spawning/decoding a new window.
+fn try_handoff_to_existing_viewer(path: &Path) -> bool {
+    let Some(path_str) = path.to_str() else {
+        return false;
+    };
+    let bytes = path_str.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32768 {
+        return false;
+    }
+    unsafe {
+        let existing = FindWindowW(VIEWER_CLASS, PCWSTR::null()).unwrap_or_default();
+        if existing.0.is_null() || !IsWindowEnabled(existing).as_bool() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+        if pid != 0 {
+            ipc::allow_foreground_for_pid(pid);
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: VIEWER_COPYDATA_OPEN_MAGIC,
+            cbData: bytes.len() as u32,
+            lpData: bytes.as_ptr() as *mut c_void,
+        };
+        let mut out_res: usize = 0;
+        let sent = SendMessageTimeoutW(
+            existing,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            Some(&mut out_res),
+        );
+        sent.0 != 0 && out_res != 0
+    }
+}
+
 /// Entry point for the isolated ephemeral Image Viewer child process (`--viewer <path>`,
 /// `--shot-viewer <path>`, or direct positional image file path from Windows Explorer).
 pub fn run_viewer_process(path: PathBuf) -> windows::core::Result<()> {
     let path = resolve_viewer_input_path(path);
     let cfg = AppConfig::load_or_default("config.toml");
+
+    // Single-instance fast path: hand off the path to an already open viewer window via
+    // WM_COPYDATA without closing or restarting the process.
+    if cfg.image_viewer_single_instance && try_handoff_to_existing_viewer(&path) {
+        return Ok(());
+    }
 
     // Validate and decode the bounded display proxy BEFORE closing any existing single-instance
     // viewer window or acquiring the mutex, so a corrupt/missing file never disrupts an open photo.
@@ -317,7 +373,7 @@ unsafe fn open_compare_menu(hwnd: HWND, ptr: *mut ViewerState, anchor_rect: RECT
                 if !fp.is_null() {
                     let st = &mut *fp;
                     let mode = cur_mode.unwrap_or(CompareMode::Split);
-                    st.load_compare_file(hwnd, picked, mode);
+                    st.load_compare_file_async(hwnd, picked, mode);
                 }
             }
         }
@@ -341,6 +397,171 @@ unsafe fn open_compare_menu(hwnd: HWND, ptr: *mut ViewerState, anchor_rect: RECT
     if title_changed {
         let fp = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
         sync_viewer_window_title(hwnd, fp);
+    }
+}
+
+/// Opens the dark right-click context menu without holding any `&mut ViewerState` borrow across
+/// the nested modal menu loop or file/delete dialogs.
+unsafe fn open_context_menu(hwnd: HWND, ptr: *mut ViewerState, client_x: i32, client_y: i32) {
+    if ptr.is_null() {
+        return;
+    }
+    let (can_save_rot, can_edit, has_cmp, show_meta, in_viewport) = {
+        let st = &*ptr;
+        (
+            st.can_save_rotation(),
+            st.current_is_editable(),
+            st.compare.is_some(),
+            st.show_metadata,
+            pt_in_rect(st.viewport_rect, client_x, client_y)
+                && !st.is_in_overlay_chrome(client_y),
+        )
+    };
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    let _ = ClientToScreen(hwnd, &mut pt);
+
+    let mut items: Vec<PopupMenuItem<'_>> = Vec::with_capacity(11);
+    items.push(PopupMenuItem {
+        id: 1,
+        label: "Масштаб 100% / По окну",
+        shortcut: "1",
+    });
+    items.push(PopupMenuItem {
+        id: 2,
+        label: "Повернуть по часовой",
+        shortcut: "R",
+    });
+    items.push(PopupMenuItem {
+        id: 3,
+        label: "Повернуть против часовой",
+        shortcut: "Shift+R",
+    });
+    if can_save_rot {
+        items.push(PopupMenuItem {
+            id: 4,
+            label: "Сохранить поворот на диск",
+            shortcut: "Ctrl+Shift+S",
+        });
+    }
+    items.push(PopupMenuItem {
+        id: 5,
+        label: "Копировать изображение",
+        shortcut: "Ctrl+C",
+    });
+    items.push(PopupMenuItem {
+        id: 6,
+        label: "Экспорт / Конвертировать…",
+        shortcut: "Ctrl+S",
+    });
+    if can_edit {
+        items.push(PopupMenuItem {
+            id: 7,
+            label: "Редактировать",
+            shortcut: "E",
+        });
+    }
+    items.push(PopupMenuItem {
+        id: 8,
+        label: if has_cmp {
+            "Закрыть сравнение"
+        } else {
+            "Сравнить с файлом B…"
+        },
+        shortcut: if has_cmp { "Esc" } else { "C" },
+    });
+    items.push(PopupMenuItem {
+        id: 9,
+        label: if show_meta {
+            "Скрыть сведения"
+        } else {
+            "Сведения о файле"
+        },
+        shortcut: "I",
+    });
+    items.push(PopupMenuItem {
+        id: 10,
+        label: "Открыть в проводнике",
+        shortcut: "",
+    });
+    items.push(PopupMenuItem {
+        id: 11,
+        label: "Удалить в корзину",
+        shortcut: "Del",
+    });
+
+    let Some(choice) = show_dark_popup_menu(hwnd, pt, false, &items) else {
+        return;
+    };
+    let fresh_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+    if fresh_ptr.is_null() {
+        return;
+    }
+    let mut should_close = false;
+    let mut title_changed = false;
+    match choice {
+        1 => {
+            let st = &mut *fresh_ptr;
+            st.stop_zoom_anim(hwnd);
+            let anchor = if in_viewport {
+                Some((client_x, client_y))
+            } else {
+                None
+            };
+            st.zoom_to_100_or_fit(anchor);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        2 => (&mut *fresh_ptr).rotate_90(hwnd, true),
+        3 => (&mut *fresh_ptr).rotate_90(hwnd, false),
+        4 => (&mut *fresh_ptr).save_current_rotation(hwnd),
+        5 => (&mut *fresh_ptr).action_copy_current(hwnd),
+        6 => run_quick_convert_flow(hwnd, fresh_ptr),
+        7 => {
+            should_close = (&mut *fresh_ptr).action_request_edit(hwnd);
+        }
+        8 => {
+            if (&*fresh_ptr).compare.is_some() {
+                (&mut *fresh_ptr).exit_compare(hwnd);
+            } else if let Some(picked) = pick_image_file_dialog(hwnd) {
+                let fp = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+                if !fp.is_null() {
+                    (&mut *fp).load_compare_file_async(hwnd, picked, CompareMode::Split);
+                }
+            }
+        }
+        9 => (&mut *fresh_ptr).toggle_metadata_panel(hwnd),
+        10 => {
+            let reveal_path = (&*fresh_ptr).current_path().map(Path::to_path_buf);
+            if let Some(p) = reveal_path {
+                history::reveal_image_in_explorer(&p);
+            }
+        }
+        11 => {
+            let delete_args = {
+                let st = &*fresh_ptr;
+                st.current_path()
+                    .map(|p| (st.cfg.effective_screenshots_dir(), p.to_path_buf()))
+            };
+            if let Some((root_dir, target_path)) = delete_args {
+                let (outcome, in_shots) =
+                    history::delete_image_with_fallback(hwnd, &root_dir, &target_path);
+                let fp = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+                if !fp.is_null() {
+                    (should_close, title_changed) =
+                        (&mut *fp).apply_delete_outcome(hwnd, outcome, in_shots);
+                }
+            }
+        }
+        _ => {}
+    }
+    if title_changed && !should_close {
+        let fp = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+        sync_viewer_window_title(hwnd, fp);
+    }
+    if should_close {
+        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -439,7 +660,7 @@ unsafe fn run_quick_convert_flow(hwnd: HWND, ptr: *mut ViewerState) {
                 }
             } else if opts.open_in_compare {
                 let st = &mut *fresh_ptr;
-                if st.load_compare_file(hwnd, path, CompareMode::Split) {
+                if st.load_compare_file_with_rot(hwnd, path, CompareMode::Split, false) {
                     let msg = match delta {
                         Some(d) => format!("Сохранено: {fmt_name} • {size_str} ({d}) — открыто в B"),
                         None => format!("Сохранено: {fmt_name} • {size_str} — открыто в B"),
@@ -502,7 +723,13 @@ unsafe fn toggle_fullscreen_window(hwnd: HWND, ptr: *mut ViewerState) {
                     st.saved_window_rect = wr;
                 }
                 st.is_fullscreen = true;
+                st.fs_chrome_visible = false;
+                st.hovered_btn = None;
+                st.pressed_btn = None;
+                let _ = st.clear_tooltip(hwnd);
+                st.mark_viewport_dirty();
             }
+            let _ = KillTimer(hwnd, VIEWER_FS_HIDE_TIMER_ID);
             let fs_style = (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, fs_style);
             let mr = mi.rcMonitor;
@@ -520,6 +747,8 @@ unsafe fn toggle_fullscreen_window(hwnd: HWND, ptr: *mut ViewerState) {
         let (restore_style, saved_rect, was_maximized) = {
             let st = &mut *ptr;
             st.is_fullscreen = false;
+            st.fs_chrome_visible = false;
+            st.mark_viewport_dirty();
             let style = if st.saved_window_style != 0 {
                 st.saved_window_style
             } else {
@@ -527,6 +756,7 @@ unsafe fn toggle_fullscreen_window(hwnd: HWND, ptr: *mut ViewerState) {
             };
             (style, st.saved_window_rect, st.saved_was_maximized)
         };
+        let _ = KillTimer(hwnd, VIEWER_FS_HIDE_TIMER_ID);
         SetWindowLongPtrW(hwnd, GWL_STYLE, restore_style);
         if saved_rect.right > saved_rect.left && saved_rect.bottom > saved_rect.top {
             let _ = SetWindowPos(
@@ -697,7 +927,7 @@ fn run_viewer_window(
                 st.fonts = ViewerFonts::new(actual_dpi);
             }
             st.relayout();
-            st.init_current_animation(hwnd);
+            st.start_worker(hwnd);
         }
 
         editor::bring_editor_to_front(hwnd);
@@ -841,8 +1071,15 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let st = &mut *ptr_now;
                 let mut client = RECT::default();
                 if GetClientRect(hwnd, &mut client).is_ok() {
-                    st.client_w = (client.right - client.left).max(1);
-                    st.client_h = (client.bottom - client.top).max(1);
+                    let cw = client.right - client.left;
+                    let ch = client.bottom - client.top;
+                    if cw > 0 && ch > 0 {
+                        st.client_w = cw;
+                        st.client_h = ch;
+                        if let Some(ref mut d2d) = st.d2d {
+                            d2d.resize_if_ready(cw as u32, ch as u32);
+                        }
+                    }
                 }
                 st.relayout();
                 let _ = InvalidateRect(hwnd, None, false);
@@ -858,6 +1095,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.clear_tooltip(hwnd);
                 st.client_w = w;
                 st.client_h = h;
+                if let Some(ref mut d2d) = st.d2d {
+                    d2d.resize_if_ready(w as u32, h as u32);
+                }
                 st.relayout();
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -876,6 +1116,62 @@ unsafe extern "system" fn viewer_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_COPYDATA => {
+            if lparam.0 == 0 || !IsWindowEnabled(hwnd).as_bool() {
+                return LRESULT(0);
+            }
+            let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+            if cds.dwData != VIEWER_COPYDATA_OPEN_MAGIC
+                || cds.lpData.is_null()
+                || cds.cbData == 0
+                || cds.cbData > 32768
+            {
+                return LRESULT(0);
+            }
+            let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+            let Ok(path_str) = std::str::from_utf8(bytes) else {
+                return LRESULT(0);
+            };
+            if path_str.is_empty() || path_str.contains('\0') {
+                return LRESULT(0);
+            }
+            let target = PathBuf::from(path_str);
+            let st = &mut *ptr;
+            st.sync_live_viewer_prefs();
+            let changed = st.open_new_file(hwnd, target);
+            if changed {
+                let fresh_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+                sync_viewer_window_title(hwnd, fresh_ptr);
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            LRESULT(1)
+        }
+        WM_APP_WORKER_READY => {
+            let title_changed = (&mut *ptr).handle_worker_results(hwnd);
+            if title_changed {
+                let fresh_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+                sync_viewer_window_title(hwnd, fresh_ptr);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let busy = {
+                let st = &*ptr;
+                st.panning || st.dragging_split || st.pressed_btn.is_some()
+            };
+            if busy {
+                return LRESULT(0);
+            }
+            let (mx, my) = unpack_lparam_coords(lparam);
+            if (&mut *ptr).clear_tooltip(hwnd) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            open_context_menu(hwnd, ptr, mx, my);
+            LRESULT(0)
+        }
         WM_PAINT => {
             (&mut *ptr).paint(hwnd);
             LRESULT(0)
@@ -886,7 +1182,8 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let mut cur = POINT::default();
                 let in_viewport = GetCursorPos(&mut cur).is_ok()
                     && ScreenToClient(hwnd, &mut cur).as_bool()
-                    && pt_in_rect(st.viewport_rect, cur.x, cur.y);
+                    && pt_in_rect(st.viewport_rect, cur.x, cur.y)
+                    && !st.is_in_overlay_chrome(cur.y);
 
                 let cursor_id = if st.dragging_split {
                     st.cursor_sizewe
@@ -930,8 +1227,15 @@ unsafe extern "system" fn viewer_wnd_proc(
             let (mx, my) = unpack_lparam_coords(lparam);
             if st.dragging_split {
                 let vp = st.viewport_rect;
+                let mut moved = None;
                 if let Some(ref mut cmp) = st.compare {
+                    let old_x = cmp.split_x_in_rect(vp);
                     cmp.set_split_from_x(mx, vp);
+                    let new_x = cmp.split_x_in_rect(vp);
+                    moved = Some((old_x, new_x));
+                }
+                if let Some((old_x, new_x)) = moved {
+                    st.mark_split_moved(old_x, new_x);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
@@ -944,8 +1248,18 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.pan_x += dx;
                 st.pan_y += dy;
                 st.clamp_pan();
+                st.mark_viewport_dirty();
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
+            }
+            if st.is_fullscreen {
+                let in_edge =
+                    my <= st.toolbar.topbar_rect.bottom || my >= st.toolbar.status_rect.top;
+                if in_edge {
+                    st.reveal_fs_chrome(hwnd, true);
+                } else if st.fs_chrome_visible {
+                    st.reveal_fs_chrome(hwnd, false);
+                }
             }
             let next_hov = st.hit_test_toolbar(mx, my);
             let mut need_repaint = false;
@@ -971,6 +1285,9 @@ unsafe extern "system" fn viewer_wnd_proc(
         WM_MOUSELEAVE => {
             let st = &mut *ptr;
             st.tracking_mouse = false;
+            if st.is_fullscreen && st.fs_chrome_visible {
+                st.reveal_fs_chrome(hwnd, false);
+            }
             let changed = st.hovered_btn.take().is_some() | st.clear_tooltip(hwnd);
             if changed {
                 let _ = InvalidateRect(hwnd, None, false);
@@ -988,8 +1305,15 @@ unsafe extern "system" fn viewer_wnd_proc(
                     (true, true)
                 } else if st.hit_test_split_divider(mx, my) {
                     st.dragging_split = true;
+                    if let Some(ref cmp) = st.compare {
+                        let sx = cmp.split_x_in_rect(st.viewport_rect);
+                        st.mark_split_moved(sx, sx);
+                    }
                     (true, true)
-                } else if pt_in_rect(st.viewport_rect, mx, my) && st.can_pan() {
+                } else if pt_in_rect(st.viewport_rect, mx, my)
+                    && !st.is_in_overlay_chrome(my)
+                    && st.can_pan()
+                {
                     st.stop_zoom_anim(hwnd);
                     st.panning = true;
                     st.pan_last_x = mx;
@@ -1011,11 +1335,19 @@ unsafe extern "system" fn viewer_wnd_proc(
             let st = &mut *ptr;
             let (mx, my) = unpack_lparam_coords(lparam);
             if st.hit_test_split_divider(mx, my) {
+                let vp = st.viewport_rect;
+                let mut moved = None;
                 if let Some(ref mut cmp) = st.compare {
+                    let old_x = cmp.split_x_in_rect(vp);
                     cmp.split_pos = 0.5;
+                    let new_x = cmp.split_x_in_rect(vp);
+                    moved = Some((old_x, new_x));
+                }
+                if let Some((old_x, new_x)) = moved {
+                    st.mark_split_moved(old_x, new_x);
                 }
                 let _ = InvalidateRect(hwnd, None, false);
-            } else if pt_in_rect(st.viewport_rect, mx, my) {
+            } else if pt_in_rect(st.viewport_rect, mx, my) && !st.is_in_overlay_chrome(my) {
                 st.stop_zoom_anim(hwnd);
                 st.toggle_fit_or_100(Some((mx, my)));
                 let _ = InvalidateRect(hwnd, None, false);
@@ -1027,6 +1359,12 @@ unsafe extern "system" fn viewer_wnd_proc(
             st.panning = false;
             let was_split = st.dragging_split;
             st.dragging_split = false;
+            if was_split {
+                if let Some(ref cmp) = st.compare {
+                    let sx = cmp.split_x_in_rect(st.viewport_rect);
+                    st.mark_split_moved(sx, sx);
+                }
+            }
             if st.pressed_btn.take().is_some() || was_split {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1040,6 +1378,12 @@ unsafe extern "system" fn viewer_wnd_proc(
                 st.panning = false;
                 let was_sp = st.dragging_split;
                 st.dragging_split = false;
+                if was_sp {
+                    if let Some(ref cmp) = st.compare {
+                        let sx = cmp.split_x_in_rect(st.viewport_rect);
+                        st.mark_split_moved(sx, sx);
+                    }
+                }
                 let prs = st.pressed_btn.take();
                 let rel = st.hit_test_toolbar(mx, my);
                 st.hovered_btn = rel;
@@ -1192,10 +1536,21 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let st = &mut *ptr;
                 st.tracking_mouse = false;
                 st.panning = false;
+                let was_split = st.dragging_split;
                 st.dragging_split = false;
+                if was_split {
+                    if let Some(ref cmp) = st.compare {
+                        let sx = cmp.split_x_in_rect(st.viewport_rect);
+                        st.mark_split_moved(sx, sx);
+                    }
+                }
+                if st.is_fullscreen && st.fs_chrome_visible {
+                    st.reveal_fs_chrome(hwnd, false);
+                }
                 let changed = st.hovered_btn.take().is_some()
                     | st.pressed_btn.take().is_some()
-                    | st.clear_tooltip(hwnd);
+                    | st.clear_tooltip(hwnd)
+                    | was_split;
                 if changed {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1235,6 +1590,8 @@ unsafe extern "system" fn viewer_wnd_proc(
                         title_changed = (&mut *fresh_ptr).open_new_file(hwnd, picked);
                     }
                 }
+            } else if ctrl && shift && vk == b'S' as u16 && !is_repeat {
+                (&mut *ptr).save_current_rotation(hwnd);
             } else if ctrl && vk == b'S' as u16 && !is_repeat {
                 run_quick_convert_flow(hwnd, ptr);
             } else if !ctrl && vk == b'C' as u16 && !is_repeat {
@@ -1249,7 +1606,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                         } else {
                             CompareMode::Split
                         };
-                        (&mut *fresh_ptr).load_compare_file(hwnd, picked, mode);
+                        (&mut *fresh_ptr).load_compare_file_async(hwnd, picked, mode);
                     }
                 }
             } else if vk == VK_F11_CODE && !is_repeat {
@@ -1287,6 +1644,11 @@ unsafe extern "system" fn viewer_wnd_proc(
                     x if x == b'0' as u16 || x == VK_NUMPAD0_CODE => {
                         st.stop_zoom_anim(hwnd);
                         st.reset_to_fit();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    x if x == b'1' as u16 || x == VK_NUMPAD1_CODE => {
+                        st.stop_zoom_anim(hwnd);
+                        st.zoom_to_100_or_fit(None);
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                     x if !ctrl && x == b'R' as u16 => {
@@ -1333,6 +1695,9 @@ unsafe extern "system" fn viewer_wnd_proc(
                 let _ = KillTimer(hwnd, VIEWER_STATUS_TIMER_ID);
                 let st = &mut *ptr;
                 if st.status_msg.take().is_some() {
+                    if st.is_fullscreen && !st.fs_chrome_visible {
+                        st.mark_viewport_dirty();
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             } else if wparam.0 == VIEWER_TOOLTIP_TIMER_ID {
@@ -1355,6 +1720,14 @@ unsafe extern "system" fn viewer_wnd_proc(
                 (&mut *ptr).step_zoom_anim(hwnd, None);
             } else if wparam.0 == VIEWER_ANIM_TIMER_ID {
                 (&mut *ptr).step_anim_frame(hwnd);
+            } else if wparam.0 == VIEWER_TRIM_TIMER_ID {
+                let _ = KillTimer(hwnd, VIEWER_TRIM_TIMER_ID);
+                if let Some(ref mut d2d) = (&mut *ptr).d2d {
+                    d2d.trim_transient_buffers();
+                }
+                ipc::trim_process_working_set();
+            } else if wparam.0 == VIEWER_FS_HIDE_TIMER_ID {
+                (&mut *ptr).hide_fs_chrome(hwnd);
             }
             LRESULT(0)
         }
@@ -1368,6 +1741,10 @@ unsafe extern "system" fn viewer_wnd_proc(
             let _ = KillTimer(hwnd, VIEWER_TOOLTIP_TIMER_ID);
             let _ = KillTimer(hwnd, VIEWER_ZOOM_TIMER_ID);
             let _ = KillTimer(hwnd, VIEWER_ANIM_TIMER_ID);
+            let _ = KillTimer(hwnd, VIEWER_TRIM_TIMER_ID);
+            let _ = KillTimer(hwnd, VIEWER_FS_HIDE_TIMER_ID);
+            // Release ID2D1HwndRenderTarget while hwnd is still valid (before WM_NCDESTROY).
+            (&mut *ptr).d2d = None;
             PostQuitMessage(0);
             LRESULT(0)
         }

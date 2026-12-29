@@ -665,7 +665,8 @@ const fn colorref_to_bgra(c: COLORREF) -> u32 {
     pack_bgra(r, g, b)
 }
 
-/// Gamma-2.0 alpha blend keeps perceived stroke weight uniform across curved edges.
+/// Gamma-2.0 alpha blend keeps perceived stroke weight uniform across curved edges on opaque
+/// surfaces, and falls back to Porter-Duff source-over when compositing onto translucent/transparent pixels.
 #[inline]
 fn blend_bgra(dst: u32, src_rgb: (u8, u8, u8), alpha: f32) -> u32 {
     if alpha <= 0.0 {
@@ -674,26 +675,55 @@ fn blend_bgra(dst: u32, src_rgb: (u8, u8, u8), alpha: f32) -> u32 {
     if alpha >= 1.0 {
         return pack_bgra(src_rgb.0, src_rgb.1, src_rgb.2);
     }
-    let inv = 1.0 - alpha;
-    let db = (dst & 0xFF) as f32;
-    let dg = ((dst >> 8) & 0xFF) as f32;
-    let dr = ((dst >> 16) & 0xFF) as f32;
-
+    let da = (dst >> 24) & 0xFF;
     let sr = src_rgb.0 as f32;
     let sg = src_rgb.1 as f32;
     let sb = src_rgb.2 as f32;
+    if da == 255 {
+        let inv = 1.0 - alpha;
+        let db = (dst & 0xFF) as f32;
+        let dg = ((dst >> 8) & 0xFF) as f32;
+        let dr = ((dst >> 16) & 0xFF) as f32;
 
-    let r = (dr * dr * inv + sr * sr * alpha)
-        .sqrt()
+        let r = (dr * dr * inv + sr * sr * alpha)
+            .sqrt()
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let g = (dg * dg * inv + sg * sg * alpha)
+            .sqrt()
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        let b = (db * db * inv + sb * sb * alpha)
+            .sqrt()
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        return pack_bgra(r, g, b);
+    }
+    if da == 0 {
+        let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+        return (a << 24)
+            | ((src_rgb.0 as u32) << 16)
+            | ((src_rgb.1 as u32) << 8)
+            | (src_rgb.2 as u32);
+    }
+    let da_f = da as f32 / 255.0;
+    let inv = 1.0 - alpha;
+    let out_a = alpha + da_f * inv;
+    if out_a <= 1e-6 {
+        return 0;
+    }
+    let db = (dst & 0xFF) as f32;
+    let dg = ((dst >> 8) & 0xFF) as f32;
+    let dr = ((dst >> 16) & 0xFF) as f32;
+    let r = ((sr * alpha + dr * da_f * inv) / out_a)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    let g = (dg * dg * inv + sg * sg * alpha)
-        .sqrt()
+        .clamp(0.0, 255.0) as u32;
+    let g = ((sg * alpha + dg * da_f * inv) / out_a)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    let b = (db * db * inv + sb * sb * alpha)
-        .sqrt()
+        .clamp(0.0, 255.0) as u32;
+    let b = ((sb * alpha + db * da_f * inv) / out_a)
         .round()
-        .clamp(0.0, 255.0) as u8;
-    pack_bgra(r, g, b)
+        .clamp(0.0, 255.0) as u32;
+    let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
+    (a << 24) | (r << 16) | (g << 8) | b
 }

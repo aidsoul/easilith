@@ -842,9 +842,13 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub image_viewer_checkerboard: bool,
     #[serde(default = "default_true")]
+    pub image_viewer_gpu_accel: bool,
+    #[serde(default = "default_true")]
     pub image_editor_cut_transparent: bool,
     #[serde(default = "default_true")]
     pub image_editor_checkerboard: bool,
+    #[serde(default = "default_true")]
+    pub image_editor_gpu_accel: bool,
     #[serde(default = "default_image_editor_launch_mode")]
     pub image_editor_launch_mode: ImageEditorLaunchMode,
     #[serde(default = "default_screenshot_format")]
@@ -982,8 +986,10 @@ impl Default for AppConfig {
             image_viewer_single_instance: true,
             image_viewer_wheel_mode: default_image_viewer_wheel_mode(),
             image_viewer_checkerboard: true,
+            image_viewer_gpu_accel: true,
             image_editor_cut_transparent: true,
             image_editor_checkerboard: true,
+            image_editor_gpu_accel: true,
             image_editor_launch_mode: default_image_editor_launch_mode(),
             image_editor_default_format: default_screenshot_format(),
             enable_secondary_taskbar_fade: false,

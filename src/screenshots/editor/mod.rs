@@ -1,3 +1,4 @@
+mod d2d;
 mod ops;
 mod render;
 mod state;
@@ -42,9 +43,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GetClientRect,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, GWL_EXSTYLE, HICON, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG,
     ICON_SMALL, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -95,27 +97,129 @@ pub(crate) fn run_editor_blocking_guarded(path: Option<PathBuf>, cfg: AppConfig,
     run_editor_window(path, cfg);
 }
 
+/// Prompts for confirmation before replacing the current document if it has unsaved changes.
+/// Safe to call without holding any `&mut EditorState` borrow.
+unsafe fn confirm_replace_unsaved(hwnd: HWND) -> bool {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
+    let prompt_name = if !ptr.is_null() {
+        let st = &*ptr;
+        if st.dirty_since_save && !st.show_welcome {
+            Some(st.file_name.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match prompt_name {
+        Some(name) => crate::ui_common::dialog::confirm_destructive(
+            hwnd,
+            "Несохранённые изменения",
+            &format!(
+                "В файле «{}» есть несохранённые изменения. Открыть другой файл без сохранения?",
+                name
+            ),
+            "Открыть без сохранения",
+        ),
+        None => true,
+    }
+}
+
+/// Cancels an active mouse drag, reverting any mid-drag undo snapshot without
+/// polluting `redo_stack`. Returns `true` if a drag was active (caller must
+/// drop `&mut EditorState` and call `ReleaseCapture()`).
+fn cancel_active_drag(st: &mut EditorState) -> bool {
+    let prev = std::mem::replace(&mut st.drag, DragOp::None);
+    match prev {
+        DragOp::None => false,
+        DragOp::Pan { .. } => true,
+        DragOp::Drawing { .. } => {
+            if st.d2d_disabled {
+                st.comp_dirty = true;
+            }
+            true
+        }
+        DragOp::Marquee { .. } => {
+            st.selection_rect = None;
+            st.recompute_layout();
+            true
+        }
+        DragOp::MoveFloating {
+            snapshot_pushed, ..
+        }
+        | DragOp::ResizeFloating {
+            snapshot_pushed, ..
+        }
+        | DragOp::MoveSelected {
+            snapshot_pushed, ..
+        }
+        | DragOp::ResizeRect {
+            snapshot_pushed, ..
+        }
+        | DragOp::MoveEndpoint {
+            snapshot_pushed, ..
+        } => {
+            if snapshot_pushed {
+                let _ = st.restore_last_undo_discarding();
+            }
+            true
+        }
+        DragOp::CropDrag(mode) => {
+            if let CropDragMode::NewSelection { .. } = mode {
+                let img_w = st.img_w;
+                let img_h = st.img_h;
+                if let Some(ref mut crop) = st.crop {
+                    if (crop.rect.right - crop.rect.left) < 4
+                        || (crop.rect.bottom - crop.rect.top) < 4
+                    {
+                        crop.rect = RECT {
+                            left: 0,
+                            top: 0,
+                            right: img_w.max(1),
+                            bottom: img_h.max(1),
+                        };
+                    } else {
+                        crop.rect = clamp_crop_rect(crop.rect, img_w, img_h);
+                    }
+                }
+            } else if let CropDragMode::Resize { orig, .. } = mode {
+                if let Some(ref mut crop) = st.crop {
+                    crop.rect = orig;
+                }
+            }
+            true
+        }
+    }
+}
+
 unsafe fn execute_deferred_modal(hwnd: HWND, action: DeferredModalAction) {
     match action {
         DeferredModalAction::None => {}
         DeferredModalAction::Destroy => {
-            let _ = DestroyWindow(hwnd);
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         DeferredModalAction::OpenFile => {
             let Some(picked) = crate::image_viewer::pick_image_file_dialog(hwnd) else {
                 return;
             };
-            let loaded = io::load_editor_surface(&picked);
+            let Some(surface) = io::load_editor_surface(&picked) else {
+                let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
+                if !ptr_now.is_null() {
+                    let st = &mut *ptr_now;
+                    st.set_status(hwnd, "Не удалось загрузить выбранный файл", false);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return;
+            };
+            if !confirm_replace_unsaved(hwnd) {
+                return;
+            }
             let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
             if !ptr_now.is_null() {
                 let st = &mut *ptr_now;
-                if let Some(surface) = loaded {
-                    let name = filename_or_default(&picked);
-                    st.load_surface_into_document(hwnd, Some(picked), name, surface, false);
-                    st.set_status(hwnd, "Изображение загружено", true);
-                } else {
-                    st.set_status(hwnd, "Не удалось загрузить выбранный файл", false);
-                }
+                let name = filename_or_default(&picked);
+                st.load_surface_into_document(hwnd, Some(picked), name, surface, false);
+                st.set_status(hwnd, "Изображение загружено", true);
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
@@ -598,6 +702,11 @@ unsafe extern "system" fn editor_wnd_proc(
             let _ = GetClientRect(hwnd, &mut cr);
             st.client_w = cr.right - cr.left;
             st.client_h = cr.bottom - cr.top;
+            if st.client_w > 0 && st.client_h > 0 {
+                if let Some(ref mut d2d) = st.d2d {
+                    d2d.resize_if_ready(st.client_w as u32, st.client_h as u32);
+                }
+            }
             st.recompute_layout();
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -615,7 +724,7 @@ unsafe extern "system" fn editor_wnd_proc(
                     st.client_h = cr.bottom - cr.top;
                     st.recompute_layout();
                 }
-                st.paint(hdc);
+                st.paint(hwnd, hdc);
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -635,15 +744,24 @@ unsafe extern "system" fn editor_wnd_proc(
             let path = read_dropped_image_path(hdrop);
             if let Some(p) = path {
                 if let Some(surface) = io::load_editor_surface(&p) {
-                    let st = &mut *ptr;
-                    if is_vk_down(VK_SHIFT.0) && !st.show_welcome {
+                    let insert_floating = {
+                        let st = &*ptr;
+                        is_vk_down(VK_SHIFT.0) && !st.show_welcome
+                    };
+                    if insert_floating {
+                        let st = &mut *ptr;
                         st.insert_surface_as_floating(hwnd, surface);
-                    } else {
-                        let name = filename_or_default(&p);
-                        st.load_surface_into_document(hwnd, Some(p), name, surface, false);
-                        st.set_status(hwnd, "Изображение загружено", true);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    } else if confirm_replace_unsaved(hwnd) {
+                        let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
+                        if !ptr_now.is_null() {
+                            let st = &mut *ptr_now;
+                            let name = filename_or_default(&p);
+                            st.load_surface_into_document(hwnd, Some(p), name, surface, false);
+                            st.set_status(hwnd, "Изображение загружено", true);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
-                    let _ = InvalidateRect(hwnd, None, false);
                 } else {
                     (*ptr).set_status(hwnd, "Формат перетащенного файла не поддерживается", false);
                     let _ = InvalidateRect(hwnd, None, false);
@@ -753,40 +871,38 @@ unsafe extern "system" fn editor_wnd_proc(
                     }
                 } else if st.hit_test_floating_body(st.mouse_x, st.mouse_y) {
                     IDC_SIZEALL
+                } else if let Some(h) = st.hit_test_selected_rect_handle(st.mouse_x, st.mouse_y) {
+                    match h {
+                        ResizeHandle::NW | ResizeHandle::SE => IDC_SIZENWSE,
+                        ResizeHandle::NE | ResizeHandle::SW => IDC_SIZENESW,
+                        ResizeHandle::N | ResizeHandle::S => IDC_SIZENS,
+                        ResizeHandle::E | ResizeHandle::W => IDC_SIZEWE,
+                    }
+                } else if st
+                    .hit_test_selected_endpoint(st.mouse_x, st.mouse_y)
+                    .is_some()
+                {
+                    IDC_SIZEALL
                 } else if pt_in_rect(st.fit_rect, st.mouse_x, st.mouse_y) {
-                    if let Some(h) = st.hit_test_selected_rect_handle(st.mouse_x, st.mouse_y) {
-                        match h {
-                            ResizeHandle::NW | ResizeHandle::SE => IDC_SIZENWSE,
-                            ResizeHandle::NE | ResizeHandle::SW => IDC_SIZENESW,
-                            ResizeHandle::N | ResizeHandle::S => IDC_SIZENS,
-                            ResizeHandle::E | ResizeHandle::W => IDC_SIZEWE,
-                        }
-                    } else if st
-                        .hit_test_selected_endpoint(st.mouse_x, st.mouse_y)
-                        .is_some()
-                    {
-                        IDC_SIZEALL
-                    } else {
-                        match st.tool {
-                            Tool::Select => {
-                                let (ix, iy) = st.view_to_img(st.mouse_x, st.mouse_y);
-                                if st.hit_test_annotation(ix, iy).is_some() {
-                                    IDC_SIZEALL
-                                } else {
-                                    IDC_ARROW
-                                }
+                    match st.tool {
+                        Tool::Select => {
+                            let (ix, iy) = st.view_to_img(st.mouse_x, st.mouse_y);
+                            if st.hit_test_annotation(ix, iy).is_some() {
+                                IDC_SIZEALL
+                            } else {
+                                IDC_ARROW
                             }
-                            Tool::Cutout => {
-                                if st.hit_test_selection_body(st.mouse_x, st.mouse_y) {
-                                    IDC_SIZEALL
-                                } else {
-                                    IDC_CROSS
-                                }
-                            }
-                            Tool::Text => IDC_IBEAM,
-                            Tool::Eyedropper => IDC_CROSS,
-                            _ => IDC_CROSS,
                         }
+                        Tool::Cutout => {
+                            if st.hit_test_selection_body(st.mouse_x, st.mouse_y) {
+                                IDC_SIZEALL
+                            } else {
+                                IDC_CROSS
+                            }
+                        }
+                        Tool::Text => IDC_IBEAM,
+                        Tool::Eyedropper => IDC_CROSS,
+                        _ => IDC_CROSS,
                     }
                 } else {
                     IDC_ARROW
@@ -932,9 +1048,21 @@ unsafe extern "system" fn editor_wnd_proc(
                             if shift {
                                 let dx = ix - sx;
                                 let dy = iy - sy;
-                                let side = dx.abs().max(dy.abs());
-                                ix = (sx + side * dx.signum()).clamp(0.0, st.img_w as f32);
-                                iy = (sy + side * dy.signum()).clamp(0.0, st.img_h as f32);
+                                let dir_x = if dx < 0.0 { -1.0 } else { 1.0 };
+                                let dir_y = if dy < 0.0 { -1.0 } else { 1.0 };
+                                let avail_x = if dir_x < 0.0 {
+                                    sx
+                                } else {
+                                    (st.img_w as f32 - sx).max(0.0)
+                                };
+                                let avail_y = if dir_y < 0.0 {
+                                    sy
+                                } else {
+                                    (st.img_h as f32 - sy).max(0.0)
+                                };
+                                let side = dx.abs().max(dy.abs()).min(avail_x).min(avail_y);
+                                ix = sx + side * dir_x;
+                                iy = sy + side * dir_y;
                             }
                             *rect = normalize_rect(
                                 sx.round() as i32,
@@ -955,7 +1083,9 @@ unsafe extern "system" fn editor_wnd_proc(
                         }
                         _ => {}
                     }
-                    st.comp_dirty = true;
+                    if st.d2d_disabled {
+                        st.comp_dirty = true;
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 DragOp::MoveSelected {
@@ -1494,6 +1624,7 @@ unsafe extern "system" fn editor_wnd_proc(
                     }
                 } else {
                     st.commit_active_text(false);
+                    st.exit_resize_bar();
                     if st.show_welcome {
                         st.dismiss_welcome();
                         st.recompute_layout();
@@ -1602,6 +1733,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                         st.selected_idx = None;
                                         false
                                     };
+                                    st.recompute_layout();
                                     (cap, true, DeferredModalAction::None)
                                 }
                                 Tool::Text => {
@@ -1617,6 +1749,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                             last_img_y: iy,
                                             snapshot_pushed: false,
                                         };
+                                        st.recompute_layout();
                                         (true, true, DeferredModalAction::None)
                                     } else {
                                         st.selected_idx = None;
@@ -1632,6 +1765,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                             original_backup: None,
                                         });
                                         st.comp_dirty = true;
+                                        st.recompute_layout();
                                         (false, true, DeferredModalAction::None)
                                     }
                                 }
@@ -1649,12 +1783,17 @@ unsafe extern "system" fn editor_wnd_proc(
                                     });
                                     st.selected_idx = Some(st.annotations.len() - 1);
                                     st.comp_dirty = true;
+                                    st.recompute_layout();
                                     (false, true, DeferredModalAction::None)
                                 }
                                 Tool::Eyedropper => {
-                                    let px_x = ix.floor() as i32;
-                                    let px_y = iy.floor() as i32;
-                                    let use_comp = st.comp_canvas.width == st.img_w
+                                    let px_x = (ix.floor() as i32).clamp(0, (st.img_w - 1).max(0));
+                                    let px_y = (iy.floor() as i32).clamp(0, (st.img_h - 1).max(0));
+                                    if st.comp_dirty && st.needs_composite(false) {
+                                        st.rebuild_composite(false);
+                                    }
+                                    let use_comp = st.needs_composite(false)
+                                        && st.comp_canvas.width == st.img_w
                                         && st.comp_canvas.height == st.img_h
                                         && st.comp_canvas.pixels.len()
                                             >= (st.img_w.max(0) as usize)
@@ -1780,7 +1919,10 @@ unsafe extern "system" fn editor_wnd_proc(
                                         start_y: iy,
                                         draft,
                                     };
-                                    st.comp_dirty = true;
+                                    if st.d2d_disabled {
+                                        st.comp_dirty = true;
+                                    }
+                                    st.recompute_layout();
                                     (true, true, DeferredModalAction::None)
                                 }
                             }
@@ -1848,6 +1990,7 @@ unsafe extern "system" fn editor_wnd_proc(
                                 });
                                 st.selected_idx = Some(idx);
                                 st.comp_dirty = true;
+                                st.recompute_layout();
                                 (true, true)
                             } else {
                                 (false, false)
@@ -1915,8 +2058,11 @@ unsafe extern "system" fn editor_wnd_proc(
                             st.push_undo_snapshot();
                             st.annotations.push(draft);
                             st.selected_idx = Some(st.annotations.len() - 1);
+                            st.recompute_layout();
+                            st.comp_dirty = true;
+                        } else if st.d2d_disabled {
+                            st.comp_dirty = true;
                         }
-                        st.comp_dirty = true;
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
@@ -1949,22 +2095,32 @@ unsafe extern "system" fn editor_wnd_proc(
         }
 
         WM_RBUTTONDOWN => {
-            let st = &mut *ptr;
-            if st.crop.is_some() {
-                st.exit_crop_mode();
-            } else if st.resize.is_some() {
-                st.exit_resize_bar();
-            } else if st.active_text.is_some() {
-                st.cancel_active_text();
-            } else if st.floating.is_some() {
-                let _ = st.commit_floating_layer();
-            } else if st.selection_rect.take().is_some() {
-                st.recompute_layout();
-            } else if st.tool != Tool::Select {
-                st.tool = Tool::Select;
-                st.recompute_layout();
-            } else {
-                st.selected_idx = None;
+            let release_cap = {
+                let st = &mut *ptr;
+                if cancel_active_drag(st) {
+                    true
+                } else {
+                    if st.crop.is_some() {
+                        st.exit_crop_mode();
+                    } else if st.resize.is_some() {
+                        st.exit_resize_bar();
+                    } else if st.active_text.is_some() {
+                        st.cancel_active_text();
+                    } else if st.floating.is_some() {
+                        let _ = st.commit_floating_layer();
+                    } else if st.selection_rect.take().is_some() {
+                        st.recompute_layout();
+                    } else if st.tool != Tool::Select {
+                        st.tool = Tool::Select;
+                        st.recompute_layout();
+                    } else if st.selected_idx.take().is_some() {
+                        st.recompute_layout();
+                    }
+                    false
+                }
+            };
+            if release_cap {
+                let _ = ReleaseCapture();
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -2003,7 +2159,7 @@ unsafe extern "system" fn editor_wnd_proc(
         }
 
         WM_KEYDOWN => {
-            let deferred = {
+            let (need_release_cap, deferred) = {
                 let st = &mut *ptr;
                 let vk = (wparam.0 & 0xFFFF) as u16;
                 let ctrl = is_vk_down(VK_CONTROL.0);
@@ -2023,12 +2179,15 @@ unsafe extern "system" fn editor_wnd_proc(
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
-                    DeferredModalAction::None
+                    (false, DeferredModalAction::None)
+                } else if vk == VK_ESCAPE.0 && cancel_active_drag(st) {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    (true, DeferredModalAction::None)
                 } else if vk == VK_SPACE.0 && !ctrl {
                     st.space_down = true;
-                    DeferredModalAction::None
+                    (false, DeferredModalAction::None)
                 } else if ctrl {
-                    match vk {
+                    let d = match vk {
                         0x5A => {
                             if shift {
                                 st.redo();
@@ -2104,7 +2263,8 @@ unsafe extern "system" fn editor_wnd_proc(
                             DeferredModalAction::None
                         }
                         _ => DeferredModalAction::None,
-                    }
+                    };
+                    (false, d)
                 } else if st.resize.is_some() {
                     match vk {
                         v if v == VK_RETURN.0 => {
@@ -2138,23 +2298,26 @@ unsafe extern "system" fn editor_wnd_proc(
                         }
                         _ => {}
                     }
-                    DeferredModalAction::None
+                    (false, DeferredModalAction::None)
                 } else if st.crop.is_some() {
+                    let mut release = false;
                     match vk {
                         v if v == VK_RETURN.0 => {
+                            release = !matches!(st.drag, DragOp::None);
                             st.apply_crop(hwnd);
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         v if v == VK_ESCAPE.0 || v == 0x43 => {
+                            release = !matches!(st.drag, DragOp::None);
                             st.exit_crop_mode();
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         _ => {}
                     }
-                    DeferredModalAction::None
+                    (release, DeferredModalAction::None)
                 } else {
                     let step_px = if shift { 10 } else { 1 };
-                    match vk {
+                    let d = match vk {
                         v if v == VK_RETURN.0 => {
                             if st.floating.is_some() {
                                 let _ = st.commit_floating_layer();
@@ -2202,8 +2365,8 @@ unsafe extern "system" fn editor_wnd_proc(
                                 let _ = st.commit_floating_layer();
                                 let _ = InvalidateRect(hwnd, None, false);
                                 DeferredModalAction::None
-                            } else if st.selected_idx.is_some() {
-                                st.selected_idx = None;
+                            } else if st.selected_idx.take().is_some() {
+                                st.recompute_layout();
                                 let _ = InvalidateRect(hwnd, None, false);
                                 DeferredModalAction::None
                             } else if st.tool != Tool::Select {
@@ -2316,11 +2479,18 @@ unsafe extern "system" fn editor_wnd_proc(
                             DeferredModalAction::None
                         }
                         _ => DeferredModalAction::None,
-                    }
+                    };
+                    (false, d)
                 }
             };
+            if need_release_cap {
+                let _ = ReleaseCapture();
+            }
             if !matches!(deferred, DeferredModalAction::None | DeferredModalAction::Destroy) {
-                (*ptr).space_down = false;
+                let ptr_now = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorState;
+                if !ptr_now.is_null() {
+                    (*ptr_now).space_down = false;
+                }
             }
             execute_deferred_modal(hwnd, deferred);
             LRESULT(0)

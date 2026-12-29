@@ -201,7 +201,7 @@ pub(super) const MODULE_REGISTRY: [ModuleMeta; ACTIVE_MODULE_COUNT] = [
         category: ModuleCategory::Graphics,
         name: "Просмотр изображений",
         subtitle: "Быстрый просмотр фото и замена стандартного средства Windows",
-        keywords: "просмотр изображений фото картинки ассоциации windows png jpg webp gif ico viewer photo",
+        keywords: "просмотр изображений фото картинки ассоциации windows png jpg webp gif ico viewer photo gpu cpu direct2d аппаратное ускорение",
         actions: &[],
     },
     ModuleMeta {
@@ -1140,6 +1140,7 @@ impl SharedSettingsCore {
                 self.draft_cfg.image_viewer_single_instance = def.image_viewer_single_instance;
                 self.draft_cfg.image_viewer_wheel_mode = def.image_viewer_wheel_mode;
                 self.draft_cfg.image_viewer_checkerboard = def.image_viewer_checkerboard;
+                self.draft_cfg.image_viewer_gpu_accel = def.image_viewer_gpu_accel;
             }
             ModuleId::Launcher => {
                 self.draft_cfg.enable_launcher_module = def.enable_launcher_module;
@@ -1156,6 +1157,7 @@ impl SharedSettingsCore {
                 self.draft_cfg.enable_image_editor_module = def.enable_image_editor_module;
                 self.draft_cfg.image_editor_cut_transparent = def.image_editor_cut_transparent;
                 self.draft_cfg.image_editor_checkerboard = def.image_editor_checkerboard;
+                self.draft_cfg.image_editor_gpu_accel = def.image_editor_gpu_accel;
                 self.draft_cfg.image_editor_launch_mode = def.image_editor_launch_mode;
                 self.draft_cfg.image_editor_default_format = def.image_editor_default_format;
                 self.draft_cfg
@@ -1433,7 +1435,12 @@ impl SharedSettingsCore {
                 } else {
                     "Несколько окон"
                 };
-                format!("{} · {}", wheel_label, win_mode)
+                let render_mode = if self.draft_cfg.image_viewer_gpu_accel {
+                    "GPU"
+                } else {
+                    "CPU"
+                };
+                format!("{} · {} · {}", render_mode, wheel_label, win_mode)
             }
             ModuleId::Launcher => {
                 let hk = self
@@ -1461,7 +1468,12 @@ impl SharedSettingsCore {
                 } else {
                     "Заливка цветом"
                 };
-                format!("{} · {}", hk, cut_mode)
+                let render_mode = if self.draft_cfg.image_editor_gpu_accel {
+                    "GPU"
+                } else {
+                    "CPU"
+                };
+                format!("{} · {} · {}", render_mode, hk, cut_mode)
             }
             ModuleId::WindowSnap => {
                 let mod_label = self.draft_cfg.window_snap_modifier.display_name();

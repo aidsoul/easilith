@@ -5,7 +5,8 @@ mod fs_safe;
 mod meta_anim;
 
 pub(crate) use meta_anim::{
-    load_animated_image, read_image_metadata, AnimatedImageData, ImageMetadata,
+    is_likely_animated_image, load_animated_image, read_image_metadata, AnimatedImageData,
+    ImageMetadata,
 };
 use meta_anim::{
     apply_exif_orientation_to_surface, decode_with_wic_surface, extract_exif_orientation_from_bytes,
@@ -298,10 +299,10 @@ const CF_HDROP_FORMAT: u32 = 15;
 const CF_DIBV5_FORMAT: u32 = 17;
 const CLIPBOARD_OPEN_RETRIES: u32 = 10;
 const CLIPBOARD_RETRY_DELAY_MS: u64 = 12;
-const MAX_DECODE_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB safety cap
-const MAX_DECODE_DIMENSION: u32 = 16_384;
-/// 64 MP safety cap (~256 MiB BGRA) prevents crafted PNG/WebP/JPEG headers from triggering OOM.
-const MAX_DECODE_PIXELS: usize = 64_000_000;
+const MAX_DECODE_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB safety cap
+const MAX_DECODE_DIMENSION: u32 = 32_768;
+/// 100 MP safety cap (~381 MiB BGRA) allows large photos and tall scrolling captures while guarding against OOM.
+const MAX_DECODE_PIXELS: usize = 100_000_000;
 const GP_IMAGE_LOCK_MODE_READ: u32 = 1;
 const GP_PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
 

@@ -121,8 +121,10 @@ Easilith хранит настройки в TOML-файле `config.toml`. Пр�
 | `image_viewer_single_instance` | bool | true | Один окно просмотрщика вместо нескольких |
 | `image_viewer_wheel_mode` | перечисление | `zoom` | Колесо мыши: масштаб или листание |
 | `image_viewer_checkerboard` | bool | true | Показывает шахматную подложку для прозрачности |
+| `image_viewer_gpu_accel` | bool | true | Аппаратное ускорение Direct2D на GPU в просмотрщике (при отключении — CPU/GDI) |
 | `image_editor_cut_transparent` | bool | true | Заполняет вырезанные фрагменты прозрачностью |
 | `image_editor_checkerboard` | bool | true | Показывает шахматную подложку в редакторе |
+| `image_editor_gpu_accel` | bool | true | Аппаратное ускорение Direct2D на GPU в редакторе (при отключении — CPU/GDI) |
 | `image_editor_launch_mode` | перечисление | `clipboard_or_blank` | Режим запуска редактора |
 | `image_editor_default_format` | перечисление | `Png` | Формат по умолчанию для сохранения |
 

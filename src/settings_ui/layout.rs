@@ -571,6 +571,7 @@ pub(super) struct ModuleWindowLayout {
     pub(super) card_viewer_opts: RECT,
     pub(super) row_viewer_single_instance: RECT,
     pub(super) row_viewer_checkerboard: RECT,
+    pub(super) row_viewer_gpu_accel: RECT,
     pub(super) row_viewer_wheel: RECT,
     pub(super) viewer_wheel_well: RECT,
     pub(super) btn_viewer_wheels: [RECT; 2],
@@ -619,6 +620,7 @@ pub(super) struct ModuleWindowLayout {
     pub(super) editor_cut_fill_well: RECT,
     pub(super) btn_editor_cut_fills: [RECT; 2],
     pub(super) row_editor_checkerboard: RECT,
+    pub(super) row_editor_gpu_accel: RECT,
     pub(super) row_editor_launch_mode: RECT,
     pub(super) editor_launch_well: RECT,
     pub(super) btn_editor_launch_modes: [RECT; 3],
@@ -710,9 +712,9 @@ impl ModuleWindowLayout {
             ModuleId::WindowMemory => 685,
             ModuleId::Screenshots => 834,
             ModuleId::SecondaryTaskbar => 474,
-            ModuleId::ImageViewer => 584,
+            ModuleId::ImageViewer => 622,
             ModuleId::Launcher => 1184,
-            ModuleId::ImageEditor => 612,
+            ModuleId::ImageEditor => 650,
             ModuleId::WindowSnap => 834,
             ModuleId::AppProfiles => 634,
             ModuleId::ClipboardHistory => 390,
@@ -818,7 +820,7 @@ impl ModuleWindowLayout {
         let mut btn_viewer_wheels = [RECT::default(); 2];
         for idx in 0..2 {
             let x = 595 + (idx as i32) * 92;
-            btn_viewer_wheels[idx] = rect(x, 250, 90, 22); // well 592..780
+            btn_viewer_wheels[idx] = rect(x, 288, 90, 22); // well 592..780
         }
 
         let mut btn_launcher_max_results = [RECT::default(); 4];
@@ -835,14 +837,14 @@ impl ModuleWindowLayout {
 
         let btn_editor_cut_fills = [rect(567, 213, 104, 22), rect(673, 213, 104, 22)]; // well 564..780
         let btn_editor_launch_modes = [
-            rect(455, 289, 106, 22),
-            rect(563, 289, 106, 22),
-            rect(671, 289, 106, 22),
+            rect(455, 327, 106, 22),
+            rect(563, 327, 106, 22),
+            rect(671, 327, 106, 22),
         ]; // well 452..780
         let btn_editor_formats = [
-            rect(587, 327, 62, 22),
-            rect(651, 327, 62, 22),
-            rect(715, 327, 62, 22),
+            rect(587, 365, 62, 22),
+            rect(651, 365, 62, 22),
+            rect(715, 365, 62, 22),
         ]; // well 584..780
 
         let mut btn_snap_distances = [RECT::default(); SNAP_DISTANCE_PRESETS.len()];
@@ -1016,18 +1018,19 @@ impl ModuleWindowLayout {
             btn_taskbar_delays,
             card_taskbar_info: rect(CONTENT_LEFT, 374, CONTENT_W, 84),
             // Image Viewer
-            card_viewer_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 118),
+            card_viewer_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 156),
             row_viewer_single_instance: rect(MODULE_ROW_LEFT, 168, 544, 36),
             row_viewer_checkerboard: rect(MODULE_ROW_LEFT, 206, 544, 36),
-            row_viewer_wheel: rect(MODULE_ROW_LEFT, 244, 544, 34),
-            viewer_wheel_well: rect(592, 248, 188, 26), // ends 780
+            row_viewer_gpu_accel: rect(MODULE_ROW_LEFT, 244, 544, 36),
+            row_viewer_wheel: rect(MODULE_ROW_LEFT, 282, 544, 34),
+            viewer_wheel_well: rect(592, 286, 188, 26), // ends 780
             btn_viewer_wheels,
-            card_viewer_windows: rect(CONTENT_LEFT, 320, CONTENT_W, 106),
-            btn_viewer_assoc_toggle: rect(CARD_INNER_LEFT, 384, 256, 30),
-            btn_viewer_default_apps: rect(522, 384, 258, 30), // ends 780
-            card_viewer_shortcuts: rect(CONTENT_LEFT, 464, CONTENT_W, 104),
-            btn_viewer_shortcut_start: rect(CARD_INNER_LEFT, 526, 256, 30),
-            btn_viewer_shortcut_desktop: rect(522, 526, 258, 30), // ends 780
+            card_viewer_windows: rect(CONTENT_LEFT, 358, CONTENT_W, 106),
+            btn_viewer_assoc_toggle: rect(CARD_INNER_LEFT, 422, 256, 30),
+            btn_viewer_default_apps: rect(522, 422, 258, 30), // ends 780
+            card_viewer_shortcuts: rect(CONTENT_LEFT, 502, CONTENT_W, 104),
+            btn_viewer_shortcut_start: rect(CARD_INNER_LEFT, 564, 256, 30),
+            btn_viewer_shortcut_desktop: rect(522, 564, 258, 30), // ends 780
             btn_open_image_file: rect(378, footer_y, 146, 30),
             // Quick Search Launcher
             card_launcher_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 148),
@@ -1076,23 +1079,24 @@ impl ModuleWindowLayout {
             ), // 784..994 (7 visible rows)
             card_launcher_prefixes: rect(CONTENT_LEFT, 1042, CONTENT_W, 126),
             // Image Editor
-            card_editor_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 196),
+            card_editor_opts: rect(CONTENT_LEFT, 164, CONTENT_W, 234),
             row_editor_hotkey: rect(MODULE_ROW_LEFT, 168, 544, 36),
             btn_editor_hotkey: rect(610, 173, 170, 26), // ends 780
             row_editor_cut_fill: rect(MODULE_ROW_LEFT, 206, 544, 36),
             editor_cut_fill_well: rect(564, 211, 216, 26), // ends 780
             btn_editor_cut_fills,
             row_editor_checkerboard: rect(MODULE_ROW_LEFT, 244, 544, 36),
-            row_editor_launch_mode: rect(MODULE_ROW_LEFT, 282, 544, 36),
-            editor_launch_well: rect(452, 287, 328, 26), // ends 780
+            row_editor_gpu_accel: rect(MODULE_ROW_LEFT, 282, 544, 36),
+            row_editor_launch_mode: rect(MODULE_ROW_LEFT, 320, 544, 36),
+            editor_launch_well: rect(452, 325, 328, 26), // ends 780
             btn_editor_launch_modes,
-            row_editor_format: rect(MODULE_ROW_LEFT, 320, 544, 36),
-            editor_format_well: rect(584, 325, 196, 26), // ends 780
+            row_editor_format: rect(MODULE_ROW_LEFT, 358, 544, 36),
+            editor_format_well: rect(584, 363, 196, 26), // ends 780
             btn_editor_formats,
-            card_editor_shortcuts: rect(CONTENT_LEFT, 398, CONTENT_W, 104),
-            btn_editor_shortcut_start: rect(CARD_INNER_LEFT, 460, 256, 30),
-            btn_editor_shortcut_desktop: rect(522, 460, 258, 30), // ends 780
-            card_editor_info: rect(CONTENT_LEFT, 514, CONTENT_W, 82),
+            card_editor_shortcuts: rect(CONTENT_LEFT, 436, CONTENT_W, 104),
+            btn_editor_shortcut_start: rect(CARD_INNER_LEFT, 498, 256, 30),
+            btn_editor_shortcut_desktop: rect(522, 498, 258, 30), // ends 780
+            card_editor_info: rect(CONTENT_LEFT, 552, CONTENT_W, 82),
             btn_open_image_editor: rect(378, footer_y, 160, 30),
             // WindowSnap
             card_snap_autosnap: rect(CONTENT_LEFT, 164, CONTENT_W, 186),

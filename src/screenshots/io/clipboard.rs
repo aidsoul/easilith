@@ -528,11 +528,10 @@ pub(crate) fn read_surface_from_clipboard() -> Option<PixelSurface> {
         } else {
             None
         };
+        let max_dib_bytes = MAX_DECODE_PIXELS.saturating_mul(4).saturating_add(4096);
         let mut dib_bytes = if png_bytes.is_none() {
-            read_clipboard_handle_bytes(CF_DIBV5_FORMAT, (MAX_DECODE_FILE_BYTES as usize) * 4)
-                .or_else(|| {
-                    read_clipboard_handle_bytes(CF_DIB_FORMAT, (MAX_DECODE_FILE_BYTES as usize) * 4)
-                })
+            read_clipboard_handle_bytes(CF_DIBV5_FORMAT, max_dib_bytes)
+                .or_else(|| read_clipboard_handle_bytes(CF_DIB_FORMAT, max_dib_bytes))
                 .filter(|b| b.len() >= size_of::<BITMAPINFOHEADER>())
         } else {
             None
@@ -561,14 +560,9 @@ pub(crate) fn read_surface_from_clipboard() -> Option<PixelSurface> {
             }
             drop(bytes);
             if dib_bytes.is_none() && OpenClipboard(HWND::default()).is_ok() {
-                dib_bytes = read_clipboard_handle_bytes(
-                    CF_DIBV5_FORMAT,
-                    (MAX_DECODE_FILE_BYTES as usize) * 4,
-                )
-                .or_else(|| {
-                    read_clipboard_handle_bytes(CF_DIB_FORMAT, (MAX_DECODE_FILE_BYTES as usize) * 4)
-                })
-                .filter(|b| b.len() >= size_of::<BITMAPINFOHEADER>());
+                dib_bytes = read_clipboard_handle_bytes(CF_DIBV5_FORMAT, max_dib_bytes)
+                    .or_else(|| read_clipboard_handle_bytes(CF_DIB_FORMAT, max_dib_bytes))
+                    .filter(|b| b.len() >= size_of::<BITMAPINFOHEADER>());
                 let _ = CloseClipboard();
             }
         }
